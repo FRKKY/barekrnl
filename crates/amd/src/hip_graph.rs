@@ -66,6 +66,10 @@ impl HipGraphCache {
         Ok(exec)
     }
 
+    pub fn get(&self, key: &GraphKey) -> Option<HipGraphExec> {
+        self.entries.get(key).copied()
+    }
+
     pub fn launch(&self, exec: HipGraphExec, stream: HipStream) -> Result<(), String> {
         self.api
             .check(unsafe { (self.api.hip_graph_launch)(exec, stream) }, "hipGraphLaunch")

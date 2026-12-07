@@ -575,8 +575,7 @@ fn alloc_exl3_with_mode(
     let use_front4x8 = !force_col_major
         && ring_split_k.is_some_and(|sk| {
             cb == Exl3Codebook::Mul1
-                && k2.is_multiple_of(2)
-                && (3..=6).contains(&(k2 / 2))
+                && matches!(k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
                 && front_fits_shape(sh_dims[0], sh_dims[1], sk)
         });
     let is_front = !force_col_major && !use_front4x8 && out_dim.is_multiple_of(128);

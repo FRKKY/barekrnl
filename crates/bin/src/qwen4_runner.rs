@@ -116,7 +116,7 @@ fn build_dense_ring_group(
     items_dev.upload(items_bytes)?;
 
     let n_items = items.len() as i32;
-    let grid_x = (items.len() as u32).clamp(1, 40);
+    let grid_x = (items.len() as u32).clamp(1, rt.isa.cu_count.max(1));
     Ok(Some(DenseRingGroup {
         jobs_dev,
         items_dev,
@@ -645,7 +645,10 @@ impl Qwen4Session {
 
         let active_k_buf = HipDevBuf::alloc(rt.api.clone(), 16)?;
         active_k_buf.zero()?;
-        let hc_w2_scratch = HipDevBuf::alloc(rt.api.clone(), 256 * 1024)?;
+        let hc_w2_scratch = HipDevBuf::alloc(
+            rt.api.clone(),
+            crate::qwen4_spec::hc_frag_scratch_bytes(cfg.hc_lowrank, cfg.hc_count),
+        )?;
         hc_w2_scratch.zero()?;
 
         let mut sess = Self {
@@ -918,38 +921,70 @@ impl Qwen4Session {
             && let Some(ref u_frag_buf) = hc.up_q8_frag
             && hc.is_packed_up
             && !hc.is_q4
-            && d == 2560
+            && d.is_multiple_of(256)
+            && d <= 4096
             && s == 4
-            && l == 320
-            && m <= 336
+            && l.is_multiple_of(64)
+            && l <= 512
+            && m <= l + 16
             && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
         {
+            let use_bw = d == 2560 && l == 320 && std::env::var_os("BAREKRNL_NO_HC_BW").is_none();
+            let k_ngr = m.div_ceil(16).div_ceil(3);
+            let k_pad_rows = k_ngr * 48;
+            let k_ld = d / 4 + 16;
+            let l_tiles = l / 16;
+            let part_bytes = ((16 * 8 * k_pad_rows * 4 + 255) & !255) as u64;
+            let thi_bytes = ((8 * l * 2 + 255) & !255) as u64;
             let sc_base = self.hc_w2_scratch.ptr;
             let mut f_frag = frag.ptr;
             let mut f_sc = hc.fn_q8.scales_f16.ptr;
             let mut hp = self.h_buf.ptr;
             let mut sc_part = sc_base;
-            let mut sc_pss = sc_base + 172032;
+            let mut sc_pss = sc_base + part_bytes;
             let mut num_rows = m as i32;
             let mut mt_i = 1i32;
-            let use_bw = std::env::var_os("BAREKRNL_NO_HC_BW").is_none();
-            let mut dn_args = [
-                &mut f_frag as *mut _ as *mut c_void,
-                &mut f_sc as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut mt_i as *mut _ as *mut c_void,
-            ];
-            self.rt.launch_kernel(
-                if use_bw { "hc_down_bw_m8_f32" } else { "hc_down_frag_wmma_m8_f32" },
-                (112, 1, 1),
-                (128, 1, 1),
-                (2 * 656 * 2) as u32,
-                stream,
-                &mut dn_args,
-            )?;
+            let mut di = d as i32;
+            let mut li = l as i32;
+            if use_bw {
+                let mut dn_args = [
+                    &mut f_frag as *mut _ as *mut c_void,
+                    &mut f_sc as *mut _ as *mut c_void,
+                    &mut hp as *mut _ as *mut c_void,
+                    &mut sc_part as *mut _ as *mut c_void,
+                    &mut sc_pss as *mut _ as *mut c_void,
+                    &mut num_rows as *mut _ as *mut c_void,
+                    &mut mt_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "hc_down_bw_m8_f32",
+                    (112, 1, 1),
+                    (128, 1, 1),
+                    (2 * 656 * 2) as u32,
+                    stream,
+                    &mut dn_args,
+                )?;
+            } else {
+                let mut dn_args = [
+                    &mut f_frag as *mut _ as *mut c_void,
+                    &mut f_sc as *mut _ as *mut c_void,
+                    &mut hp as *mut _ as *mut c_void,
+                    &mut sc_part as *mut _ as *mut c_void,
+                    &mut sc_pss as *mut _ as *mut c_void,
+                    &mut num_rows as *mut _ as *mut c_void,
+                    &mut mt_i as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut li as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "hc_down_frag_wmma_gen_m8_f32",
+                    ((k_ngr * 16) as u32, 1, 1),
+                    (128, 1, 1),
+                    (2 * k_ld * 2) as u32,
+                    stream,
+                    &mut dn_args,
+                )?;
+            }
 
             let mut ip = self.hc_inj_buf.ptr;
             let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
@@ -958,29 +993,54 @@ impl Qwen4Session {
             let mut u_sc = hc.up_q8.scales_f16.ptr;
             let mut nf = hc.norm_f16.ptr;
             let mut xo = x_out;
-            let mut sc_inv = sc_base + 173568;
-            let mut sc_thi = sc_base + 173696;
-            let mut sc_tlo = sc_base + 178816;
-            let mut mid_args = [
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut sc_inv as *mut _ as *mut c_void,
-                &mut sc_thi as *mut _ as *mut c_void,
-                &mut sc_tlo as *mut _ as *mut c_void,
-                &mut ip as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut hi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut mt_i as *mut _ as *mut c_void,
-            ];
-            self.rt.launch_kernel(
-                if use_bw { "hc_mid_bw_m8_f32" } else { "hc_mid_frag_m8_f32" },
-                if use_bw { (40, 1, 1) } else { (4, 1, 1) },
-                if use_bw { (64, 1, 1) } else { (256, 1, 1) },
-                0,
-                stream,
-                &mut mid_args,
-            )?;
+            let mut sc_inv = sc_pss + 1536;
+            let mut sc_thi = sc_inv + 256;
+            let mut sc_tlo = sc_thi + thi_bytes;
+            if use_bw {
+                let mut mid_args = [
+                    &mut sc_part as *mut _ as *mut c_void,
+                    &mut sc_pss as *mut _ as *mut c_void,
+                    &mut sc_inv as *mut _ as *mut c_void,
+                    &mut sc_thi as *mut _ as *mut c_void,
+                    &mut sc_tlo as *mut _ as *mut c_void,
+                    &mut ip as *mut _ as *mut c_void,
+                    &mut num_rows as *mut _ as *mut c_void,
+                    &mut hi as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut mt_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "hc_mid_bw_m8_f32",
+                    (40, 1, 1),
+                    (64, 1, 1),
+                    0,
+                    stream,
+                    &mut mid_args,
+                )?;
+            } else {
+                let mut mid_args = [
+                    &mut sc_part as *mut _ as *mut c_void,
+                    &mut sc_pss as *mut _ as *mut c_void,
+                    &mut sc_inv as *mut _ as *mut c_void,
+                    &mut sc_thi as *mut _ as *mut c_void,
+                    &mut sc_tlo as *mut _ as *mut c_void,
+                    &mut ip as *mut _ as *mut c_void,
+                    &mut num_rows as *mut _ as *mut c_void,
+                    &mut hi as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                    &mut mt_i as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut li as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "hc_mid_frag_gen_m8_f32",
+                    (4, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut mid_args,
+                )?;
+            }
 
             let mut up_args = [
                 &mut u_frag as *mut _ as *mut c_void,
@@ -992,12 +1052,14 @@ impl Qwen4Session {
                 &mut sc_tlo as *mut _ as *mut c_void,
                 &mut xo as *mut _ as *mut c_void,
                 &mut mt_i as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut li as *mut _ as *mut c_void,
             ];
             return self.rt.launch_kernel(
-                "hc_up_frag_wmma_m8_f32",
-                (160, 1, 1),
+                "hc_up_frag_wmma_gen_m8_f32",
+                ((d / 16) as u32, 1, 1),
                 (256, 1, 1),
-                (2 * 20 * 32 + 8 * 17 * 4) as u32,
+                (2 * l_tiles * 32 + 8 * 17 * 4) as u32,
                 stream,
                 &mut up_args,
             );
@@ -1272,12 +1334,12 @@ impl Qwen4Session {
             && moe.shared_gate_proj.cb_id == 0
             && moe.shared_up_proj.cb_id == 0
             && moe.shared_down_proj.cb_id == 0
-            && (moe.experts_gate.k2 == 8 || moe.experts_gate.k2 == 12)
-            && (moe.experts_up.k2 == 8 || moe.experts_up.k2 == 12)
-            && (moe.experts_down.k2 == 8 || moe.experts_down.k2 == 12)
-            && (moe.shared_gate_proj.k2 == 8 || moe.shared_gate_proj.k2 == 12)
-            && (moe.shared_up_proj.k2 == 8 || moe.shared_up_proj.k2 == 12)
-            && (moe.shared_down_proj.k2 == 8 || moe.shared_down_proj.k2 == 12)
+            && matches!(moe.experts_gate.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+            && matches!(moe.experts_up.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+            && matches!(moe.experts_down.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+            && matches!(moe.shared_gate_proj.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+            && matches!(moe.shared_up_proj.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+            && matches!(moe.shared_down_proj.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
             && inter == shared_inter
             && d.is_multiple_of(128)
             && inter.is_multiple_of(128)
@@ -1438,7 +1500,7 @@ impl Qwen4Session {
             let moe_sg_grid: u32 = std::env::var("BAREKRNL_MOE_SG_GRID")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(40)
+                .unwrap_or_else(|| self.rt.isa.cu_count.max(1))
                 .max(1);
             if self.adaptive.enabled {
                 self.rt.launch_moe_sg_decode_r3_dyn(

@@ -1740,8 +1740,10 @@ impl CohortScheduler {
                         margin_buckets: Vec::new(),
                     }
                 };
+                let tv0 = Instant::now();
                 match session.verify_and_commit_greedy_tree(job.last_tok, &plan) {
                     Ok((accepted, _, did_overlap)) => {
+                        let step_verify_ms = tv0.elapsed().as_secs_f32() * 1e3;
                         let n_acc_drafts = accepted.len().saturating_sub(1);
                         draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
                         if session.model.mtp.is_some() && accepted.len() >= 2 && !did_overlap {
@@ -1749,6 +1751,12 @@ impl CohortScheduler {
                             let base_p = session.pos - accepted.len();
                             let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;
                             let _ = session.sync_mtp_batch(hm_ptr, &accepted[..n_sync], base_p);
+                        }
+                        if let Some(ref mut sp) = session.spec {
+                            sp.draft_costs.observe_verify(plan.tokens.len(), step_verify_ms);
+                            if mtp_ready {
+                                sp.mtp_warmed_pos = session.pos;
+                            }
                         }
                         for &t in &accepted {
                             job.last_tok = t;

@@ -9,7 +9,9 @@ use std::path::Path;
 /// Zero-copy mmap reader for host PLE hashed n-gram embedding table (`ngram_embedding.safetensors`).
 pub struct PleNgramTable {
     mmap: Mmap,
-    trellis_offset: usize,
+    /// Per-shard `(data_offset_bytes, num_rows)` supporting both single `*.trellis` and `*.shard_N.trellis`.
+    shards: Vec<(usize, usize)>,
+    shard_rows: usize,
     row_stride_bytes: usize,
     rows: usize,
     cols: usize,
@@ -48,14 +50,38 @@ impl PleNgramTable {
             Err(format!("missing *{suffix} in {}", path.display()))
         };
 
-        let (_, bias_m) = find_entry("head_bias")?;
+        let (bias_key, bias_m) = find_entry("head_bias")?;
         let (_, off_m) = find_entry("head_offsets")?;
         let (_, voc_m) = find_entry("head_vocab_sizes")?;
         let (_, mul_m) = find_entry("layer_multipliers")?;
-        let (_, tr_m) = find_entry("trellis")?;
+        let prefix = bias_key.strip_suffix("head_bias").unwrap_or("");
+
+        // Locate either unsharded `<prefix>trellis` or sequential `<prefix>shard_{0..S-1}.trellis`.
+        let mut shard_metas: Vec<SafeTensorMeta> = Vec::new();
+        let single_key = format!("{prefix}trellis");
+        if let Some(v) = entries.get(&single_key) {
+            let meta: SafeTensorMeta =
+                serde_json::from_value(v.clone()).map_err(|e| format!("{single_key}: {e}"))?;
+            shard_metas.push(meta);
+        } else {
+            let mut s_idx = 0usize;
+            while let Some(v) = entries.get(&format!("{prefix}shard_{s_idx}.trellis")) {
+                let meta: SafeTensorMeta = serde_json::from_value(v.clone())
+                    .map_err(|e| format!("{prefix}shard_{s_idx}.trellis: {e}"))?;
+                shard_metas.push(meta);
+                s_idx += 1;
+            }
+            if shard_metas.is_empty() {
+                let (_, m) = find_entry("trellis")?;
+                shard_metas.push(m);
+            }
+        }
 
         let num_heads = *bias_m.shape.first().ok_or("head_bias missing dim 0")?;
         let head_dim = *bias_m.shape.get(1).ok_or("head_bias missing dim 1")?;
+        if head_dim == 0 || !head_dim.is_multiple_of(16) {
+            return Err(format!("unexpected PLE head_dim {head_dim} (expected multiple of 16)"));
+        }
 
         let read_i64_vec = |m: &SafeTensorMeta| -> Vec<u64> {
             let s = &mmap[data_base + m.data_offsets[0]..data_base + m.data_offsets[1]];
@@ -74,26 +100,56 @@ impl PleNgramTable {
         let multipliers = [mul_vec[0], mul_vec[1], mul_vec[2]];
 
         let bias_bytes = &mmap[data_base + bias_m.data_offsets[0]..data_base + bias_m.data_offsets[1]];
-        let head_bias: Vec<f32> = bias_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| f16::from_le_bytes(*c).to_f32())
-            .collect();
+        let head_bias: Vec<f32> = if bias_m.dtype == "BF16" {
+            bias_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+                .collect()
+        } else {
+            bias_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f16::from_le_bytes(*c).to_f32())
+                .collect()
+        };
 
-        let rows = *tr_m.shape.first().ok_or("trellis missing dim 0")?;
-        let cols = *tr_m.shape.get(1).ok_or("trellis missing dim 1")?;
-        if cols < 11 || !(cols - 1).is_multiple_of(10) {
-            return Err(format!("unexpected PLE trellis width {cols}"));
+        let shard_rows = *shard_metas[0].shape.first().ok_or("trellis missing dim 0")?;
+        let cols = *shard_metas[0].shape.get(1).ok_or("trellis missing dim 1")?;
+        let words_per_bit = head_dim / 16;
+        if shard_rows == 0 || cols <= 1 || !(cols - 1).is_multiple_of(words_per_bit) {
+            return Err(format!(
+                "unexpected PLE trellis shape ({shard_rows}, {cols}) for head_dim={head_dim}"
+            ));
         }
-        let k_bits = (cols - 1) / 10;
+        let k_bits = (cols - 1) / words_per_bit;
+        if !(1..=8).contains(&k_bits) {
+            return Err(format!("unsupported PLE k_bits={k_bits} (expected 1..=8)"));
+        }
+
+        let mut total_rows = 0usize;
+        let mut shards = Vec::with_capacity(shard_metas.len());
+        for (idx, m) in shard_metas.iter().enumerate() {
+            let sr = *m.shape.first().ok_or("shard missing dim 0")?;
+            let sc = *m.shape.get(1).ok_or("shard missing dim 1")?;
+            if sc != cols || sr == 0 || (idx + 1 < shard_metas.len() && sr != shard_rows) || sr > shard_rows {
+                return Err(format!(
+                    "inconsistent PLE shard {idx} shape ({sr}, {sc}) vs ({shard_rows}, {cols})"
+                ));
+            }
+            shards.push((data_base + m.data_offsets[0], sr));
+            total_rows += sr;
+        }
         let _ = load_safetensors_shard;
 
         Ok(Self {
             mmap,
-            trellis_offset: data_base + tr_m.data_offsets[0],
+            shards,
+            shard_rows,
             row_stride_bytes: cols * 2,
-            rows,
+            rows: total_rows,
             cols,
             k_bits,
             num_heads,
@@ -110,14 +166,21 @@ impl PleNgramTable {
     }
 
     #[inline]
+    fn row_byte_offset(&self, row: usize) -> usize {
+        let s_idx = row / self.shard_rows;
+        let local = row - s_idx * self.shard_rows;
+        self.shards[s_idx].0 + local * self.row_stride_bytes
+    }
+
+    #[inline]
     fn read_row_u16(&self, row: usize, idx: usize) -> u16 {
-        let base = self.trellis_offset + row * self.row_stride_bytes + idx * 2;
+        let base = self.row_byte_offset(row) + idx * 2;
         u16::from_le_bytes([self.mmap[base], self.mmap[base + 1]])
     }
 
     #[inline]
     fn row_symbol(&self, row: usize, jj: isize) -> u32 {
-        let words = 10 * self.k_bits;
+        let words = self.cols - 1;
         let j = jj.rem_euclid(self.head_dim as isize) as usize;
         let bit = j * self.k_bits;
         let w = bit >> 4;
@@ -132,22 +195,15 @@ impl PleNgramTable {
     #[inline]
     fn row_state(&self, row: usize, i: usize) -> u16 {
         let ii = i as isize;
-        let s0 = self.row_symbol(row, ii);
-        let s1 = self.row_symbol(row, ii - 1);
-        let st = match self.k_bits {
-            5 => {
-                let s2 = self.row_symbol(row, ii - 2);
-                let s3 = self.row_symbol(row, ii - 3);
-                s0 | (s1 << 5) | (s2 << 10) | ((s3 & 1) << 15)
-            }
-            6 => {
-                let s2 = self.row_symbol(row, ii - 2);
-                s0 | (s1 << 6) | ((s2 & 15) << 12)
-            }
-            8 => s0 | (s1 << 8),
-            k => (s0 | (s1 << k)) & 0xFFFF,
-        };
-        st as u16
+        let mut st = 0u32;
+        let mut shift = 0usize;
+        let mut back = 0isize;
+        while shift < 16 {
+            st |= self.row_symbol(row, ii - back) << shift;
+            shift += self.k_bits;
+            back += 1;
+        }
+        (st & 0xFFFF) as u16
     }
 
     fn resolve_head_rows(
@@ -176,7 +232,7 @@ impl PleNgramTable {
             }
             *slot = row;
             if advise {
-                let byte_off = self.trellis_offset + row * self.row_stride_bytes;
+                let byte_off = self.row_byte_offset(row);
                 let _ = self.mmap.advise_range(memmap2::Advice::WillNeed, byte_off, self.row_stride_bytes);
             }
         }
@@ -395,5 +451,66 @@ mod tests {
         assert_eq!(decode_fp8_e4m3fn(0x7F), 0.0);
         assert!((decode_fp8_e4m3fn(0x38) - 1.0).abs() < 1e-6);
         assert!((decode_fp8_e4m3fn(0xC0) - (-2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_sharded_ple_head128_w65_and_head256_k4() {
+        use std::io::Write;
+        for (head_dim, k_bits, num_shards, shard_rows) in [(128usize, 8usize, 2usize, 4usize), (256, 4, 1, 8)] {
+            let num_heads = 2usize;
+            let cols = 1 + (head_dim / 16) * k_bits;
+            let mut body = Vec::<u8>::new();
+            let mut hdr = serde_json::Map::new();
+            let mut push_t = |name: &str, dtype: &str, shape: Vec<usize>, bytes: &[u8]| {
+                let start = body.len();
+                body.extend_from_slice(bytes);
+                let end = body.len();
+                hdr.insert(
+                    name.to_string(),
+                    serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
+                );
+            };
+            let bias = vec![0u8; num_heads * head_dim * 2];
+            push_t("m.head_bias", "F16", vec![num_heads, head_dim], &bias);
+            let mut offs = Vec::new();
+            let mut vocs = Vec::new();
+            for h in 0..num_heads {
+                let rows_per_h = (num_shards * shard_rows) / num_heads;
+                offs.extend_from_slice(&((h * rows_per_h) as i64).to_le_bytes());
+                vocs.extend_from_slice(&(rows_per_h as i64).to_le_bytes());
+            }
+            push_t("m.head_offsets", "I64", vec![num_heads], &offs);
+            push_t("m.head_vocab_sizes", "I64", vec![num_heads], &vocs);
+            let mults: Vec<u8> = [3u64, 5u64, 7u64].iter().flat_map(|v| v.to_le_bytes()).collect();
+            push_t("m.layer_multipliers", "I64", vec![3], &mults);
+            for s in 0..num_shards {
+                let mut tr = Vec::with_capacity(shard_rows * cols * 2);
+                for r in 0..shard_rows {
+                    tr.extend_from_slice(&f16::from_f32(1.0).to_le_bytes());
+                    for _ in 1..cols {
+                        tr.extend_from_slice(&((s * 17 + r * 3 + 1) as u16).to_le_bytes());
+                    }
+                }
+                let tname = if num_shards == 1 {
+                    "m.trellis".to_string()
+                } else {
+                    format!("m.shard_{s}.trellis")
+                };
+                push_t(&tname, "I16", vec![shard_rows, cols], &tr);
+            }
+            let hbytes = serde_json::to_vec(&serde_json::Value::Object(hdr)).unwrap();
+            let tmp = std::env::temp_dir().join(format!("ple_test_h{head_dim}_k{k_bits}.safetensors"));
+            {
+                let mut f = std::fs::File::create(&tmp).unwrap();
+                f.write_all(&(hbytes.len() as u64).to_le_bytes()).unwrap();
+                f.write_all(&hbytes).unwrap();
+                f.write_all(&body).unwrap();
+            }
+            let tbl = PleNgramTable::open(&tmp).unwrap();
+            let mut out = vec![0.0f32; tbl.embed_dim()];
+            tbl.gather_token(5, 7, 11, &mut out).unwrap();
+            assert_eq!(out.len(), num_heads * head_dim);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }

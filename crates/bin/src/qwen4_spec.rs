@@ -55,16 +55,34 @@ fn draft_margin_bucket(margin: f32) -> u8 {
     b
 }
 
-struct DraftCosts {
+#[derive(Clone, Copy)]
+pub(crate) struct DraftCosts {
     verify_ms: [f32; 9],
     mtp_ms: f32,
 }
 
 impl DraftCosts {
-    fn default_bosgame() -> Self {
+    fn from_model_scale(cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig, model: &barekrnl_amd::qwen4_model::Qwen4GpuModel) -> Self {
+        let base_ver = [0.0f32, 26.0, 33.4, 36.2, 39.8, 45.9, 50.1, 52.8, 55.5];
+        let ek2 = model.layers.first().map_or(8, |l| l.moe.experts_gate.k2) as f32;
+        let dk2 = model.layers.first().map_or(12, |l| match &l.attn {
+            Qwen4AttnWeights::Gdn { in_proj_qkv, .. } => in_proj_qkv.k2,
+            Qwen4AttnWeights::Qsa { q_proj, .. } => q_proj.k2,
+        }) as f32;
+        let d = cfg.hidden_size as f32;
+        let inter = cfg.moe_intermediate_size as f32;
+        let per_layer_score = (d * d * dk2.max(4.0) / 16.0)
+            + (cfg.num_experts_per_tok as f32) * (d * inter * 3.0 * ek2.max(4.0) / 16.0);
+        let active_score = (cfg.num_hidden_layers as f32) * per_layer_score;
+        let base_score = 48.0 * ((2560.0 * 2560.0 * 12.0 / 16.0) + 8.0 * (2560.0 * 1024.0 * 3.0 * 8.0 / 16.0));
+        let scale = (active_score / base_score).clamp(0.15, 4.0);
+        let mut verify_ms = [0.0f32; 9];
+        for i in 1..=8 {
+            verify_ms[i] = base_ver[i] * scale;
+        }
         Self {
-            verify_ms: [0.0, 26.0, 33.4, 36.2, 39.8, 45.9, 50.1, 52.8, 55.5],
-            mtp_ms: 0.90,
+            verify_ms,
+            mtp_ms: (0.90 * scale).clamp(0.20, 3.0),
         }
     }
 
@@ -72,6 +90,76 @@ impl DraftCosts {
     fn step_ms(&self, drafts: usize) -> f32 {
         self.verify_ms[(drafts + 1).clamp(1, 8)] + self.mtp_ms * (drafts as f32)
     }
+
+    #[inline]
+    pub(crate) fn observe_verify(&mut self, proposed: usize, step_verify_ms: f32) {
+        let m_used = proposed + 1;
+        if (1..=8).contains(&m_used) && step_verify_ms.is_finite() && step_verify_ms > 0.0 {
+            let prev = self.verify_ms[m_used];
+            self.verify_ms[m_used] = 0.85 * prev + 0.15 * step_verify_ms;
+        }
+    }
+
+    fn load_from_path(path: &std::path::Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let arr = val.get("verify_ms")?.as_array()?;
+        if arr.len() != 9 {
+            return None;
+        }
+        let mut verify_ms = [0.0f32; 9];
+        for (i, v) in arr.iter().enumerate() {
+            verify_ms[i] = v.as_f64()? as f32;
+        }
+        if verify_ms[1] <= 0.0 || !verify_ms[1].is_finite() {
+            return None;
+        }
+        let mtp_ms = val.get("mtp_ms")?.as_f64()? as f32;
+        if mtp_ms <= 0.0 || !mtp_ms.is_finite() {
+            return None;
+        }
+        Some(Self { verify_ms, mtp_ms })
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = serde_json::json!({
+            "verify_ms": self.verify_ms,
+            "mtp_ms": self.mtp_ms,
+        });
+        std::fs::write(path, serde_json::to_string_pretty(&payload)?)
+    }
+}
+
+fn model_cost_cache_path(
+    arch: &str,
+    cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
+    model: &barekrnl_amd::qwen4_model::Qwen4GpuModel,
+) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?;
+    let arch_sanitized: String = arch
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let ek2 = model.layers.first().map_or(0, |l| l.moe.experts_gate.k2);
+    let dk2 = model.layers.first().map_or(0, |l| match &l.attn {
+        Qwen4AttnWeights::Gdn { in_proj_qkv, .. } => in_proj_qkv.k2,
+        Qwen4AttnWeights::Qsa { q_proj, .. } => q_proj.k2,
+    });
+    Some(dir.join("barekrnl").join(format!(
+        "draft_costs_{}_{}x{}_e{}x{}_k{}_{}.json",
+        arch_sanitized,
+        cfg.hidden_size,
+        cfg.num_hidden_layers,
+        cfg.num_experts,
+        cfg.moe_intermediate_size,
+        ek2,
+        dk2,
+    )))
 }
 
 pub(crate) struct DraftCalibration {
@@ -162,6 +250,170 @@ impl DraftValue {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn hc_frag_scratch_bytes(hc_lowrank: usize, hc_count: usize) -> usize {
+    let max_rows = hc_lowrank + hc_count;
+    let max_pad_rows = max_rows.div_ceil(16).div_ceil(3) * 48;
+    let part_bytes = (16 * 8 * max_pad_rows * 4 + 255) & !255;
+    let thi_bytes = (8 * hc_lowrank * 2 + 255) & !255;
+    (part_bytes + 4096 + 2 * thi_bytes).max(256 * 1024)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_hc_frag_split_gen(
+    session: &Qwen4Session,
+    sp: &BatchedVerifyState,
+    hc: &barekrnl_amd::qwen4_model::GpuHcMixer,
+    frag: &HipDevBuf,
+    u_frag_buf: &HipDevBuf,
+    h_in_ptr: u64,
+    x_out_ptr: u64,
+    d: usize,
+    l: usize,
+    eps: f32,
+    m_toks: usize,
+    hc_t0: &mut Option<Instant>,
+    hc_down_prof: &std::sync::atomic::AtomicU64,
+    hc_up_prof: &std::sync::atomic::AtomicU64,
+    stream: HipStream,
+) -> Result<(), String> {
+    let use_hi_only = std::env::var_os("BAREKRNL_NO_HC_MIX_HI").is_none();
+    let k_ngr = hc.fn_q8.rows.div_ceil(16).div_ceil(3);
+    let k_pad_rows = k_ngr * 48;
+    let k_ld = d / 4 + 16;
+    let l_tiles = l / 16;
+    let part_bytes = ((16 * 8 * k_pad_rows * 4 + 255) & !255) as u64;
+    let thi_bytes = ((8 * l * 2 + 255) & !255) as u64;
+    let sc_base = sp.hc_w2_scratch.ptr;
+    let mut f_frag = frag.ptr;
+    let mut f_sc = hc.fn_q8.scales_f16.ptr;
+    let mut hp = h_in_ptr;
+    let mut sc_part = sc_base;
+    let mut sc_pss = sc_base + part_bytes;
+    let mut num_rows = hc.fn_q8.rows as i32;
+    let mut mi = m_toks as i32;
+    let mut di = d as i32;
+    let mut li = l as i32;
+    let mut dn_args = [
+        &mut f_frag as *mut _ as *mut c_void,
+        &mut f_sc as *mut _ as *mut c_void,
+        &mut hp as *mut _ as *mut c_void,
+        &mut sc_part as *mut _ as *mut c_void,
+        &mut sc_pss as *mut _ as *mut c_void,
+        &mut num_rows as *mut _ as *mut c_void,
+        &mut mi as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut li as *mut _ as *mut c_void,
+    ];
+    session.rt.launch_kernel(
+        if use_hi_only {
+            "hc_down_frag_wmma_hi_gen_m8_f32"
+        } else {
+            "hc_down_frag_wmma_gen_m8_f32"
+        },
+        ((k_ngr * 16) as u32, 1, 1),
+        (128, 1, 1),
+        ((if use_hi_only { 1 } else { 2 }) * m_toks * k_ld * 2) as u32,
+        stream,
+        &mut dn_args,
+    )?;
+    if let Some(t0) = hc_t0.take() {
+        session.rt.sync_stream_fast()?;
+        hc_down_prof.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        *hc_t0 = Some(Instant::now());
+    }
+
+    let mut ip = sp.hc_inj_m.ptr;
+    let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
+    let mut eps_v = eps;
+    let mut u_frag = u_frag_buf.ptr;
+    let mut u_sc = hc.up_q8.scales_f16.ptr;
+    let mut nf = hc.norm_f16.ptr;
+    let mut xo = x_out_ptr;
+    let use_mid_fuse = d == 2560 && l == 320 && std::env::var_os("BAREKRNL_HC_MID_FUSE").is_some();
+    if !use_mid_fuse {
+        let mut sc_inv = sc_pss + 1536;
+        let mut sc_thi = sc_inv + 256;
+        let mut sc_tlo = sc_thi + thi_bytes;
+        let mut mid_args = [
+            &mut sc_part as *mut _ as *mut c_void,
+            &mut sc_pss as *mut _ as *mut c_void,
+            &mut sc_inv as *mut _ as *mut c_void,
+            &mut sc_thi as *mut _ as *mut c_void,
+            &mut sc_tlo as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut num_rows as *mut _ as *mut c_void,
+            &mut hi as *mut _ as *mut c_void,
+            &mut eps_v as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut di as *mut _ as *mut c_void,
+            &mut li as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            "hc_mid_frag_gen_m8_f32",
+            (4, 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut mid_args,
+        )?;
+
+        let mut up_args = [
+            &mut u_frag as *mut _ as *mut c_void,
+            &mut u_sc as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut sc_inv as *mut _ as *mut c_void,
+            &mut sc_thi as *mut _ as *mut c_void,
+            &mut sc_tlo as *mut _ as *mut c_void,
+            &mut xo as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut di as *mut _ as *mut c_void,
+            &mut li as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            if use_hi_only {
+                "hc_up_frag_wmma_hi_gen_m8_f32"
+            } else {
+                "hc_up_frag_wmma_gen_m8_f32"
+            },
+            ((d / 16) as u32, 1, 1),
+            (256, 1, 1),
+            (m_toks * ((if use_hi_only { 1 } else { 2 }) * l_tiles * 32 + 8 * 17 * 4)) as u32,
+            stream,
+            &mut up_args,
+        )?;
+    } else {
+        let mut mid_up_args = [
+            &mut u_frag as *mut _ as *mut c_void,
+            &mut u_sc as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut sc_part as *mut _ as *mut c_void,
+            &mut sc_pss as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut xo as *mut _ as *mut c_void,
+            &mut num_rows as *mut _ as *mut c_void,
+            &mut hi as *mut _ as *mut c_void,
+            &mut eps_v as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            "hc_mid_up_frag_wmma_m8_f32",
+            (160, 1, 1),
+            (256, 1, 1),
+            (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
+            stream,
+            &mut mid_up_args,
+        )?;
+    }
+    if let Some(t0) = hc_t0.take() {
+        session.rt.sync_stream_fast()?;
+        hc_up_prof.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 fn launch_exl3_wmma_m16(
     rt: &HipRuntime,
     w: &GpuExl3Weight,
@@ -301,7 +553,7 @@ fn build_batch_ring_group(
         )
     })?;
     let n_items = items.len() as i32;
-    let grid_x = (items.len() as u32).clamp(1, ring_grid_max());
+    let grid_x = (items.len() as u32).clamp(1, ring_grid_max(rt.isa.cu_count));
     Ok(Some(DenseRingGroup {
         jobs_dev,
         items_dev,
@@ -311,30 +563,31 @@ fn build_batch_ring_group(
     }))
 }
 
-fn ring_grid_max() -> u32 {
+fn ring_grid_max(cu_count: u32) -> u32 {
     static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("BAREKRNL_RING_GRID_MAX")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .map(|v| v.max(1))
-            .unwrap_or(80)
+            .unwrap_or_else(|| (cu_count * 2).max(16))
     })
 }
 
-fn moe_sg_grid(m_toks: usize) -> u32 {
+fn moe_sg_grid(cu_count: u32, m_toks: usize) -> u32 {
     if let Some(v) = std::env::var("BAREKRNL_MOE_SG_GRID")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
     {
-        return v.clamp(20, 160);
+        return v.clamp(1, (cu_count * 4).max(160));
     }
+    let cu = cu_count.max(1);
     if m_toks <= 4 {
-        40
+        cu
     } else if m_toks <= 8 {
-        60
+        (cu * 3) / 2
     } else {
-        120
+        cu * 3
     }
 }
 
@@ -508,6 +761,9 @@ pub(crate) struct BatchedVerifyState {
     pub(crate) lookahead_ready_ev: Option<HipEvent>,
     pub(crate) lookahead_done_ev: Option<HipEvent>,
     pub(crate) lookahead_epoch: std::cell::Cell<u32>,
+    pub(crate) draft_costs: DraftCosts,
+    pub(crate) draft_costs_cache_path: Option<std::path::PathBuf>,
+    pub(crate) draft_costs_calibrated: bool,
 }
 
 impl BatchedVerifyState {
@@ -538,7 +794,10 @@ impl BatchedVerifyState {
         let hc_inv_m = HipDevBuf::alloc(rt.api.clone(), m * s * 4)?;
         let hc_ctl_m = HipDevBuf::alloc(rt.api.clone(), 16 * 4)?;
         hc_ctl_m.zero()?;
-        let hc_w2_scratch = HipDevBuf::alloc(rt.api.clone(), 256 * 1024)?;
+        let hc_w2_scratch = HipDevBuf::alloc(
+            rt.api.clone(),
+            hc_frag_scratch_bytes(cfg.hc_lowrank, cfg.hc_count),
+        )?;
         hc_w2_scratch.zero()?;
         let x_m = HipDevBuf::alloc(rt.api.clone(), m * d * 4)?;
         let y_m = HipDevBuf::alloc(rt.api.clone(), m * d * 4)?;
@@ -1128,6 +1387,15 @@ impl BatchedVerifyState {
             lookahead_ready_ev,
             lookahead_done_ev,
             lookahead_epoch: std::cell::Cell::new(0),
+            draft_costs_cache_path: model_cost_cache_path(&rt.isa.gcn_arch_name, cfg, model),
+            draft_costs_calibrated: model_cost_cache_path(&rt.isa.gcn_arch_name, cfg, model)
+                .as_deref()
+                .and_then(DraftCosts::load_from_path)
+                .is_some(),
+            draft_costs: model_cost_cache_path(&rt.isa.gcn_arch_name, cfg, model)
+                .as_deref()
+                .and_then(DraftCosts::load_from_path)
+                .unwrap_or_else(|| DraftCosts::from_model_scale(cfg, model)),
         })
     }
 
@@ -1332,132 +1600,31 @@ fn run_hc_read_m_from(
         && hc.is_packed_up
         && !hc.is_q4
         && (1..=8).contains(&m_toks)
-        && d == 2560
+        && d.is_multiple_of(256)
+        && d <= 4096
         && s == 4
-        && l == 320
-        && hc.fn_q8.rows <= 336
+        && l.is_multiple_of(64)
+        && l <= 512
+        && hc.fn_q8.rows <= l + 16
         && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
     {
-        let use_hi_only = std::env::var_os("BAREKRNL_NO_HC_MIX_HI").is_none();
-        let sc_base = sp.hc_w2_scratch.ptr;
-        let mut f_frag = frag.ptr;
-        let mut f_sc = hc.fn_q8.scales_f16.ptr;
-        let mut hp = h_in_ptr;
-        let mut sc_part = sc_base;
-        let mut sc_pss = sc_base + 172032;
-        let mut num_rows = hc.fn_q8.rows as i32;
-        let mut mi = m_toks as i32;
-        let mut dn_args = [
-            &mut f_frag as *mut _ as *mut c_void,
-            &mut f_sc as *mut _ as *mut c_void,
-            &mut hp as *mut _ as *mut c_void,
-            &mut sc_part as *mut _ as *mut c_void,
-            &mut sc_pss as *mut _ as *mut c_void,
-            &mut num_rows as *mut _ as *mut c_void,
-            &mut mi as *mut _ as *mut c_void,
-        ];
-        session.rt.launch_kernel(
-            if use_hi_only {
-                "hc_down_frag_wmma_hi_m8_f32"
-            } else {
-                "hc_down_frag_wmma_m8_f32"
-            },
-            (112, 1, 1),
-            (128, 1, 1),
-            ((if use_hi_only { 1 } else { 2 }) * m_toks * 656 * 2) as u32,
+        return launch_hc_frag_split_gen(
+            session,
+            sp,
+            hc,
+            frag,
+            u_frag_buf,
+            h_in_ptr,
+            x_out_ptr,
+            d,
+            l,
+            cfg.rms_norm_eps,
+            m_toks,
+            &mut hc_t0,
+            &HC_DOWN_PROF_NS,
+            &HC_UP_PROF_NS,
             stream,
-            &mut dn_args,
-        )?;
-        if let Some(t0) = hc_t0.take() {
-            session.rt.sync_stream_fast()?;
-            HC_DOWN_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            hc_t0 = Some(Instant::now());
-        }
-
-        let mut ip = sp.hc_inj_m.ptr;
-        let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
-        let mut eps = cfg.rms_norm_eps;
-        let mut u_frag = u_frag_buf.ptr;
-        let mut u_sc = hc.up_q8.scales_f16.ptr;
-        let mut nf = hc.norm_f16.ptr;
-        let mut xo = x_out_ptr;
-        if std::env::var_os("BAREKRNL_HC_MID_FUSE").is_none() {
-            let mut sc_inv = sc_base + 173568;
-            let mut sc_thi = sc_base + 173696;
-            let mut sc_tlo = sc_base + 178816;
-            let mut mid_args = [
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut sc_inv as *mut _ as *mut c_void,
-                &mut sc_thi as *mut _ as *mut c_void,
-                &mut sc_tlo as *mut _ as *mut c_void,
-                &mut ip as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut hi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                "hc_mid_frag_m8_f32",
-                (4, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut mid_args,
-            )?;
-
-            let mut up_args = [
-                &mut u_frag as *mut _ as *mut c_void,
-                &mut u_sc as *mut _ as *mut c_void,
-                &mut nf as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut sc_inv as *mut _ as *mut c_void,
-                &mut sc_thi as *mut _ as *mut c_void,
-                &mut sc_tlo as *mut _ as *mut c_void,
-                &mut xo as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                if use_hi_only {
-                    "hc_up_frag_wmma_hi_m8_f32"
-                } else {
-                    "hc_up_frag_wmma_m8_f32"
-                },
-                (160, 1, 1),
-                (256, 1, 1),
-                (m_toks * ((if use_hi_only { 1 } else { 2 }) * 20 * 32 + 8 * 17 * 4)) as u32,
-                stream,
-                &mut up_args,
-            )?;
-        } else {
-            let mut mid_up_args = [
-                &mut u_frag as *mut _ as *mut c_void,
-                &mut u_sc as *mut _ as *mut c_void,
-                &mut nf as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut ip as *mut _ as *mut c_void,
-                &mut xo as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut hi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                "hc_mid_up_frag_wmma_m8_f32",
-                (160, 1, 1),
-                (256, 1, 1),
-                (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
-                stream,
-                &mut mid_up_args,
-            )?;
-        }
-        if let Some(t0) = hc_t0 {
-            session.rt.sync_stream_fast()?;
-            HC_UP_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        return Ok(());
+        );
     }
 
     let use_hc_wmma = !hc.is_q4
@@ -1554,132 +1721,31 @@ fn run_hc_read_m_from(
         && hc.is_packed_up
         && !hc.is_q4
         && (1..=8).contains(&m_toks)
-        && d == 2560
+        && d.is_multiple_of(256)
+        && d <= 4096
         && s == 4
-        && l == 320
-        && hc.fn_q8.rows <= 336
+        && l.is_multiple_of(64)
+        && l <= 512
+        && hc.fn_q8.rows <= l + 16
         && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
     {
-        let use_hi_only = std::env::var_os("BAREKRNL_NO_HC_MIX_HI").is_none();
-        let sc_base = sp.hc_w2_scratch.ptr;
-        let mut f_frag = frag.ptr;
-        let mut f_sc = hc.fn_q8.scales_f16.ptr;
-        let mut hp = h_in_ptr;
-        let mut sc_part = sc_base;
-        let mut sc_pss = sc_base + 172032;
-        let mut num_rows = hc.fn_q8.rows as i32;
-        let mut mi = m_toks as i32;
-        let mut dn_args = [
-            &mut f_frag as *mut _ as *mut c_void,
-            &mut f_sc as *mut _ as *mut c_void,
-            &mut hp as *mut _ as *mut c_void,
-            &mut sc_part as *mut _ as *mut c_void,
-            &mut sc_pss as *mut _ as *mut c_void,
-            &mut num_rows as *mut _ as *mut c_void,
-            &mut mi as *mut _ as *mut c_void,
-        ];
-        session.rt.launch_kernel(
-            if use_hi_only {
-                "hc_down_frag_wmma_hi_m8_f32"
-            } else {
-                "hc_down_frag_wmma_m8_f32"
-            },
-            (112, 1, 1),
-            (128, 1, 1),
-            ((if use_hi_only { 1 } else { 2 }) * m_toks * 656 * 2) as u32,
+        return launch_hc_frag_split_gen(
+            session,
+            sp,
+            hc,
+            frag,
+            u_frag_buf,
+            h_in_ptr,
+            x_out_ptr,
+            d,
+            l,
+            cfg.rms_norm_eps,
+            m_toks,
+            &mut hc_t0,
+            &HC_DOWN_PROF_NS,
+            &HC_UP_PROF_NS,
             stream,
-            &mut dn_args,
-        )?;
-        if let Some(t0) = hc_t0.take() {
-            session.rt.sync_stream_fast()?;
-            HC_DOWN_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-            hc_t0 = Some(Instant::now());
-        }
-
-        let mut ip = sp.hc_inj_m.ptr;
-        let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
-        let mut eps = cfg.rms_norm_eps;
-        let mut u_frag = u_frag_buf.ptr;
-        let mut u_sc = hc.up_q8.scales_f16.ptr;
-        let mut nf = hc.norm_f16.ptr;
-        let mut xo = x_out_ptr;
-        if std::env::var_os("BAREKRNL_HC_MID_FUSE").is_none() {
-            let mut sc_inv = sc_base + 173568;
-            let mut sc_thi = sc_base + 173696;
-            let mut sc_tlo = sc_base + 178816;
-            let mut mid_args = [
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut sc_inv as *mut _ as *mut c_void,
-                &mut sc_thi as *mut _ as *mut c_void,
-                &mut sc_tlo as *mut _ as *mut c_void,
-                &mut ip as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut hi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                "hc_mid_frag_m8_f32",
-                (4, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut mid_args,
-            )?;
-
-            let mut up_args = [
-                &mut u_frag as *mut _ as *mut c_void,
-                &mut u_sc as *mut _ as *mut c_void,
-                &mut nf as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut sc_inv as *mut _ as *mut c_void,
-                &mut sc_thi as *mut _ as *mut c_void,
-                &mut sc_tlo as *mut _ as *mut c_void,
-                &mut xo as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                if use_hi_only {
-                    "hc_up_frag_wmma_hi_m8_f32"
-                } else {
-                    "hc_up_frag_wmma_m8_f32"
-                },
-                (160, 1, 1),
-                (256, 1, 1),
-                (m_toks * ((if use_hi_only { 1 } else { 2 }) * 20 * 32 + 8 * 17 * 4)) as u32,
-                stream,
-                &mut up_args,
-            )?;
-        } else {
-            let mut mid_up_args = [
-                &mut u_frag as *mut _ as *mut c_void,
-                &mut u_sc as *mut _ as *mut c_void,
-                &mut nf as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut sc_part as *mut _ as *mut c_void,
-                &mut sc_pss as *mut _ as *mut c_void,
-                &mut ip as *mut _ as *mut c_void,
-                &mut xo as *mut _ as *mut c_void,
-                &mut num_rows as *mut _ as *mut c_void,
-                &mut hi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            session.rt.launch_kernel(
-                "hc_mid_up_frag_wmma_m8_f32",
-                (160, 1, 1),
-                (256, 1, 1),
-                (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
-                stream,
-                &mut mid_up_args,
-            )?;
-        }
-        if let Some(t0) = hc_t0 {
-            session.rt.sync_stream_fast()?;
-            HC_UP_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        return Ok(());
+        );
     }
     if use_hc_wmma {
         let mut d_args = [
@@ -1911,7 +1977,7 @@ pub(crate) fn run_qsa_proj_m(
     session
         .rt
         .launch_hadamard128_in_m(sp.x_m.ptr, 0, &slots, d as i32, m_toks, stream)?;
-    if (9..=16).contains(&m_toks)
+    if ((9..=16).contains(&m_toks) || ring_in.is_none())
         && q_proj.out_dim.is_multiple_of(128)
         && k_proj.out_dim.is_multiple_of(128)
         && v_proj.out_dim.is_multiple_of(128)
@@ -2311,7 +2377,7 @@ pub(crate) fn run_qsa_out_m(
         m_toks,
         stream,
     )?;
-    if (9..=16).contains(&m_toks) && o_proj.out_dim.is_multiple_of(128) {
+    if ((9..=16).contains(&m_toks) || ring_out.is_none()) && o_proj.out_dim.is_multiple_of(128) {
         launch_exl3_wmma_m16(
             &session.rt,
             o_proj,
@@ -2588,7 +2654,7 @@ pub(crate) fn run_moe_layer_m(
         sp.sg_ctl_m.ptr,
         sp.moe_counts_m.ptr,
         m_toks,
-        moe_sg_grid(m_toks),
+        moe_sg_grid(session.rt.isa.cu_count, m_toks),
         stream,
     )?;
 
@@ -2840,6 +2906,7 @@ impl Qwen4Session {
         let warm_lg: Vec<u32> = (1u32..=72).collect();
         let _ = self.prefill_chunked(&warm_lg, None)?;
         let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+        self.calibrate_draft_costs_if_needed(&warm_lg)?;
         let _ = self.verify_and_commit_greedy_tree(
             4,
             &DraftPlan {
@@ -2858,6 +2925,93 @@ impl Qwen4Session {
         )?;
         self.flush_pending_gdn_commit()?;
         self.reset_state()
+    }
+
+    fn calibrate_draft_costs_if_needed(&mut self, warm_toks: &[u32]) -> Result<(), String> {
+        let should_cal = {
+            let Some(ref sp) = self.spec else {
+                return Ok(());
+            };
+            !sp.draft_costs_calibrated
+                && std::env::var_os("BAREKRNL_SKIP_COST_CAL").is_none()
+                && std::env::var_os("BAREKRNL_NO_GRAPH_WARMUP").is_none()
+                && std::env::var_os("BAREKRNL_NO_VERIFY_GRAPH").is_none()
+                && !verify_stage_prof_enabled()
+                && self.model.is_all_experts_ready()
+        };
+        if !should_cal {
+            return Ok(());
+        }
+        let mut v = self.spec.as_ref().unwrap().draft_costs.verify_ms;
+        for &m in &[1usize, 2, 4, 6, 8] {
+            if m <= warm_toks.len() && self.pos + m <= self.max_seq {
+                let _ = self.forward_verify_batch(&warm_toks[..m])?;
+                let t0 = Instant::now();
+                let _ = self.forward_verify_batch(&warm_toks[..m])?;
+                v[m] = t0.elapsed().as_secs_f32() * 1e3;
+            }
+        }
+        v[3] = 0.5 * (v[2] + v[4]);
+        v[5] = 0.5 * (v[4] + v[6]);
+        v[7] = 0.5 * (v[6] + v[8]);
+
+        let mut mtp_ms = self.spec.as_ref().unwrap().draft_costs.mtp_ms;
+        if self.model.mtp.is_some() && self.pos > 0 {
+            let (bucket, kind_flag, exec_opt) = {
+                let sp = self.spec.as_ref().unwrap();
+                let use_q2 = sp.mtp_lm_q2_data.is_some() && sp.mtp_lm_q2_sc.is_some();
+                let use_full_exl3 = std::env::var_os("BAREKRNL_MTP_FULL_VOCAB").is_some();
+                let cfg = &self.model.cfg;
+                let eval_vocab = if use_q2 && !use_full_exl3 {
+                    65536usize.min(cfg.vocab_size)
+                } else {
+                    cfg.vocab_size
+                };
+                let kind_flag = if use_q2 && !use_full_exl3 {
+                    if eval_vocab < cfg.vocab_size { 4u8 } else { 3u8 }
+                } else {
+                    0u8
+                };
+                let bucket = sp.h_m.ptr as usize;
+                let exec_opt = {
+                    let cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
+                    cache.get(&GraphKey {
+                        batch_tokens: 1,
+                        proposal_kind: 0xC0 | kind_flag,
+                        kv_seq_bucket: bucket,
+                    })
+                };
+                (bucket, kind_flag, exec_opt)
+            };
+            let _ = (bucket, kind_flag);
+            if let Some(exec) = exec_opt {
+                let cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
+                cache.launch(exec, self.rt.stream)?;
+                self.rt.sync_stream_fast()?;
+                let t0 = Instant::now();
+                cache.launch(exec, self.rt.stream)?;
+                self.rt.sync_stream_fast()?;
+                mtp_ms = (t0.elapsed().as_secs_f32() * 1e3).clamp(0.10, 5.0);
+            }
+        }
+
+        let cache_path = {
+            let sp = self.spec.as_mut().unwrap();
+            sp.draft_costs = DraftCosts { verify_ms: v, mtp_ms };
+            sp.draft_costs_calibrated = true;
+            sp.draft_costs_cache_path.clone()
+        };
+        if let Some(ref p) = cache_path {
+            if let Err(e) = self.spec.as_ref().unwrap().draft_costs.save_to_path(p) {
+                eprintln!("[barekrnl] warning: failed saving DraftCosts cache to {}: {e}", p.display());
+            } else {
+                eprintln!(
+                    "[barekrnl] calibrated DraftCosts verify_ms=[{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}] mtp_ms={:.2} -> {}",
+                    v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], mtp_ms, p.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn invalidate_spec_graphs(&self) {
@@ -3512,7 +3666,10 @@ impl Qwen4Session {
                         && std::env::var_os("BAREKRNL_SPEC_NO_DUAL_QUEUE").is_none()
                         && sp.layer_ring_qkv_m[l].is_some()
                         && sp.layer_ring_z_m[l].is_some();
-                    if use_wmma16 {
+                    if ((9..=16).contains(&m_toks) || sp.layer_ring_in_m[l].is_none())
+                        && in_proj_qkv.out_dim.is_multiple_of(128)
+                        && in_proj_z.out_dim.is_multiple_of(128)
+                    {
                         launch_exl3_wmma_m16(
                             &self.rt,
                             in_proj_qkv,
@@ -3830,7 +3987,9 @@ impl Qwen4Session {
                             stream,
                         )?;
                     }
-                    if (9..=16).contains(&m_toks) && out_proj.out_dim.is_multiple_of(128) {
+                    if ((9..=16).contains(&m_toks) || sp.layer_ring_out_m[l].is_none())
+                        && out_proj.out_dim.is_multiple_of(128)
+                    {
                         launch_exl3_wmma_m16(
                             &self.rt,
                             out_proj,
@@ -3963,7 +4122,9 @@ impl Qwen4Session {
                 m_toks,
                 aux_stream,
             )?;
-            if (9..=16).contains(&m_toks) && self.model.lm_head.out_dim.is_multiple_of(128) {
+            if ((9..=16).contains(&m_toks) || sp.async_head_ring_m.is_none())
+                && self.model.lm_head.out_dim.is_multiple_of(128)
+            {
                 launch_exl3_wmma_m16(
                     &self.rt,
                     &self.model.lm_head,
@@ -4186,7 +4347,9 @@ impl Qwen4Session {
         )];
         self.rt
             .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, m_toks, stream)?;
-        if (9..=16).contains(&m_toks) && self.model.lm_head.out_dim.is_multiple_of(128) {
+        if ((9..=16).contains(&m_toks) || sp.lm_head_ring_m.is_none())
+            && self.model.lm_head.out_dim.is_multiple_of(128)
+        {
             launch_exl3_wmma_m16(
                 &self.rt,
                 &self.model.lm_head,
@@ -6148,7 +6311,7 @@ impl Qwen4Session {
                     let prior_override: Option<f32> = std::env::var("BAREKRNL_DRAFT_PRIOR")
                         .ok()
                         .and_then(|s| s.parse::<f32>().ok());
-                    let costs = DraftCosts::default_bosgame();
+                    let costs = self.spec.as_ref().unwrap().draft_costs;
                     let mut dv = DraftValue::default();
                     let mut drafts = Vec::with_capacity(k_steps);
                     let mut buckets = Vec::with_capacity(k_steps);
@@ -6808,6 +6971,11 @@ impl Qwen4Session {
             }
             let step_verify_ms = tv0.elapsed().as_secs_f64() * 1e3;
             verify_ms += step_verify_ms;
+            if !verify_stage_prof_enabled()
+                && let Some(ref mut sp) = self.spec
+            {
+                sp.draft_costs.observe_verify(proposed, step_verify_ms as f32);
+            }
             let n_acc_drafts = accepted.len().saturating_sub(1);
             if !plan.margin_buckets.is_empty() {
                 draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
