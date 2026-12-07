@@ -1729,22 +1729,22 @@ void gdn_scan_prefill_f16state_f32(
     gdn_scan_prefill_core<true>(qkv_conv_m, q_norm, k_norm, g_decay, beta_arr, state_f16, out_m, k_heads, v_heads, B, v_t_opt, out_is_hb);
 }
 
-// Register-resident FP32-state / FP16-IO GDN prefill scan (`uint4` x4 k/q loads + r+1 prefetch + HW rcp).
-template <int BlockThreads>
+// Register-resident FP32/FP16-state / FP16-IO GDN prefill scan (`uint4` x4 k/q loads + r+1 prefetch + HW rcp).
+template <int BlockThreads, bool UseF16State = false>
 __device__ __forceinline__ void gdn_scan_prefill_f16io_impl(
     const __half* __restrict__ qkv_conv_m,
     const __half* __restrict__ q_norm,
     const __half* __restrict__ k_norm,
     const float* __restrict__ g_decay,
     const float* __restrict__ beta_arr,
-    float* __restrict__ state_f32,
+    void* __restrict__ state_ptr,
     __half* __restrict__ out_m,
     int k_heads,
     int v_heads,
     int B,
     const __half* __restrict__ v_t_opt,
     int out_is_hb,
-    float* __restrict__ ckpt_state_opt,
+    void* __restrict__ ckpt_state_opt,
     int ckpt_len
 ) {
     constexpr int WavesPerBlk = BlockThreads >> 5;
@@ -1773,7 +1773,13 @@ __device__ __forceinline__ void gdn_scan_prefill_f16io_impl(
     float S[32];
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
-        S[i] = state_f32[state_head_base + static_cast<size_t>(i) * 128];
+        if constexpr (UseF16State) {
+            const uint16_t* st_u16 = reinterpret_cast<const uint16_t*>(state_ptr);
+            S[i] = f16_bits_to_f32(st_u16[state_head_base + static_cast<size_t>(i) * 128]);
+        } else {
+            const float* st_f32 = reinterpret_cast<const float*>(state_ptr);
+            S[i] = st_f32[state_head_base + static_cast<size_t>(i) * 128];
+        }
     }
 
     auto load_row_inputs = [&](int r, uint4 (&ku)[4], uint4 (&qu)[4], float& v, float& decay, float& beta) {
@@ -1863,7 +1869,14 @@ __device__ __forceinline__ void gdn_scan_prefill_f16io_impl(
         if (ckpt_state_opt && ckpt_len > 0 && r == ckpt_len - 1) {
 #pragma unroll
             for (int i = 0; i < 32; ++i) {
-                ckpt_state_opt[state_head_base + static_cast<size_t>(i) * 128] = S[i] * scale;
+                if constexpr (UseF16State) {
+                    uint16_t* ck_u16 = reinterpret_cast<uint16_t*>(ckpt_state_opt);
+                    const __half sh = __float2half_rn(S[i] * scale);
+                    ck_u16[state_head_base + static_cast<size_t>(i) * 128] = *reinterpret_cast<const uint16_t*>(&sh);
+                } else {
+                    float* ck_f32 = reinterpret_cast<float*>(ckpt_state_opt);
+                    ck_f32[state_head_base + static_cast<size_t>(i) * 128] = S[i] * scale;
+                }
             }
         }
 
@@ -1881,7 +1894,14 @@ __device__ __forceinline__ void gdn_scan_prefill_f16io_impl(
 
 #pragma unroll
     for (int i = 0; i < 32; ++i) {
-        state_f32[state_head_base + static_cast<size_t>(i) * 128] = S[i] * scale;
+        if constexpr (UseF16State) {
+            uint16_t* st_u16 = reinterpret_cast<uint16_t*>(state_ptr);
+            const __half sh = __float2half_rn(S[i] * scale);
+            st_u16[state_head_base + static_cast<size_t>(i) * 128] = *reinterpret_cast<const uint16_t*>(&sh);
+        } else {
+            float* st_f32 = reinterpret_cast<float*>(state_ptr);
+            st_f32[state_head_base + static_cast<size_t>(i) * 128] = S[i] * scale;
+        }
     }
 }
 
@@ -1903,8 +1923,33 @@ void gdn_scan_prefill_f16io_f32(
     float* __restrict__ ckpt_state_opt,
     int ckpt_len
 ) {
-    gdn_scan_prefill_f16io_impl<128>(
+    gdn_scan_prefill_f16io_impl<128, false>(
         qkv_conv_m, q_norm, k_norm, g_decay, beta_arr, state_f32, out_m,
+        k_heads, v_heads, B, v_t_opt, out_is_hb, ckpt_state_opt, ckpt_len
+    );
+}
+
+// FP16-state + FP16-IO GDN prefill scan (keeps 16K prefill at full speed AND emits FP16 GDN state).
+// Grid: `(v_heads * 4, 1, 1)`, Block: `(128, 1, 1)`.
+extern "C" __global__ __launch_bounds__(128, 6)
+void gdn_scan_prefill_f16io_f16state_f32(
+    const __half* __restrict__ qkv_conv_m,
+    const __half* __restrict__ q_norm,
+    const __half* __restrict__ k_norm,
+    const float* __restrict__ g_decay,
+    const float* __restrict__ beta_arr,
+    void* __restrict__ state_f16,
+    __half* __restrict__ out_m,
+    int k_heads,
+    int v_heads,
+    int B,
+    const __half* __restrict__ v_t_opt,
+    int out_is_hb,
+    void* __restrict__ ckpt_state_opt,
+    int ckpt_len
+) {
+    gdn_scan_prefill_f16io_impl<128, true>(
+        qkv_conv_m, q_norm, k_norm, g_decay, beta_arr, state_f16, out_m,
         k_heads, v_heads, B, v_t_opt, out_is_hb, ckpt_state_opt, ckpt_len
     );
 }
