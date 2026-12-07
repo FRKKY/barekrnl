@@ -106,6 +106,10 @@ async fn handle_models(State(st): State<AppState>) -> impl IntoResponse {
 struct CoreParametersReq {
     #[serde(default)]
     steering_scale: Option<f32>,
+    #[serde(default)]
+    loop_passes: Option<usize>,
+    #[serde(default)]
+    loop_exit_strength: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +165,12 @@ struct OpenAiChatReq {
     adapter: Option<serde_json::Value>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    loop_adapter: Option<String>,
+    #[serde(default)]
+    loop_passes: Option<usize>,
+    #[serde(default)]
+    loop_exit_strength: Option<f32>,
 }
 
 fn resolve_enable_thinking(
@@ -432,6 +442,12 @@ struct OpenAiCompReq {
     adapter: Option<serde_json::Value>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    loop_adapter: Option<String>,
+    #[serde(default)]
+    loop_passes: Option<usize>,
+    #[serde(default)]
+    loop_exit_strength: Option<f32>,
 }
 
 async fn handle_openai_completions(
@@ -517,6 +533,12 @@ struct AnthropicMsgReq {
     adapter: Option<serde_json::Value>,
     #[serde(default)]
     lora_scale: Option<f32>,
+    #[serde(default)]
+    loop_adapter: Option<String>,
+    #[serde(default)]
+    loop_passes: Option<usize>,
+    #[serde(default)]
+    loop_exit_strength: Option<f32>,
 }
 
 fn convert_anthropic_messages(system: &Option<serde_json::Value>, msgs: &[serde_json::Value]) -> Vec<ChatMessage> {
@@ -910,6 +932,9 @@ fn resolve_q4_addons(
     lora: Option<&serde_json::Value>,
     adapter: Option<&serde_json::Value>,
     lora_scale: Option<f32>,
+    loop_adapter: Option<&str>,
+    loop_passes: Option<usize>,
+    loop_exit_strength: Option<f32>,
 ) -> Result<(String, ActiveAddonPlan), Response> {
     let model_name = req_model
         .map(|s| s.to_string())
@@ -941,16 +966,32 @@ fn resolve_q4_addons(
     {
         lora_names.push(suffix.to_string());
     }
+    let eff_loop_name = loop_adapter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let eff_loop_passes = loop_passes.or_else(|| core_parameters.and_then(|c| c.loop_passes));
+    let eff_loop_exit = loop_exit_strength.or_else(|| core_parameters.and_then(|c| c.loop_exit_strength));
+    if let Some(es) = eff_loop_exit
+        && !es.is_finite()
+    {
+        return Err(bad_req("`loop_exit_strength` must be finite"));
+    }
     let overrides = RequestAddonOverrides {
         core_steering_scale: core_parameters.and_then(|c| c.steering_scale),
         steer_map,
         lora_names,
         lora_scale,
+        loop_name: eff_loop_name,
+        loop_passes: eff_loop_passes,
+        loop_exit_strength: eff_loop_exit,
     };
     let Some(addons_lock) = st.cohort.addons() else {
         if overrides.core_steering_scale.unwrap_or(0.0) != 0.0
             || !overrides.steer_map.is_empty()
             || !overrides.lora_names.is_empty()
+            || overrides.loop_name.is_some()
+            || overrides.loop_passes.unwrap_or(1) > 1
         {
             return Err(bad_req("addons are not supported on this backend"));
         }
@@ -1018,6 +1059,7 @@ async fn q4_handle_addons_load(
         "steer" | "steering" => AddonKind::Steering,
         "lora" | "adapter" => AddonKind::Lora,
         "ple" => AddonKind::Ple,
+        "loop" | "looping" => AddonKind::Loop,
         other => return bad_req(format!("unknown addon kind `{other}`")),
     };
     let mode = match req.mode.as_deref() {
@@ -1082,6 +1124,7 @@ async fn q4_handle_addons_unload(
         Some(k) => match k.to_ascii_lowercase().as_str() {
             "steer" | "steering" => Some(AddonKind::Steering),
             "lora" | "adapter" => Some(AddonKind::Lora),
+            "loop" | "looping" => Some(AddonKind::Loop),
             other => return bad_req(format!("cannot unload kind `{other}`")),
         },
     };
@@ -1113,10 +1156,12 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
         serde_json::json!({
             "steering": snap.steering.len(),
             "loras": snap.loras.len(),
+            "loops": snap.loops.len(),
             "ple": snap.ple.is_some(),
             "epoch": snap.epoch,
         })
     });
+    let (df_loaded, df_bs, df_tap, df_calls, df_al) = st.cohort.dflash_stats();
     Json(serde_json::json!({
         "status": "ok",
         "model": st.model_id,
@@ -1128,6 +1173,13 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
         "gtt_used_mib": gtt_used / (1024 * 1024),
         "gtt_total_mib": gtt_total / (1024 * 1024),
         "addons": addons_summary,
+        "dflash": {
+            "loaded": df_loaded,
+            "block_size": df_bs,
+            "tap_mode": df_tap,
+            "calls": df_calls,
+            "mean_al": df_al,
+        },
     }))
 }
 
@@ -1172,6 +1224,9 @@ async fn q4_handle_openai_chat(
         req.lora.as_ref(),
         req.adapter.as_ref(),
         req.lora_scale,
+        req.loop_adapter.as_deref(),
+        req.loop_passes,
+        req.loop_exit_strength,
     ) {
         Ok(x) => x,
         Err(resp) => return resp,
@@ -1386,6 +1441,9 @@ async fn q4_handle_openai_completions(
         req.lora.as_ref(),
         req.adapter.as_ref(),
         req.lora_scale,
+        req.loop_adapter.as_deref(),
+        req.loop_passes,
+        req.loop_exit_strength,
     ) {
         Ok(x) => x,
         Err(resp) => return resp,
@@ -1494,6 +1552,9 @@ async fn q4_handle_anthropic_messages(
         req.lora.as_ref(),
         req.adapter.as_ref(),
         req.lora_scale,
+        req.loop_adapter.as_deref(),
+        req.loop_passes,
+        req.loop_exit_strength,
     ) {
         Ok(x) => x,
         Err(resp) => return resp,

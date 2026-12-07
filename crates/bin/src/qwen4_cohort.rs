@@ -26,9 +26,10 @@ use tokio::sync::mpsc as tokio_mpsc;
 pub const MAX_COHORT_SESSIONS: usize = 8;
 const PREFILL_INTERLEAVE_CHUNK: usize = 256;
 
-/// Isolated per-session KV + GDN + PLE + MTP recurrent GPU buffers.
+/// Isolated per-session KV + GDN + PLE + MTP + DFlash2 recurrent GPU buffers.
 pub(crate) struct SessionSlot {
     pub(crate) attn_states: Vec<AttnState>,
+    pub(crate) loop_pass_states: Vec<Vec<AttnState>>,
     pub(crate) ple_hist: HipDevBuf,
     pub(crate) pos: usize,
     pub(crate) token_history: Vec<u32>,
@@ -38,6 +39,7 @@ pub(crate) struct SessionSlot {
     pub(crate) mtp_h_trunk_last: Option<HipDevBuf>,
     pub(crate) mtp_pos: usize,
     pub(crate) mtp_warmed_pos: usize,
+    pub(crate) dflash_state: Option<barekrnl_amd::qwen4_dflash::DFlash2State>,
 }
 
 unsafe impl Send for SessionSlot {}
@@ -65,8 +67,18 @@ impl SessionSlot {
         } else {
             (None, None)
         };
+        let dflash_state = if let Some(ref df_model) = sess.dflash_model {
+            Some(barekrnl_amd::qwen4_dflash::DFlash2State::alloc(
+                &sess.rt,
+                df_model,
+                512,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             attn_states,
+            loop_pass_states: Vec::new(),
             ple_hist,
             pos: 0,
             token_history: Vec::with_capacity(1024),
@@ -76,6 +88,7 @@ impl SessionSlot {
             mtp_h_trunk_last,
             mtp_pos: 0,
             mtp_warmed_pos: usize::MAX,
+            dflash_state,
         })
     }
 
@@ -84,6 +97,9 @@ impl SessionSlot {
         self.token_history.clear();
         self.ple_hist.zero_async(stream)?;
         reset_attn_states_on(&self.attn_states, stream)?;
+        for pass_vec in &self.loop_pass_states {
+            reset_attn_states_on(pass_vec, stream)?;
+        }
         self.mtp_pos = 0;
         self.mtp_warmed_pos = usize::MAX;
         if let Some(ref q) = self.mtp_qsa_state {
@@ -92,6 +108,9 @@ impl SessionSlot {
         }
         if let Some(ref hb) = self.mtp_h_trunk_last {
             hb.zero_async(stream)?;
+        }
+        if let Some(ref mut df) = self.dflash_state {
+            df.reset();
         }
         Ok(())
     }
@@ -115,6 +134,14 @@ impl SessionSlot {
                 max_cap = max_cap.max(q.capacity);
             }
         }
+        for pass_vec in &mut self.loop_pass_states {
+            for st in pass_vec {
+                if let AttnState::Qsa(q) = st {
+                    q.grow_to(rt, cfg, needed_seq, max_seq, self.pos, rt.stream)?;
+                    max_cap = max_cap.max(q.capacity);
+                }
+            }
+        }
         if let Some(ref mut mq) = self.mtp_qsa_state {
             mq.grow_to(rt, cfg, needed_seq, max_seq, self.mtp_pos, rt.stream)?;
             max_cap = max_cap.max(mq.capacity);
@@ -130,6 +157,13 @@ impl SessionSlot {
                 let _ = q.shrink_to(&sess.rt, cfg, target_cap)?;
             }
         }
+        for pass_vec in &mut self.loop_pass_states {
+            for st in pass_vec {
+                if let AttnState::Qsa(q) = st {
+                    let _ = q.shrink_to(&sess.rt, cfg, target_cap)?;
+                }
+            }
+        }
         if let Some(ref mut mq) = self.mtp_qsa_state {
             let _ = mq.shrink_to(&sess.rt, cfg, target_cap)?;
         }
@@ -138,11 +172,13 @@ impl SessionSlot {
 
     pub(crate) fn swap_with_session(&mut self, sess: &mut Qwen4Session) {
         std::mem::swap(&mut self.attn_states, &mut sess.attn_states);
+        std::mem::swap(&mut self.loop_pass_states, &mut sess.loop_pass_states);
         std::mem::swap(&mut self.ple_hist, &mut sess.ple_hist);
         std::mem::swap(&mut self.pos, &mut sess.pos);
         std::mem::swap(&mut self.token_history, &mut sess.token_history);
         std::mem::swap(&mut self.resident_tokens, &mut sess.resident_tokens);
         std::mem::swap(&mut self.resident_addon_hash, &mut sess.resident_addon_hash);
+        std::mem::swap(&mut self.dflash_state, &mut sess.dflash_state);
         sess.invalidate_spec_graphs();
         if let Ok(mut cache) = sess.rt.graphs.lock() {
             cache.invalidate(sess.dense_graph_key);
@@ -1576,6 +1612,7 @@ fn release_job_slot(
         let _ = session.flush_pending_gdn_commit();
         let _ = session.flush_pending_mtp_sync();
         let should_capture = capture_ckpt
+            && job.req.addon_plan.loop_active.is_none()
             && !job.req.prompt_tokens.is_empty()
             && session.pos >= RADIX_CKPT_STRIDE
             && job.generated.len() > 16;
@@ -1687,6 +1724,9 @@ pub struct CohortScheduler {
     total_tokens: Arc<AtomicU64>,
     addons: Option<Arc<RwLock<AddonRegistry>>>,
     invalidate_epoch: Arc<AtomicU64>,
+    dflash_meta: Option<(usize, &'static str)>,
+    dflash_calls: Arc<AtomicU64>,
+    dflash_accepted_tokens: Arc<AtomicU64>,
 }
 
 impl CohortScheduler {
@@ -1721,12 +1761,20 @@ impl CohortScheduler {
         let total_tokens = Arc::new(AtomicU64::new(0));
         let addons = session.addons.clone();
         let invalidate_epoch = Arc::new(AtomicU64::new(0));
+        let dflash_meta = session
+            .dflash_model
+            .as_ref()
+            .map(|m| (m.cfg.block_size, m.tap_mode.as_str()));
+        let dflash_calls = Arc::new(AtomicU64::new(0));
+        let dflash_accepted_tokens = Arc::new(AtomicU64::new(0));
 
         let a_cnt = active_sessions.clone();
         let q_cnt = queued_sessions.clone();
         let tr_cnt = total_requests.clone();
         let tt_cnt = total_tokens.clone();
         let inv_ep = invalidate_epoch.clone();
+        let df_calls = dflash_calls.clone();
+        let df_acc = dflash_accepted_tokens.clone();
 
         struct SendSession(Qwen4Session);
         // Safety: Qwen4Session owns HIP device buffers/streams and is moved exclusively
@@ -1770,6 +1818,8 @@ impl CohortScheduler {
                     tr_cnt,
                     tt_cnt,
                     inv_ep,
+                    df_calls,
+                    df_acc,
                 );
             })
             .expect("spawn qwen4 cohort worker thread");
@@ -1789,6 +1839,9 @@ impl CohortScheduler {
             total_tokens,
             addons: Some(addons),
             invalidate_epoch,
+            dflash_meta,
+            dflash_calls,
+            dflash_accepted_tokens,
         })
     }
 
@@ -1809,6 +1862,8 @@ impl CohortScheduler {
         let q_cnt = queued_sessions.clone();
         let tr_cnt = total_requests.clone();
         let tt_cnt = total_tokens.clone();
+        let dflash_calls = Arc::new(AtomicU64::new(0));
+        let dflash_accepted_tokens = Arc::new(AtomicU64::new(0));
 
         std::thread::Builder::new()
             .name("edge0-cohort-gpu".into())
@@ -2049,6 +2104,9 @@ impl CohortScheduler {
             total_tokens,
             addons: None,
             invalidate_epoch,
+            dflash_meta: None,
+            dflash_calls,
+            dflash_accepted_tokens,
         })
     }
 
@@ -2062,6 +2120,16 @@ impl CohortScheduler {
 
     pub fn total_tokens(&self) -> u64 {
         self.total_tokens.load(Ordering::Relaxed)
+    }
+
+    pub fn dflash_stats(&self) -> (bool, usize, &'static str, u64, f64) {
+        let Some((block_size, tap_mode)) = self.dflash_meta else {
+            return (false, 0, "", 0, 0.0);
+        };
+        let calls = self.dflash_calls.load(Ordering::Relaxed);
+        let acc = self.dflash_accepted_tokens.load(Ordering::Relaxed);
+        let al = if calls > 0 { acc as f64 / calls as f64 } else { 0.0 };
+        (true, block_size, tap_mode, calls, al)
     }
 
     pub fn submit(&self, req: CohortRequest) -> Result<CohortStream, (u16, String)> {
@@ -2103,6 +2171,8 @@ impl CohortScheduler {
         total_reqs: Arc<AtomicU64>,
         total_toks: Arc<AtomicU64>,
         invalidate_epoch: Arc<AtomicU64>,
+        dflash_calls: Arc<AtomicU64>,
+        dflash_acc_toks: Arc<AtomicU64>,
     ) {
         let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
@@ -2221,6 +2291,7 @@ impl CohortScheduler {
                 active.push(job);
                 // Match radix prefix eagerly for concurrent requests; solo requests hit `prefill_chunked`.
                 if (active.len() > 1 || !pending.is_empty())
+                    && active[cur_idx].req.addon_plan.loop_active.is_none()
                     && let Some(ckpt) = radix.match_prefix_any_for(
                         active[cur_idx].req.addon_plan.addon_hash,
                         &active[cur_idx].req.prompt_tokens,
@@ -2277,24 +2348,31 @@ impl CohortScheduler {
                     let has_addon_mods = job.req.addon_plan.has_forward_mods();
                     let plen = job.req.prompt_tokens.len();
                     let (is_last, mut next_tok) = if solo_now && job.prefill_cursor == 0 {
+                        let want_dflash = !has_addon_mods
+                            && (spec_mode == "dflash" || spec_mode == "auto")
+                            && job.req.max_tokens > 1
+                            && session.dflash_model.is_some();
                         let want_mtp = !has_addon_mods
+                            && (!want_dflash || plen <= 256)
                             && spec_mode != "none"
                             && job.req.max_tokens > 1
                             && session.model.mtp.is_some()
                             && session.spec.is_some();
                         let defer_mtp = want_mtp && plen <= PREFILL_CHUNK_CAP;
                         defer_mtp_toks = defer_mtp;
-                        let (ftok, cached, _) = session.prefill_chunked_with_mtp_mode(
+                        let (ftok, cached, _) = session.prefill_chunked_with_mtp_mode_dflash(
                             &job.req.prompt_tokens,
                             Some(&mut radix),
                             want_mtp && !defer_mtp,
                             defer_mtp,
+                            want_dflash,
                         )?;
                         job.prefill_cursor = plen;
                         job.cached_prefix = cached;
                         (true, ftok)
                     } else {
                         if job.prefill_cursor == 0
+                            && job.req.addon_plan.loop_active.is_none()
                             && let Some(ckpt) = radix.match_prefix_any_for(
                                 job.req.addon_plan.addon_hash,
                                 &job.req.prompt_tokens,
@@ -2316,11 +2394,12 @@ impl CohortScheduler {
                             && session.model.mtp.is_some()
                             && session.spec.is_some();
                         session.ensure_prefill_workspace(end - cur)?;
-                        let (ftok, _) = session.run_prefill_chunk_with_ckpt_mode(
+                        let (ftok, _) = session.run_prefill_chunk_with_ckpt_mode_ex(
                             &job.req.prompt_tokens[cur..end],
                             is_last,
                             None,
                             want_mtp_interleave,
+                            false,
                         )?;
                         if want_mtp_interleave {
                             let pair_end = end.min(plen.saturating_sub(1));
@@ -2442,7 +2521,9 @@ impl CohortScheduler {
                 }
                 let is_greedy = active[0].is_greedy_no_grammar();
                 let rem = active[0].req.max_tokens - active[0].generated.len();
-                let mtp_ready = (spec_mode == "mtp" || spec_mode == "auto")
+                let dflash_ready = (spec_mode == "dflash" || spec_mode == "auto") && session.dflash_ready();
+                let mtp_ready = !dflash_ready
+                    && (spec_mode == "mtp" || spec_mode == "auto")
                     && session.model.mtp.is_some()
                     && session
                         .spec
@@ -2451,13 +2532,57 @@ impl CohortScheduler {
 
                 if is_greedy {
                     let job = &mut active[0];
-                    let max_d = 6usize.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
+                    let df_cap = session
+                        .dflash_model
+                        .as_ref()
+                        .map_or(0, |m| m.cfg.block_size.saturating_sub(1));
+                    let max_d = (if dflash_ready { df_cap.max(6) } else { 6 })
+                        .min(rem.saturating_sub(1))
+                        .min(VERIFY_MAX_M - 1);
                     let mut mtp_drafted_step0 = false;
+                    let mut dflash_drafted = false;
                     let plan = if max_d == 0 {
                         DraftPlan {
                             tokens: Vec::new(),
                             branch_b_start: 0,
                             margin_buckets: Vec::new(),
+                        }
+                    } else if dflash_ready {
+                        let df_d = df_cap.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
+                        let sam_df = if spec_mode == "auto" {
+                            job.ssd.propose(max_d, 3, false)
+                        } else {
+                            Vec::new()
+                        };
+                        if spec_mode == "auto" && sam_df.len() >= 6 {
+                            DraftPlan {
+                                tokens: sam_df,
+                                branch_b_start: 0,
+                                margin_buckets: Vec::new(),
+                            }
+                        } else if df_d > 0 {
+                            dflash_drafted = true;
+                            let dtoks = session
+                                .dflash_draft_block(
+                                    job.last_tok,
+                                    df_d,
+                                    0.0,
+                                    job.req.sampling.seed,
+                                    job.generated.len() as u64,
+                                )
+                                .map(|(t, _)| t)
+                                .unwrap_or_default();
+                            DraftPlan {
+                                tokens: dtoks,
+                                branch_b_start: 0,
+                                margin_buckets: Vec::new(),
+                            }
+                        } else {
+                            DraftPlan {
+                                tokens: Vec::new(),
+                                branch_b_start: 0,
+                                margin_buckets: Vec::new(),
+                            }
                         }
                     } else if spec_mode == "auto" {
                         let ssd_hit = job.ssd.propose(max_d, 3, false);
@@ -2509,7 +2634,24 @@ impl CohortScheduler {
                             let step_verify_ms = tv0.elapsed().as_secs_f32() * 1e3;
                             let n_acc_drafts = accepted.len().saturating_sub(1);
                             draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
-                            if session.model.mtp.is_some() && accepted.len() >= 2 && (!did_overlap || !mtp_drafted_step0) {
+                            if session.dflash_model.is_some()
+                                && session
+                                    .dflash_state
+                                    .as_ref()
+                                    .is_some_and(|st| st.ctx_len + accepted.len() == session.pos)
+                            {
+                                let _ = session.dflash_commit_accepted(
+                                    accepted.len(),
+                                    session.pos - accepted.len(),
+                                );
+                                if dflash_drafted {
+                                    dflash_calls.fetch_add(1, Ordering::Relaxed);
+                                    dflash_acc_toks.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+                                }
+                            } else if session.model.mtp.is_some()
+                                && accepted.len() >= 2
+                                && (!did_overlap || !mtp_drafted_step0)
+                            {
                                 let n_sync = accepted.len() - 1;
                                 let base_p = session.pos - accepted.len();
                                 let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;
@@ -2545,13 +2687,35 @@ impl CohortScheduler {
                 } else {
                     // Stochastic / grammar-constrained solo speculative decoding.
                     let job = &mut active[0];
-                    let cap_d = if job.req.sampling.temperature > 0.0 { 2usize } else { 4usize };
+                    let cap_d = if dflash_ready {
+                        session
+                            .dflash_model
+                            .as_ref()
+                            .map_or(4, |m| m.cfg.block_size.saturating_sub(1))
+                            .min(VERIFY_MAX_M - 1)
+                    } else if job.req.sampling.temperature > 0.0 {
+                        2usize
+                    } else {
+                        4usize
+                    };
                     let max_d = cap_d.min(rem.saturating_sub(1));
                     let step_counter = job.generated.len() as u64;
                     let hist_snap = session.token_history.clone();
                     let mut mtp_drafted_step0 = false;
+                    let mut dflash_drafted = false;
                     let (drafts, q_probs) = if max_d == 0 {
                         (Vec::new(), Vec::new())
+                    } else if dflash_ready {
+                        dflash_drafted = true;
+                        session
+                            .dflash_draft_block(
+                                job.last_tok,
+                                max_d,
+                                job.req.sampling.temperature,
+                                job.req.sampling.seed,
+                                step_counter,
+                            )
+                            .unwrap_or_default()
                     } else if mtp_ready {
                         mtp_drafted_step0 = true;
                         session
@@ -2581,7 +2745,21 @@ impl CohortScheduler {
                         step_counter,
                     ) {
                         Ok(accepted) => {
-                            if session.model.mtp.is_some() && accepted.len() >= 2 {
+                            if session.dflash_model.is_some()
+                                && session
+                                    .dflash_state
+                                    .as_ref()
+                                    .is_some_and(|st| st.ctx_len + accepted.len() == session.pos)
+                            {
+                                let _ = session.dflash_commit_accepted(
+                                    accepted.len(),
+                                    session.pos - accepted.len(),
+                                );
+                                if dflash_drafted {
+                                    dflash_calls.fetch_add(1, Ordering::Relaxed);
+                                    dflash_acc_toks.fetch_add(accepted.len() as u64, Ordering::Relaxed);
+                                }
+                            } else if session.model.mtp.is_some() && accepted.len() >= 2 {
                                 let n_sync = accepted.len() - 1;
                                 let base_p = session.pos - accepted.len();
                                 let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;

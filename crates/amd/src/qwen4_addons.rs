@@ -19,6 +19,7 @@ pub enum AddonKind {
     Steering,
     Lora,
     Ple,
+    Loop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,6 +170,40 @@ impl AddonSpec {
                     path: PathBuf::from(parts[2..].join(":")),
                 }),
             },
+            "loop" | "looping" => match parts.len() {
+                2 => Ok(Self {
+                    kind: AddonKind::Loop,
+                    name: None,
+                    mode: None,
+                    layer_range: None,
+                    default_scale: None,
+                    path: PathBuf::from(parts[1]),
+                }),
+                3 => Ok(Self {
+                    kind: AddonKind::Loop,
+                    name: non_empty(parts[1]),
+                    mode: None,
+                    layer_range: None,
+                    default_scale: None,
+                    path: PathBuf::from(parts[2]),
+                }),
+                4 => Ok(Self {
+                    kind: AddonKind::Loop,
+                    name: non_empty(parts[1]),
+                    mode: None,
+                    layer_range: Some((parse_passes(parts[2])?, 0)),
+                    default_scale: None,
+                    path: PathBuf::from(parts[3]),
+                }),
+                _ => Ok(Self {
+                    kind: AddonKind::Loop,
+                    name: non_empty(parts[1]),
+                    mode: None,
+                    layer_range: Some((parse_passes(parts[2])?, 0)),
+                    default_scale: Some(parse_scale(parts[3])?),
+                    path: PathBuf::from(parts[4..].join(":")),
+                }),
+            },
             _ => {
                 // `<NAME>:<MODE>:<A-B>:<SCALE>:<PATH>` basalt compatibility syntax
                 if parts.len() >= 5 {
@@ -233,6 +268,14 @@ fn parse_layer_range(s: &str) -> Result<Option<(usize, usize)>, String> {
         return Err(format!("layer range `{start}-{end}` has end < start"));
     }
     Ok(Some((start, end)))
+}
+
+fn parse_passes(s: &str) -> Result<usize, String> {
+    let p: usize = s.trim().parse().map_err(|_| format!("invalid loop passes `{s}`"))?;
+    if !(1..=8).contains(&p) {
+        return Err(format!("loop passes {p} out of range 1..=8"));
+    }
+    Ok(p)
 }
 
 fn parse_scale(s: &str) -> Result<f32, String> {
@@ -360,10 +403,36 @@ impl LoadedLora {
     }
 }
 
+pub struct LoopMixerGpu {
+    /// Stored transposed as `[S, R, D]` FP32 for coalesced GPU reads.
+    pub down_srd_gpu: HipDevBuf,
+    /// Stored as `[S, R, D]` FP32 for coalesced GPU reads.
+    pub up_srd_gpu: HipDevBuf,
+}
+
+pub struct LoadedLoopAdapter {
+    pub name: String,
+    pub path: String,
+    pub format_label: String,
+    pub start: usize,
+    pub stop: usize,
+    pub rank: usize,
+    pub streams: usize,
+    pub hidden_size: usize,
+    pub default_passes: usize,
+    pub trained_passes: usize,
+    pub default_exit_strength: f32,
+    pub carry_tanh_gpu: HipDevBuf,
+    pub entry: LoopMixerGpu,
+    pub mixers: Vec<LoopMixerGpu>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActiveAddonPlan {
     pub steering_active: Vec<(usize, f32)>,
     pub lora_active: Vec<(usize, f32)>,
+    /// `(loop_idx, passes, exit_strength)` when active (`passes >= 2 && exit_strength > 0`).
+    pub loop_active: Option<(usize, usize, f32)>,
     pub max_lora_rank: usize,
     pub ple_epoch: u64,
     pub addon_hash: u64,
@@ -371,11 +440,17 @@ pub struct ActiveAddonPlan {
 
 impl ActiveAddonPlan {
     pub fn has_forward_mods(&self) -> bool {
-        !self.steering_active.is_empty() || !self.lora_active.is_empty()
+        !self.steering_active.is_empty()
+            || !self.lora_active.is_empty()
+            || self.loop_active.is_some()
     }
 
     pub fn recompute_hash(&mut self) {
-        if self.ple_epoch == 0 && self.steering_active.is_empty() && self.lora_active.is_empty() {
+        if self.ple_epoch == 0
+            && self.steering_active.is_empty()
+            && self.lora_active.is_empty()
+            && self.loop_active.is_none()
+        {
             self.addon_hash = 0;
             return;
         }
@@ -392,6 +467,11 @@ impl ActiveAddonPlan {
         for &(idx, scale) in &self.lora_active {
             mix(&mut h, 0x4c4f5241u64 ^ (idx as u64));
             mix(&mut h, normalize_f32_bits(scale) as u64);
+        }
+        if let Some((idx, passes, strength)) = self.loop_active {
+            mix(&mut h, 0x4c4f4f50u64 ^ (idx as u64));
+            mix(&mut h, passes as u64);
+            mix(&mut h, normalize_f32_bits(strength) as u64);
         }
         if h == 0 {
             h = 1;
@@ -436,9 +516,23 @@ pub struct PleAddonSummary {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct LoopAddonSummary {
+    pub name: String,
+    pub format: String,
+    pub start: usize,
+    pub stop: usize,
+    pub rank: usize,
+    pub default_passes: usize,
+    pub trained_passes: usize,
+    pub default_exit_strength: f32,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AddonsSnapshot {
     pub steering: Vec<SteeringAddonSummary>,
     pub loras: Vec<LoraAddonSummary>,
+    pub loops: Vec<LoopAddonSummary>,
     pub ple: Option<PleAddonSummary>,
     pub epoch: u64,
 }
@@ -453,6 +547,12 @@ pub struct RequestAddonOverrides {
     pub lora_names: Vec<String>,
     /// `lora_scale` (scalar override when `lora` is active, default 1.0)
     pub lora_scale: Option<f32>,
+    /// Optional explicit looping adapter name
+    pub loop_name: Option<String>,
+    /// Optional per-request loop passes (`1` = bypass/stock, `2..=8` = active)
+    pub loop_passes: Option<usize>,
+    /// Optional per-request loop exit strength (`0.0..=1.0`; `0.0` = stock)
+    pub loop_exit_strength: Option<f32>,
 }
 
 pub struct AddonRegistry {
@@ -460,6 +560,7 @@ pub struct AddonRegistry {
     shape: AddonModelShape,
     steerings: Vec<Arc<LoadedSteering>>,
     loras: Vec<Arc<LoadedLora>>,
+    loops: Vec<Arc<LoadedLoopAdapter>>,
     ple: Option<PleAddonSummary>,
     ple_epoch: u64,
     epoch: u64,
@@ -472,6 +573,7 @@ impl AddonRegistry {
             shape: AddonModelShape::from_qwen4_cfg(cfg),
             steerings: Vec::new(),
             loras: Vec::new(),
+            loops: Vec::new(),
             ple: None,
             ple_epoch: 0,
             epoch: 0,
@@ -492,6 +594,10 @@ impl AddonRegistry {
 
     pub fn lora(&self, idx: usize) -> Option<&LoadedLora> {
         self.loras.get(idx).map(|l| l.as_ref())
+    }
+
+    pub fn loop_adapter(&self, idx: usize) -> Option<&LoadedLoopAdapter> {
+        self.loops.get(idx).map(|l| l.as_ref())
     }
 
     pub fn plan_has_attn_out_mod(&self, plan: &ActiveAddonPlan, layer: usize) -> bool {
@@ -564,6 +670,21 @@ impl AddonRegistry {
                     path: l.path.clone(),
                 })
                 .collect(),
+            loops: self
+                .loops
+                .iter()
+                .map(|lp| LoopAddonSummary {
+                    name: lp.name.clone(),
+                    format: lp.format_label.clone(),
+                    start: lp.start,
+                    stop: lp.stop,
+                    rank: lp.rank,
+                    default_passes: lp.default_passes,
+                    trained_passes: lp.trained_passes,
+                    default_exit_strength: lp.default_exit_strength,
+                    path: lp.path.clone(),
+                })
+                .collect(),
             ple: self.ple.clone(),
             epoch: self.epoch,
         }
@@ -592,9 +713,26 @@ impl AddonRegistry {
             }
         }
 
+        if let Some(ref lp_name) = req.loop_name
+            && !self.loops.iter().any(|l| &l.name == lp_name)
+        {
+            return Err(format!("unknown loop adapter `{lp_name}`"));
+        }
+        if let Some(passes) = req.loop_passes
+            && !(1..=8).contains(&passes)
+        {
+            return Err(format!("invalid loop_passes={passes} (expected 1..=8)"));
+        }
+        if let Some(es) = req.loop_exit_strength
+            && (!es.is_finite() || !(0.0..=1.0).contains(&es))
+        {
+            return Err(format!("invalid loop_exit_strength={es} (expected 0.0..=1.0)"));
+        }
+
         let mut plan = ActiveAddonPlan {
             steering_active: Vec::new(),
             lora_active: Vec::new(),
+            loop_active: None,
             max_lora_rank: 0,
             ple_epoch: self.ple_epoch,
             addon_hash: 0,
@@ -646,6 +784,37 @@ impl AddonRegistry {
             }
         }
 
+        if let Some(lp_name) = req.loop_name.as_deref() {
+            let (idx, lp) = self
+                .loops
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.name == lp_name)
+                .ok_or_else(|| format!("unknown loop adapter `{lp_name}`"))?;
+            let passes = req.loop_passes.unwrap_or_else(|| lp.default_passes.max(2));
+            let strength = req.loop_exit_strength.unwrap_or(lp.default_exit_strength);
+            if passes >= 2 && strength > 0.0 {
+                plan.loop_active = Some((idx, passes, strength));
+            }
+        } else if req.loop_passes.is_some() || req.loop_exit_strength.is_some() {
+            let (idx, lp) = self
+                .loops
+                .iter()
+                .enumerate()
+                .next()
+                .ok_or_else(|| "loop_passes/loop_exit_strength requested but no loop adapter is loaded".to_string())?;
+            let passes = req.loop_passes.unwrap_or(lp.default_passes);
+            let strength = req.loop_exit_strength.unwrap_or(lp.default_exit_strength);
+            if passes >= 2 && strength > 0.0 {
+                plan.loop_active = Some((idx, passes, strength));
+            }
+        } else if let Some((idx, lp)) = self.loops.iter().enumerate().find(|(_, l)| l.default_passes >= 2) {
+            let strength = lp.default_exit_strength;
+            if strength > 0.0 {
+                plan.loop_active = Some((idx, lp.default_passes, strength));
+            }
+        }
+
         plan.recompute_hash();
         Ok(plan)
     }
@@ -684,6 +853,7 @@ impl AddonRegistry {
             match self.load_spec(&spec)? {
                 LoadedOutcome::Steering(n) => loaded.push((AddonKind::Steering, n)),
                 LoadedOutcome::Lora(n) => loaded.push((AddonKind::Lora, n)),
+                LoadedOutcome::Loop(n) => loaded.push((AddonKind::Loop, n)),
                 LoadedOutcome::Ple { name, .. } => loaded.push((AddonKind::Ple, name)),
             }
         }
@@ -744,6 +914,20 @@ impl AddonRegistry {
                     table: Arc::new(table),
                 })
             }
+            AddonKind::Loop => {
+                let default_passes = spec.layer_range.map(|(p, _)| p).unwrap_or(1);
+                let lp = Arc::new(load_loop_adapter(
+                    &self.api,
+                    &self.shape,
+                    &name,
+                    default_passes,
+                    spec.default_scale,
+                    &spec.path,
+                )?);
+                self.upsert_loop(lp);
+                self.epoch += 1;
+                Ok(LoadedOutcome::Loop(name))
+            }
             AddonKind::Auto => unreachable!(),
         }
     }
@@ -761,6 +945,13 @@ impl AddonRegistry {
             let before = self.loras.len();
             self.loras.retain(|l| l.name != name);
             if self.loras.len() != before {
+                removed = true;
+            }
+        }
+        if kind.is_none() || kind == Some(AddonKind::Loop) {
+            let before = self.loops.len();
+            self.loops.retain(|l| l.name != name);
+            if self.loops.len() != before {
                 removed = true;
             }
         }
@@ -785,11 +976,20 @@ impl AddonRegistry {
             self.loras.push(item);
         }
     }
+
+    fn upsert_loop(&mut self, item: Arc<LoadedLoopAdapter>) {
+        if let Some(pos) = self.loops.iter().position(|l| l.name == item.name) {
+            self.loops[pos] = item;
+        } else {
+            self.loops.push(item);
+        }
+    }
 }
 
 pub enum LoadedOutcome {
     Steering(String),
     Lora(String),
+    Loop(String),
     Ple {
         name: String,
         path: PathBuf,
@@ -799,7 +999,9 @@ pub enum LoadedOutcome {
 
 pub fn derive_addon_name(path: &Path) -> String {
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("addon");
-    if (file_name == "adapter_model.safetensors" || file_name == "ngram_embedding.safetensors")
+    if (file_name == "adapter_model.safetensors"
+        || file_name == "adapter.safetensors"
+        || file_name == "ngram_embedding.safetensors")
         && let Some(parent) = path.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str())
     {
         if parent == "peft"
@@ -824,6 +1026,9 @@ pub fn detect_addon_kind(path: &Path) -> Result<AddonKind, String> {
         return Err(format!("addon path `{}` does not exist", path.display()));
     }
     if path.is_dir() {
+        if path.join("adapter.safetensors").exists() && !path.join("adapter_config.json").exists() {
+            return detect_addon_kind(&path.join("adapter.safetensors"));
+        }
         if path.join("adapter_config.json").exists()
             || path.join("adapter_model.safetensors").exists()
             || path.join("peft/adapter_config.json").exists()
@@ -892,6 +1097,9 @@ pub fn detect_addon_kind(path: &Path) -> Result<AddonKind, String> {
             }
             if entries.iter().any(|e| e.name.contains("lora_A") || e.name.contains("lora_a")) {
                 return Ok(AddonKind::Lora);
+            }
+            if entries.iter().any(|e| e.name == "carry" || e.name == "entry.down") {
+                return Ok(AddonKind::Loop);
             }
             if entries.iter().any(|e| e.name.contains("ngram") || e.name == "weight" || e.name == "embed_tokens.weight") {
                 return Ok(AddonKind::Ple);
@@ -1524,6 +1732,225 @@ fn upload_u16_slice(api: &Arc<HipApi>, vals: &[u16]) -> Result<HipDevBuf, String
     Ok(buf)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct LoopMetaConfig {
+    hidden_size: usize,
+    streams: usize,
+    #[serde(default = "default_loop_start")]
+    start: usize,
+    #[serde(default = "default_loop_stop")]
+    stop: usize,
+    #[serde(default = "default_loop_rank")]
+    rank: usize,
+}
+
+fn default_loop_start() -> usize { 16 }
+fn default_loop_stop() -> usize { 24 }
+fn default_loop_rank() -> usize { 32 }
+
+fn read_safetensors_metadata(path: &Path) -> Result<HashMap<String, String>, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut lb = [0u8; 8];
+    f.read_exact(&mut lb).map_err(|e| e.to_string())?;
+    let hlen = u64::from_le_bytes(lb) as usize;
+    if hlen > 64 * 1024 * 1024 {
+        return Err(format!("safetensors header too large: {hlen}"));
+    }
+    let mut hb = vec![0u8; hlen];
+    f.read_exact(&mut hb).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_slice(&hb).map_err(|e| e.to_string())?;
+    let mut out = HashMap::new();
+    if let Some(meta) = v.get("__metadata__").and_then(|m| m.as_object()) {
+        for (k, mv) in meta {
+            if let Some(s) = mv.as_str() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_loop_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        let p = path.join("adapter.safetensors");
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!("no adapter.safetensors in {}", path.display()));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn transpose_s_d_r_to_s_r_d(src: &[f32], s: usize, d: usize, r: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; s * r * d];
+    for si in 0..s {
+        for di in 0..d {
+            for ri in 0..r {
+                out[(si * r + ri) * d + di] = src[(si * d + di) * r + ri];
+            }
+        }
+    }
+    out
+}
+
+fn load_loop_mixer(
+    api: &Arc<HipApi>,
+    by_name: &HashMap<String, SafeTensorEntry>,
+    down_key: &str,
+    up_key: &str,
+    s: usize,
+    d: usize,
+    r: usize,
+) -> Result<LoopMixerGpu, String> {
+    let de = by_name
+        .get(down_key)
+        .ok_or_else(|| format!("missing loop tensor `{down_key}`"))?;
+    let ue = by_name
+        .get(up_key)
+        .ok_or_else(|| format!("missing loop tensor `{up_key}`"))?;
+    if de.shape != [s, d, r] {
+        return Err(format!("{down_key}: expected [{s}, {d}, {r}], got {:?}", de.shape));
+    }
+    if ue.shape != [s, r, d] {
+        return Err(format!("{up_key}: expected [{s}, {r}, {d}], got {:?}", ue.shape));
+    }
+    let down_raw = read_safetensor_f32(de)?;
+    let down_srd = transpose_s_d_r_to_s_r_d(&down_raw, s, d, r);
+    let up_srd = read_safetensor_f32(ue)?;
+    Ok(LoopMixerGpu {
+        down_srd_gpu: upload_f32_slice(api, &down_srd)?,
+        up_srd_gpu: upload_f32_slice(api, &up_srd)?,
+    })
+}
+
+fn load_loop_adapter(
+    api: &Arc<HipApi>,
+    shape: &AddonModelShape,
+    name: &str,
+    default_passes: usize,
+    exit_override: Option<f32>,
+    raw_path: &Path,
+) -> Result<LoadedLoopAdapter, String> {
+    let path = resolve_loop_path(raw_path)?;
+    let meta = read_safetensors_metadata(&path)?;
+    let format_label = meta
+        .get("format")
+        .cloned()
+        .unwrap_or_else(|| "qwen4-loop-v1".to_string());
+    if format_label != "qwen4-loop-v1" && format_label != "qwen4-loop-v2" {
+        return Err(format!(
+            "{}: unsupported loop adapter format `{format_label}`",
+            path.display()
+        ));
+    }
+    let entries = load_safetensors_shard(&path, false)?;
+    let by_name: HashMap<String, SafeTensorEntry> =
+        entries.into_iter().map(|e| (e.name.clone(), e)).collect();
+
+    let cfg = if let Some(cfg_json) = meta.get("config") {
+        serde_json::from_str::<LoopMetaConfig>(cfg_json)
+            .map_err(|e| format!("{}: invalid loop metadata.config: {e}", path.display()))?
+    } else {
+        let carry_e = by_name
+            .get("carry")
+            .ok_or_else(|| format!("{}: missing `carry` tensor", path.display()))?;
+        let entry_e = by_name
+            .get("entry.down")
+            .ok_or_else(|| format!("{}: missing `entry.down` tensor", path.display()))?;
+        if entry_e.shape.len() != 3 {
+            return Err(format!("entry.down expected rank-3, got {:?}", entry_e.shape));
+        }
+        LoopMetaConfig {
+            streams: carry_e.shape[0],
+            hidden_size: entry_e.shape[1],
+            start: 16,
+            stop: 24,
+            rank: entry_e.shape[2],
+        }
+    };
+
+    if cfg.hidden_size != shape.hidden_size {
+        return Err(format!(
+            "loop adapter hidden_size {} != model {}",
+            cfg.hidden_size, shape.hidden_size
+        ));
+    }
+    if cfg.stop <= cfg.start || cfg.stop > shape.num_hidden_layers || !(cfg.stop - cfg.start).is_multiple_of(4) {
+        return Err(format!(
+            "invalid loop span {}..{} for {} layers",
+            cfg.start, cfg.stop, shape.num_hidden_layers
+        ));
+    }
+    if cfg.rank == 0 || cfg.rank > 64 {
+        return Err(format!("loop mixer rank {} out of supported range 1..=64", cfg.rank));
+    }
+    let carry_e = by_name
+        .get("carry")
+        .ok_or_else(|| format!("{}: missing `carry` tensor", path.display()))?;
+    let carry_raw = read_safetensor_f32(carry_e)?;
+    if carry_raw.len() != cfg.streams {
+        return Err(format!("carry len {} != streams {}", carry_raw.len(), cfg.streams));
+    }
+    let carry_tanh: Vec<f32> = carry_raw.iter().map(|&v| v.tanh()).collect();
+    let carry_tanh_gpu = upload_f32_slice(api, &carry_tanh)?;
+
+    let entry = load_loop_mixer(
+        api,
+        &by_name,
+        "entry.down",
+        "entry.up",
+        cfg.streams,
+        cfg.hidden_size,
+        cfg.rank,
+    )?;
+    let num_taps = (cfg.stop - cfg.start) / 4;
+    let mut mixers = Vec::with_capacity(num_taps);
+    for t in 0..num_taps {
+        mixers.push(load_loop_mixer(
+            api,
+            &by_name,
+            &format!("mixers.{t}.down"),
+            &format!("mixers.{t}.up"),
+            cfg.streams,
+            cfg.hidden_size,
+            cfg.rank,
+        )?);
+    }
+
+    let trained_exit = if let Some(ex) = by_name.get("exit_logit") {
+        let vals = read_safetensor_f32(ex)?;
+        if vals.is_empty() {
+            1.0
+        } else {
+            1.0 / (1.0 + (-vals[0]).exp())
+        }
+    } else {
+        1.0
+    };
+    let default_exit_strength = exit_override.unwrap_or(trained_exit).clamp(0.0, 1.0);
+    let trained_passes = meta
+        .get("passes")
+        .and_then(|p| p.trim().parse::<usize>().ok())
+        .unwrap_or(2);
+
+    Ok(LoadedLoopAdapter {
+        name: name.to_string(),
+        path: path.display().to_string(),
+        format_label,
+        start: cfg.start,
+        stop: cfg.stop,
+        rank: cfg.rank,
+        streams: cfg.streams,
+        hidden_size: cfg.hidden_size,
+        default_passes,
+        trained_passes,
+        default_exit_strength,
+        carry_tanh_gpu,
+        entry,
+        mixers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1547,6 +1974,12 @@ mod tests {
         let s3 = AddonSpec::parse_one("/tmp/warmind-qwen4-v1-steering.safetensors").unwrap();
         assert_eq!(s3.kind, AddonKind::Auto);
         assert_eq!(s3.name, None);
+
+        let s4 = AddonSpec::parse_one("loop:halofx:3:0.274:/tmp/adapter.safetensors").unwrap();
+        assert_eq!(s4.kind, AddonKind::Loop);
+        assert_eq!(s4.name.as_deref(), Some("halofx"));
+        assert_eq!(s4.layer_range, Some((3, 0)));
+        assert!((s4.default_scale.unwrap() - 0.274).abs() < 1e-5);
     }
 
     #[test]

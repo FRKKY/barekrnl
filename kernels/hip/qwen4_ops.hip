@@ -9762,3 +9762,702 @@ void lora_b_add_f16_f32(
         }
     }
 }
+
+
+// ---------- M5: Looping-Adapter & Native GPU DFlash2 Kernels ----------
+
+__device__ __forceinline__ float block_rms_256(const float* x, int D, __shared__ float* s_red) {
+    const int tid = static_cast<int>(threadIdx.x);
+    float ss = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        const float v = x[d];
+        ss = __builtin_fmaf(v, v, ss);
+    }
+    const float tot = block_sum_f32<256>(ss, s_red);
+    return sqrtf(tot / static_cast<float>(D) + 1e-6f);
+}
+
+// Project (src / src_rms) through down[S, R, D] and up[S, R, D], accumulating into s_proj[64].
+// Reads are coalesced along d for zero register spills. R <= 64.
+__device__ __forceinline__ void stream_mixer_project(
+    const float* __restrict__ src_row,
+    float inv_src_rms,
+    const float* __restrict__ down_srd,
+    int D,
+    int R,
+    __shared__ float* s_red_base,
+    __shared__ float* s_proj
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    for (int r0 = 0; r0 < R; r0 += 4) {
+        const int r_cnt = (R - r0 < 4) ? (R - r0) : 4;
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int d = tid; d < D; d += 256) {
+            const float xv = src_row[d] * inv_src_rms;
+            for (int ri = 0; ri < r_cnt; ++ri) {
+                acc[ri] = __builtin_fmaf(xv, down_srd[static_cast<size_t>(r0 + ri) * D + d], acc[ri]);
+            }
+        }
+        for (int ri = 0; ri < r_cnt; ++ri) {
+            float w = acc[ri];
+            for (int off = 16; off > 0; off >>= 1) {
+                w += __shfl_xor(w, off, 32);
+            }
+            if (lane == 0) {
+                s_red_base[wave * 4 + ri] = w;
+            }
+        }
+        __syncthreads();
+        if (tid < r_cnt) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; ++w) {
+                tot += s_red_base[w * 4 + tid];
+            }
+            s_proj[r0 + tid] = tot;
+        }
+        __syncthreads();
+    }
+}
+
+// Grid: (M, S, 1), Block: (256, 1, 1). down & up are transposed to [S, R, D] for coalesced access.
+extern "C" __global__ __launch_bounds__(256)
+void loop_enter_f32(
+    const float* __restrict__ anchor,
+    const float* __restrict__ prev,
+    const float* __restrict__ carry_tanh,
+    const float* __restrict__ entry_down_srd,
+    const float* __restrict__ entry_up_srd,
+    float* __restrict__ out,
+    int M,
+    int S,
+    int D,
+    int R
+) {
+    __shared__ float s_red[32];
+    __shared__ float s_proj[64];
+    const int m = static_cast<int>(blockIdx.x);
+    const int s = static_cast<int>(blockIdx.y);
+    if (m >= M || s >= S) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t row_off = (static_cast<size_t>(m) * S + s) * D;
+    const float rms_a = block_rms_256(anchor + row_off, D, s_red);
+    const float rms_p = block_rms_256(prev + row_off, D, s_red);
+    const float inv_rms_p = 1.0f / rms_p;
+    const size_t sr_base = static_cast<size_t>(s) * R * D;
+
+    stream_mixer_project(prev + row_off, inv_rms_p, entry_down_srd + sr_base, D, R, s_red, s_proj);
+
+    const float carry = carry_tanh[s];
+    const float align_sc = rms_a * inv_rms_p;
+    const float* a_row = anchor + row_off;
+    const float* p_row = prev + row_off;
+    float* o_row = out + row_off;
+    const float* up_sr = entry_up_srd + sr_base;
+
+    for (int d = tid; d < D; d += 256) {
+        float mix = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            mix = __builtin_fmaf(s_proj[r], up_sr[static_cast<size_t>(r) * D + d], mix);
+        }
+        const float av = a_row[d];
+        const float aligned = p_row[d] * align_sc;
+        o_row[d] = __builtin_fmaf(carry, aligned - av, __builtin_fmaf(mix, rms_a, av));
+    }
+}
+
+// Grid: (M, S, 1), Block: (256, 1, 1). state[m,s] += rms(state) * (up(down(prev / rms(prev)))).
+extern "C" __global__ __launch_bounds__(256)
+void loop_mix_f32(
+    float* __restrict__ state,
+    const float* __restrict__ prev_tap,
+    const float* __restrict__ mix_down_srd,
+    const float* __restrict__ mix_up_srd,
+    int M,
+    int S,
+    int D,
+    int R
+) {
+    __shared__ float s_red[32];
+    __shared__ float s_proj[64];
+    const int m = static_cast<int>(blockIdx.x);
+    const int s = static_cast<int>(blockIdx.y);
+    if (m >= M || s >= S) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t row_off = (static_cast<size_t>(m) * S + s) * D;
+    const float rms_s = block_rms_256(state + row_off, D, s_red);
+    const float rms_p = block_rms_256(prev_tap + row_off, D, s_red);
+    const size_t sr_base = static_cast<size_t>(s) * R * D;
+
+    stream_mixer_project(prev_tap + row_off, 1.0f / rms_p, mix_down_srd + sr_base, D, R, s_red, s_proj);
+
+    float* st_row = state + row_off;
+    const float* up_sr = mix_up_srd + sr_base;
+    for (int d = tid; d < D; d += 256) {
+        float mix = 0.0f;
+        for (int r = 0; r < R; ++r) {
+            mix = __builtin_fmaf(s_proj[r], up_sr[static_cast<size_t>(r) * D + d], mix);
+        }
+        st_row[d] = __builtin_fmaf(mix, rms_s, st_row[d]);
+    }
+}
+
+// Grid: (ceil(N/256), 1, 1), Block: (256, 1, 1). state = lerp(stock_exit, state, weight).
+extern "C" __global__ __launch_bounds__(256)
+void loop_blend_exit_f32(
+    const float* __restrict__ stock_exit,
+    float* __restrict__ state,
+    float weight,
+    int total_elems
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= total_elems) return;
+    const float st = stock_exit[i];
+    state[i] = __builtin_fmaf(weight, state[i] - st, st);
+}
+
+// Grid: (M, 1, 1), Block: (256, 1, 1). Contracts [M, S, D] FP32 or [S, m_pitch, D] FP16 -> aux[M, k_taps, D].
+extern "C" __global__ __launch_bounds__(256)
+void dflash_tap_hc_mean_f32(
+    const float* __restrict__ hc_f32_msd,
+    const uint16_t* __restrict__ hc_f16_smd,
+    float* __restrict__ aux_out,
+    int M,
+    int S,
+    int D,
+    int m_pitch,
+    int k_taps,
+    int tap_idx
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float inv_s = 1.0f / static_cast<float>(S);
+    float* dst = aux_out + (static_cast<size_t>(m) * k_taps + tap_idx) * D;
+
+    if (hc_f32_msd) {
+        const float* src = hc_f32_msd + static_cast<size_t>(m) * S * D;
+        for (int d = tid; d < D; d += 256) {
+            float sum = 0.0f;
+            for (int s = 0; s < S; ++s) {
+                sum += src[static_cast<size_t>(s) * D + d];
+            }
+            dst[d] = sum * inv_s;
+        }
+    } else {
+        for (int d = tid; d < D; d += 256) {
+            float sum = 0.0f;
+            for (int s = 0; s < S; ++s) {
+                const size_t idx = (static_cast<size_t>(s) * m_pitch + m) * D + d;
+                sum += f16_bits_to_f32(hc_f16_smd[idx]);
+            }
+            dst[d] = sum * inv_s;
+        }
+    }
+}
+
+// Grid: (M, 1, 1), Block: (256, 1, 1). Copies x[m, d] -> aux[m, tap_idx, d].
+extern "C" __global__ __launch_bounds__(256)
+void dflash_tap_copy_f32(
+    const float* __restrict__ x_md,
+    float* __restrict__ aux_out,
+    int M,
+    int D,
+    int k_taps,
+    int tap_idx
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const float* src = x_md + static_cast<size_t>(m) * D;
+    float* dst = aux_out + (static_cast<size_t>(m) * k_taps + tap_idx) * D;
+    for (int d = static_cast<int>(threadIdx.x); d < D; d += 256) {
+        dst[d] = src[d];
+    }
+}
+
+// Grid: (M, 1, 1), Block: (256, 1, 1). Standard Qwen3 RMSNorm (w, NOT 1+w).
+extern "C" __global__ __launch_bounds__(256)
+void dflash_rmsnorm_f32_f16(
+    const float* __restrict__ x_in,
+    const float* __restrict__ w_f32,
+    float* __restrict__ y_f32_opt,
+    uint16_t* __restrict__ y_f16_opt,
+    int M,
+    int D,
+    float eps
+) {
+    __shared__ float s_red[8];
+    const int m = static_cast<int>(blockIdx.x);
+    if (m >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const float* src = x_in + static_cast<size_t>(m) * D;
+
+    float ss = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        const float v = src[d];
+        ss = __builtin_fmaf(v, v, ss);
+    }
+    const float tot = block_sum_f32<256>(ss, s_red);
+    const float rstd = rsqrtf(tot / static_cast<float>(D) + eps);
+    float* dst_f32 = y_f32_opt ? (y_f32_opt + static_cast<size_t>(m) * D) : nullptr;
+    uint16_t* dst_f16 = y_f16_opt ? (y_f16_opt + static_cast<size_t>(m) * D) : nullptr;
+
+    for (int d = tid; d < D; d += 256) {
+        const float v = src[d] * rstd * w_f32[d];
+        if (dst_f32) dst_f32[d] = v;
+        if (dst_f16) dst_f16[d] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v)));
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void dflash_f32_to_f16(
+    const float* __restrict__ src,
+    uint16_t* __restrict__ dst,
+    int total_elems
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= total_elems) return;
+    dst[i] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(src[i])));
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void dflash_residual_add_f32(
+    float* __restrict__ residual_and_out,
+    const float* __restrict__ delta,
+    int total_elems
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= total_elems) return;
+    residual_and_out[i] += delta[i];
+}
+
+// Grid: (M, 1, 1), Block: (256, 1, 1). Grouped dynamic causal conv for DFlash2.
+// coeffs: [M, 2, taps, num_groups], base_kernel: [2, taps, D].
+extern "C" __global__ __launch_bounds__(256)
+void dflash_grouped_conv_f32(
+    const float* __restrict__ x_in,
+    const float* __restrict__ coeffs,
+    const float* __restrict__ base_kernel,
+    float* __restrict__ y_f32_opt,
+    uint16_t* __restrict__ y_f16_opt,
+    int M,
+    int block_size,
+    int D,
+    int taps,
+    int group_size,
+    int side
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int pos = (block_size > 0) ? (t % block_size) : t;
+    const int num_groups = D / group_size;
+    const int max_j = (pos + 1 < taps) ? (pos + 1) : taps;
+    float* dst_f32 = y_f32_opt ? (y_f32_opt + static_cast<size_t>(t) * D) : nullptr;
+    uint16_t* dst_f16 = y_f16_opt ? (y_f16_opt + static_cast<size_t>(t) * D) : nullptr;
+
+    for (int d = tid; d < D; d += 256) {
+        const int g = d / group_size;
+        const size_t c_base = (static_cast<size_t>(t) * 2 + side) * taps * num_groups + g;
+        const size_t b_base = static_cast<size_t>(side) * taps * D + d;
+        float acc = 0.0f;
+        for (int j = 0; j < max_j; ++j) {
+            const float coef = base_kernel[b_base + static_cast<size_t>(j) * D]
+                + coeffs[c_base + static_cast<size_t>(j) * num_groups];
+            acc = __builtin_fmaf(coef, x_in[static_cast<size_t>(t - j) * D + d], acc);
+        }
+        if (dst_f32) dst_f32[d] = acc;
+        if (dst_f16) dst_f16[d] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(acc)));
+    }
+}
+
+// Grid: (M, n_q_heads_if_q + n_kv_heads, 1), Block: (128, 1, 1).
+// Qwen3-style RMSNorm (weight w) + NeoX RoPE on Q (optional) and K, then optionally stores (K, V) to FP16 ring.
+extern "C" __global__ __launch_bounds__(128)
+void dflash_qk_norm_rope_store_f32(
+    float* __restrict__ q_opt,
+    float* __restrict__ k_in,
+    const float* __restrict__ v_in,
+    const float* __restrict__ q_norm_w,
+    const float* __restrict__ k_norm_w,
+    uint16_t* __restrict__ k_ring_opt,
+    uint16_t* __restrict__ v_ring_opt,
+    int M,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    int pos0,
+    int swa_cap,
+    double rope_theta,
+    float eps
+) {
+    __shared__ float s_red[4];
+    __shared__ float s_vec[128];
+    const int m = static_cast<int>(blockIdx.x);
+    const int hb = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (m >= M || d >= head_dim) return;
+
+    const int q_heads_active = q_opt ? n_q_heads : 0;
+    const int half = head_dim >> 1;
+    const int pos = pos0 + m;
+
+    if (hb < q_heads_active) {
+        const size_t off = (static_cast<size_t>(m) * n_q_heads + hb) * head_dim + d;
+        const float x = q_opt[off];
+        const float sq = block_sum_f32<128>(x * x, s_red);
+        s_vec[d] = x * rsqrtf(sq / static_cast<float>(head_dim) + eps) * q_norm_w[d];
+        __syncthreads();
+        const int j = (d < half) ? d : (d - half);
+        const double freq = pow(rope_theta, -2.0 * static_cast<double>(j) / static_cast<double>(head_dim));
+        const float ang = static_cast<float>(static_cast<double>(pos) * freq);
+        const float c = cosf(ang), s = sinf(ang);
+        q_opt[off] = (d < half) ? (s_vec[j] * c - s_vec[j + half] * s)
+                                : (s_vec[j + half] * c + s_vec[j] * s);
+        return;
+    }
+
+    const int kh = hb - q_heads_active;
+    if (kh >= n_kv_heads) return;
+    const size_t koff = (static_cast<size_t>(m) * n_kv_heads + kh) * head_dim + d;
+    const float kv = k_in[koff];
+    const float sq = block_sum_f32<128>(kv * kv, s_red);
+    s_vec[d] = kv * rsqrtf(sq / static_cast<float>(head_dim) + eps) * k_norm_w[d];
+    __syncthreads();
+    const int j = (d < half) ? d : (d - half);
+    const double freq = pow(rope_theta, -2.0 * static_cast<double>(j) / static_cast<double>(head_dim));
+    const float ang = static_cast<float>(static_cast<double>(pos) * freq);
+    const float c = cosf(ang), s = sinf(ang);
+    const float kr = (d < half) ? (s_vec[j] * c - s_vec[j + half] * s)
+                                : (s_vec[j + half] * c + s_vec[j] * s);
+    k_in[koff] = kr;
+    if (k_ring_opt && v_ring_opt) {
+        const size_t slot = static_cast<size_t>(pos % swa_cap);
+        const size_t roff = (slot * n_kv_heads + kh) * head_dim + d;
+        k_ring_opt[roff] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(kr)));
+        v_ring_opt[roff] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v_in[koff])));
+    }
+}
+
+// Grid: (B, n_q_heads, 1), Block: (128, 1, 1). head_dim <= 128 (exact 128 for DFlash2).
+extern "C" __global__ __launch_bounds__(128)
+void dflash_swa_gqa_f32(
+    const float* __restrict__ q_f32,
+    const uint16_t* __restrict__ k_ring_f16,
+    const uint16_t* __restrict__ v_ring_f16,
+    const float* __restrict__ k_blk_f32,
+    const float* __restrict__ v_blk_f32,
+    float* __restrict__ out_f32,
+    uint16_t* __restrict__ out_f16_opt,
+    int B,
+    int ctx_len,
+    int swa_cap,
+    int n_q_heads,
+    int n_kv_heads,
+    int head_dim,
+    float scale
+) {
+    __shared__ float s_red[4];
+    const int t = static_cast<int>(blockIdx.x);
+    const int qh = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (t >= B || qh >= n_q_heads || d >= head_dim) return;
+
+    const int kv_group = n_q_heads / n_kv_heads;
+    const int kvh = qh / kv_group;
+    const size_t q_off = (static_cast<size_t>(t) * n_q_heads + qh) * head_dim + d;
+    const float qv = q_f32[q_off];
+
+    const int q_pos = ctx_len + t;
+    const int k_start = (q_pos - swa_cap + 1 > 0) ? (q_pos - swa_cap + 1) : 0;
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o_acc = 0.0f;
+
+    for (int kp = k_start; kp <= q_pos; ++kp) {
+        float kd, vd;
+        if (kp < ctx_len) {
+            const size_t roff = (static_cast<size_t>(kp % swa_cap) * n_kv_heads + kvh) * head_dim + d;
+            kd = f16_bits_to_f32(k_ring_f16[roff]);
+            vd = f16_bits_to_f32(v_ring_f16[roff]);
+        } else {
+            const size_t boff = (static_cast<size_t>(kp - ctx_len) * n_kv_heads + kvh) * head_dim + d;
+            kd = k_blk_f32[boff];
+            vd = v_blk_f32[boff];
+        }
+        const float score = block_sum_f32<128>(qv * kd, s_red) * scale;
+        const float m_new = (score > m_i) ? score : m_i;
+        const float alpha = expf(m_i - m_new);
+        const float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        o_acc = __builtin_fmaf(p, vd, o_acc * alpha);
+        m_i = m_new;
+    }
+
+    const float res = (l_i > 0.0f) ? (o_acc / l_i) : 0.0f;
+    out_f32[q_off] = res;
+    if (out_f16_opt) {
+        out_f16_opt[q_off] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(res)));
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void dflash_swiglu_f32_f16(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    uint16_t* __restrict__ out_f16,
+    int total_elems
+) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i >= total_elems) return;
+    const float g = gate[i];
+    const float v = (g / (1.0f + expf(-g))) * up[i];
+    out_f16[i] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v)));
+}
+
+// Stage 1 top-k=16 over chunks of vocab_size using Wave32 max+argmax.
+// Grid: (n_chunks, B_prop, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void dflash_topk16_stage1_f32(
+    const float* __restrict__ logits,
+    float* __restrict__ part_vals,
+    int* __restrict__ part_ids,
+    int vocab_size,
+    int n_chunks,
+    int top_k
+) {
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    const int chunk = static_cast<int>(blockIdx.x);
+    const int row = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+
+    const float* row_ptr = logits + static_cast<size_t>(row) * vocab_size;
+    const int chunk_cols = (vocab_size + n_chunks - 1) / n_chunks;
+    const int c_start = chunk * chunk_cols;
+    const int c_end = (c_start + chunk_cols < vocab_size) ? (c_start + chunk_cols) : vocab_size;
+
+    float lv[8];
+    int li[8];
+    int cnt = 0;
+    for (int col = c_start + tid; col < c_end && cnt < 8; col += 256) {
+        lv[cnt] = row_ptr[col];
+        li[cnt] = col;
+        ++cnt;
+    }
+
+    const size_t out_base = (static_cast<size_t>(row) * n_chunks + chunk) * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        float bval = -1e38f;
+        int bslot = -1;
+        for (int j = 0; j < cnt; ++j) {
+            if (lv[j] > bval) {
+                bval = lv[j];
+                bslot = j;
+            }
+        }
+        int bid = (bslot >= 0) ? li[bslot] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bval, off, 32);
+            const int oi = __shfl_xor(bid, off, 32);
+            if (ov > bval || (ov == bval && oi < bid)) {
+                bval = ov;
+                bid = oi;
+            }
+        }
+        if (lane == 0) {
+            s_v[wave] = bval;
+            s_i[wave] = bid;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gval = -1e38f;
+            int gid = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (s_v[w] > gval || (s_v[w] == gval && s_i[w] < gid)) {
+                    gval = s_v[w];
+                    gid = s_i[w];
+                }
+            }
+            s_v[0] = gval;
+            s_i[0] = gid;
+            part_vals[out_base + k] = gval;
+            part_ids[out_base + k] = gid;
+        }
+        __syncthreads();
+        const int win_id = s_i[0];
+        if (bslot >= 0 && li[bslot] == win_id) {
+            lv[bslot] = -1e38f;
+        }
+    }
+}
+
+// Stage 2 top-k=16 merge across n_chunks (n_chunks * top_k <= 2048).
+// Grid: (B_prop, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void dflash_topk16_stage2_f32(
+    const float* __restrict__ part_vals,
+    const int* __restrict__ part_ids,
+    float* __restrict__ cand_vals,
+    int* __restrict__ cand_ids,
+    int n_chunks,
+    int top_k,
+    float output_multiplier,
+    float softcap
+) {
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int total = n_chunks * top_k;
+    const size_t in_base = static_cast<size_t>(row) * total;
+    const size_t out_base = static_cast<size_t>(row) * top_k;
+
+    float lv[8];
+    int li[8];
+    int cnt = 0;
+    for (int idx = tid; idx < total && cnt < 8; idx += 256) {
+        lv[cnt] = part_vals[in_base + idx];
+        li[cnt] = part_ids[in_base + idx];
+        ++cnt;
+    }
+
+    for (int k = 0; k < top_k; ++k) {
+        float bval = -1e38f;
+        int bslot = -1;
+        for (int j = 0; j < cnt; ++j) {
+            if (lv[j] > bval) {
+                bval = lv[j];
+                bslot = j;
+            }
+        }
+        int bid = (bslot >= 0) ? li[bslot] : 0;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bval, off, 32);
+            const int oi = __shfl_xor(bid, off, 32);
+            if (ov > bval || (ov == bval && oi < bid)) {
+                bval = ov;
+                bid = oi;
+            }
+        }
+        if (lane == 0) {
+            s_v[wave] = bval;
+            s_i[wave] = bid;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gval = -1e38f;
+            int gid = 0;
+            for (int w = 0; w < 8; ++w) {
+                if (s_v[w] > gval || (s_v[w] == gval && s_i[w] < gid)) {
+                    gval = s_v[w];
+                    gid = s_i[w];
+                }
+            }
+            s_i[0] = gid;
+            float xv = gval * output_multiplier;
+            if (softcap > 0.0f) {
+                xv = tanhf(xv / softcap) * softcap;
+            }
+            cand_vals[out_base + k] = xv;
+            cand_ids[out_base + k] = gid;
+        }
+        __syncthreads();
+        const int win_id = s_i[0];
+        if (bslot >= 0 && li[bslot] == win_id) {
+            lv[bslot] = -1e38f;
+        }
+    }
+}
+
+// Bilinear Markov CandidateSelector across B_prop positions. Grid: (1, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void dflash_candidate_select_f32(
+    const float* __restrict__ unary_vals,
+    const int* __restrict__ cand_ids,
+    const float* __restrict__ h_proj,
+    const uint16_t* __restrict__ pred_cb_f16,
+    const uint16_t* __restrict__ succ_cb_f16,
+    const float* __restrict__ rng_u_opt,
+    int anchor_tok,
+    int B_prop,
+    int top_k,
+    int rank,
+    float temperature,
+    float* __restrict__ out_probs_f32,
+    int* __restrict__ out_ids
+) {
+    __shared__ float s_red[8];
+    __shared__ float s_scores[32];
+    __shared__ int s_pred;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) s_pred = anchor_tok;
+    __syncthreads();
+
+    for (int p = 0; p < B_prop; ++p) {
+        const int pred = s_pred;
+        const float ph = (tid < rank)
+            ? (f16_bits_to_f32(pred_cb_f16[static_cast<size_t>(pred) * rank + tid])
+                * h_proj[static_cast<size_t>(p) * rank + tid])
+            : 0.0f;
+        for (int k = 0; k < top_k; ++k) {
+            const int cid = cand_ids[static_cast<size_t>(p) * top_k + k];
+            const float sv = (tid < rank) ? f16_bits_to_f32(succ_cb_f16[static_cast<size_t>(cid) * rank + tid]) : 0.0f;
+            const float dot = block_sum_f32<256>(ph * sv, s_red);
+            if (tid == 0) {
+                s_scores[k] = unary_vals[static_cast<size_t>(p) * top_k + k] + dot;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            int chosen = 0;
+            if (temperature > 0.0f && out_probs_f32 && rng_u_opt) {
+                float mx = s_scores[0];
+                for (int k = 1; k < top_k; ++k) {
+                    if (s_scores[k] > mx) mx = s_scores[k];
+                }
+                float sum_e = 0.0f;
+                for (int k = 0; k < top_k; ++k) {
+                    const float e = expf((s_scores[k] - mx) / temperature);
+                    s_scores[k] = e;
+                    sum_e += e;
+                }
+                const float inv_s = 1.0f / sum_e;
+                for (int k = 0; k < top_k; ++k) {
+                    const float q = s_scores[k] * inv_s;
+                    out_probs_f32[static_cast<size_t>(p) * top_k + k] = q;
+                }
+                float cdf = 0.0f;
+                const float u = rng_u_opt[p];
+                chosen = top_k - 1;
+                for (int k = 0; k < top_k; ++k) {
+                    cdf += out_probs_f32[static_cast<size_t>(p) * top_k + k];
+                    if (u <= cdf) {
+                        chosen = k;
+                        break;
+                    }
+                }
+            } else {
+                float best = s_scores[0];
+                for (int k = 1; k < top_k; ++k) {
+                    if (s_scores[k] > best) {
+                        best = s_scores[k];
+                        chosen = k;
+                    }
+                }
+            }
+            const int next_id = cand_ids[static_cast<size_t>(p) * top_k + chosen];
+            out_ids[p] = next_id;
+            s_pred = next_id;
+        }
+        __syncthreads();
+    }
+}
