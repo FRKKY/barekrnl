@@ -307,6 +307,7 @@ pub struct Qwen4Session {
     pub(crate) kv_init_cap: usize,
     pub max_seq: usize,
     pub pos: usize,
+    pub(crate) rope_pos_delta: i32,
     pub token_history: Vec<u32>,
     pub(crate) resident_tokens: Vec<u32>,
     pub(crate) resident_addon_hash: u64,
@@ -814,6 +815,7 @@ impl Qwen4Session {
             kv_init_cap,
             max_seq,
             pos: 0,
+            rope_pos_delta: 0,
             token_history: Vec::with_capacity(kv_init_cap),
             resident_tokens: Vec::with_capacity(kv_init_cap),
             resident_addon_hash: 0,
@@ -1485,6 +1487,7 @@ impl Qwen4Session {
         let stream = self.rt.stream;
         self.rt.sync_stream_fast()?;
         self.pos = 0;
+        self.rope_pos_delta = 0;
         self.token_history.clear();
         self.h_buf.zero_async(stream)?;
         self.ple_hist.zero_async(stream)?;
@@ -3333,12 +3336,12 @@ impl Qwen4Session {
     }
 
     fn write_step_meta_and_ple(&mut self, token: u32, pos: usize) {
-        let meta = [token as i32, pos as i32];
+        let meta = [token as i32, pos as i32, self.rope_pos_delta];
         unsafe {
             std::ptr::copy_nonoverlapping(
                 meta.as_ptr(),
                 self.step_meta_uma.host_ptr() as *mut i32,
-                2,
+                3,
             );
             let gdn_meta = [pos as i32, 1i32, 0i32, 0i32, 0i32, 0i32];
             std::ptr::copy_nonoverlapping(

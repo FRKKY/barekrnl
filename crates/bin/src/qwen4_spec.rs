@@ -2005,6 +2005,7 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
     indexer_k_norm_bf16: u64,
     qsa_state: &QsaLayerState,
     pos0: usize,
+    rope_delta: i32,
     meta_ptr_opt: Option<u64>,
     slot_row: usize,
     m_toks: usize,
@@ -2047,6 +2048,7 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
     let mut p0i = pos0 as i32;
     let mut cri = cr as i32;
     let mut eps = cfg.rms_norm_eps;
+    let mut rope_delta_i = rope_delta;
     let mut p_args = [
         &mut qp as *mut _ as *mut c_void,
         &mut kr as *mut _ as *mut c_void,
@@ -2073,6 +2075,7 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
         &mut p0i as *mut _ as *mut c_void,
         &mut cri as *mut _ as *mut c_void,
         &mut eps as *mut _ as *mut c_void,
+        &mut rope_delta_i as *mut _ as *mut c_void,
     ];
     let mut sp_ptr = qsa_state.sel_positions.ptr;
     let mut slens_ptr = qsa_state.sel_lens.ptr;
@@ -2404,6 +2407,7 @@ fn run_qsa_layer_m(
     ring_in: &Option<DenseRingGroup>,
     ring_out: &Option<DenseRingGroup>,
     pos0: usize,
+    rope_delta: i32,
     meta_ptr_opt: Option<u64>,
     m_toks: usize,
     kv_only: bool,
@@ -2421,6 +2425,7 @@ fn run_qsa_layer_m(
         indexer_k_norm_bf16,
         qsa_state,
         pos0,
+        rope_delta,
         meta_ptr_opt,
         0,
         m_toks,
@@ -3058,13 +3063,14 @@ impl Qwen4Session {
         }
 
         let meta_slice =
-            unsafe { std::slice::from_raw_parts_mut(sp.batch_meta_uma.host_ptr() as *mut i32, 6) };
+            unsafe { std::slice::from_raw_parts_mut(sp.batch_meta_uma.host_ptr() as *mut i32, 7) };
         meta_slice[0] = pos0 as i32;
         meta_slice[1] = m_toks as i32;
         meta_slice[2] = sp.pending_gdn_n as i32;
         meta_slice[3] = (sp.gdn_io_bank & 1) as i32;
         meta_slice[4] = branch_b_start as i32;
         meta_slice[5] = sp.pending_gdn_start as i32;
+        meta_slice[6] = self.rope_pos_delta;
 
         if let Some(ptbl) = self.model.ple_table() {
             let eos = cfg.eos_token_id;
@@ -4078,6 +4084,7 @@ impl Qwen4Session {
                         &sp.layer_ring_in_m[l],
                         &sp.layer_ring_out_m[l],
                         pos0,
+                        self.rope_pos_delta,
                         meta_ptr_opt,
                         m_toks,
                         false,
@@ -4399,6 +4406,7 @@ impl Qwen4Session {
                 &sp.mtp_ring_in,
                 &sp.mtp_ring_out,
                 pos0,
+                0,
                 meta_ptr_opt,
                 chunk_n,
                 true,
@@ -5234,6 +5242,7 @@ impl Qwen4Session {
             &sp.mtp_ring_in,
             &sp.mtp_ring_out,
             mtp_pos,
+            0,
             meta_ptr_opt,
             1,
             false,
@@ -5572,6 +5581,7 @@ impl Qwen4Session {
                     &sp.mtp_ring_in,
                     &sp.mtp_ring_out,
                     base_pos + global_off,
+                    0,
                     None,
                     chunk_n,
                     true,
@@ -6071,6 +6081,7 @@ impl Qwen4Session {
             &sp.mtp_ring_in,
             &sp.mtp_ring_out,
             base_pos,
+            0,
             None,
             r_tot,
             false,

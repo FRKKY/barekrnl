@@ -1,14 +1,17 @@
 use crate::engine::GenerationRequest;
 use crate::qwen4_cohort::{CohortEvent, CohortRequest, CohortScheduler};
+use crate::qwen4_prefill::MultimodalPrefillInput;
 use crate::scheduler::{BatchScheduler, StreamEvent};
 use barekrnl_amd::qwen4_addons::{
     ActiveAddonPlan, AddonKind, AddonSpec, LoadedOutcome, RequestAddonOverrides, SteeringMode,
 };
 use barekrnl_amd::qwen4_model::Qwen4GpuModel;
+use barekrnl_amd::qwen4_vision::{Qwen4VisionTower, VisualGridRun, build_mrope_positions};
 use barekrnl_amd::RooflineArbiter;
 use barekrnl_core::traits::KvDTypePolicy;
+use barekrnl_decode::template::{PromptSegment, VisualPlaceholder, qwen4_video_timestamps};
 use barekrnl_decode::{ChatMessage, ChatTemplateEngine, SamplingParams, StreamDelta, StreamingOutputParser, Tokenizer};
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
@@ -556,7 +559,8 @@ fn convert_anthropic_messages(system: &Option<serde_json::Value>, msgs: &[serde_
         if !s.is_empty() {
             out.push(ChatMessage {
                 role: "system".into(),
-                content: Some(s),
+                content: Some(s.into()),
+                reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
@@ -576,7 +580,8 @@ fn convert_anthropic_messages(system: &Option<serde_json::Value>, msgs: &[serde_
         };
         out.push(ChatMessage {
             role,
-            content: Some(content),
+            content: Some(content.into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -871,10 +876,13 @@ pub struct Qwen4AppState {
     pub templates: Arc<ChatTemplateEngine>,
     pub cohort: Arc<CohortScheduler>,
     pub model: Option<Arc<Qwen4GpuModel>>,
+    pub vision: Option<Arc<Qwen4VisionTower>>,
     pub api_key: Option<String>,
     pub max_context: usize,
     pub gpu_arch: String,
 }
+
+const MAX_VISION_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 pub fn build_qwen4_router(state: Qwen4AppState) -> Router {
     Router::new()
@@ -888,6 +896,7 @@ pub fn build_qwen4_router(state: Qwen4AppState) -> Router {
         .route("/v1/completions", post(q4_handle_openai_completions))
         .route("/v1/messages", post(q4_handle_anthropic_messages))
         .route("/v1/messages/count_tokens", post(q4_handle_anthropic_count_tokens))
+        .layer(DefaultBodyLimit::max(MAX_VISION_BODY_BYTES))
         .with_state(state)
 }
 
@@ -1162,6 +1171,20 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
         })
     });
     let (df_loaded, df_bs, df_tap, df_calls, df_al) = st.cohort.dflash_stats();
+    let vis_json = match &st.vision {
+        Some(v) => serde_json::json!({
+            "loaded": true,
+            "depth": v.cfg.depth,
+            "hidden_size": v.cfg.hidden_size,
+            "out_hidden_size": v.cfg.out_hidden_size,
+        }),
+        None => serde_json::json!({
+            "loaded": false,
+            "depth": 0,
+            "hidden_size": 0,
+            "out_hidden_size": 0,
+        }),
+    };
     Json(serde_json::json!({
         "status": "ok",
         "model": st.model_id,
@@ -1173,6 +1196,7 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
         "gtt_used_mib": gtt_used / (1024 * 1024),
         "gtt_total_mib": gtt_total / (1024 * 1024),
         "addons": addons_summary,
+        "vision": vis_json,
         "dflash": {
             "loaded": df_loaded,
             "block_size": df_bs,
@@ -1216,7 +1240,7 @@ async fn q4_handle_openai_chat(
     if let Err(e) = check_auth(&headers, &st.api_key) {
         return e.into_response();
     }
-    let (model_name, addon_plan) = match resolve_q4_addons(
+    let (model_name, mut addon_plan) = match resolve_q4_addons(
         &st,
         req.model.as_deref(),
         req.core_parameters.as_ref(),
@@ -1232,12 +1256,127 @@ async fn q4_handle_openai_chat(
         Err(resp) => return resp,
     };
     let enable_thinking = resolve_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref(), true);
-    let rendered = match st.templates.render(&req.messages, req.tools.as_deref(), true, enable_thinking) {
-        Ok(t) => t,
-        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    let (segs, has_visuals) = match st.templates.render_multimodal_segments(
+        &req.messages,
+        req.tools.as_deref(),
+        true,
+        enable_thinking,
+    ) {
+        Ok(x) => x,
+        Err(e) => return bad_req(e),
     };
-    let start_in_thinking = prompt_starts_in_thinking(&rendered);
-    let prompt_tokens = st.tokenizer.encode(&rendered, true);
+    let (prompt_tokens, start_in_thinking, mm_input) = if !has_visuals {
+        let rendered = match &segs[0] {
+            PromptSegment::Text(t) => t.as_str(),
+            _ => "",
+        };
+        (
+            st.tokenizer.encode(rendered, true),
+            prompt_starts_in_thinking(rendered),
+            None,
+        )
+    } else {
+        let Some(ref vis) = st.vision else {
+            return bad_req("vision tower is not loaded on this server");
+        };
+        let Some(ref q4_model) = st.model else {
+            return bad_req("multimodal vision requires Qwen4 model");
+        };
+        let vis_start_id = q4_model.cfg.vision_start_token_id;
+        let vis_end_id = q4_model.cfg.vision_end_token_id;
+        let img_tok_id = q4_model.cfg.image_token_id;
+        let vid_tok_id = q4_model.cfg.video_token_id;
+        let merge = vis.cfg.spatial_merge_size;
+
+        let mut prompt_tokens: Vec<u32> = Vec::new();
+        let mut grid_runs: Vec<VisualGridRun> = Vec::new();
+        let mut vis_embeds_f32: Vec<f32> = Vec::new();
+        let mut vis_digests: Vec<[u8; 32]> = Vec::new();
+        let mut last_text_tail = String::new();
+
+        for seg in segs {
+            match seg {
+                PromptSegment::Text(txt) => {
+                    prompt_tokens.extend(st.tokenizer.encode(&txt, true));
+                    last_text_tail = txt;
+                }
+                PromptSegment::Visual(vpart) => match vpart {
+                    VisualPlaceholder::ImageUrl(url) => {
+                        let enc = match vis.encode_image_url(&url) {
+                            Ok(e) => e,
+                            Err(e) => return bad_req(e),
+                        };
+                        let n_tok = enc.merged_tokens(merge);
+                        prompt_tokens.push(vis_start_id);
+                        prompt_tokens.extend(std::iter::repeat_n(img_tok_id, n_tok));
+                        prompt_tokens.push(vis_end_id);
+                        grid_runs.push(VisualGridRun {
+                            is_video: false,
+                            grid_thw: enc.grid_thw,
+                        });
+                        vis_embeds_f32.extend_from_slice(&enc.embeds_f32);
+                        vis_digests.push(enc.digest);
+                    }
+                    VisualPlaceholder::VideoFrames { urls, fps } => {
+                        let enc = match vis.encode_video_urls(&urls) {
+                            Ok(e) => e,
+                            Err(e) => return bad_req(e),
+                        };
+                        let (t_grid, gh, gw) = enc.grid_thw;
+                        let frame_tok = (gh / merge) * (gw / merge);
+                        let timestamps = qwen4_video_timestamps(
+                            urls.len(),
+                            fps,
+                            vis.cfg.temporal_patch_size,
+                        );
+                        for ts in timestamps.into_iter().take(t_grid) {
+                            prompt_tokens.extend(
+                                st.tokenizer.encode(&format!("<{ts:.1} seconds>"), true),
+                            );
+                            prompt_tokens.push(vis_start_id);
+                            prompt_tokens.extend(std::iter::repeat_n(vid_tok_id, frame_tok));
+                            prompt_tokens.push(vis_end_id);
+                        }
+                        grid_runs.push(VisualGridRun {
+                            is_video: true,
+                            grid_thw: enc.grid_thw,
+                        });
+                        vis_embeds_f32.extend_from_slice(&enc.embeds_f32);
+                        vis_digests.push(enc.digest);
+                    }
+                },
+            }
+        }
+        let (pos3, rope_pos_delta, vis_token_positions) = match build_mrope_positions(
+            &prompt_tokens,
+            &grid_runs,
+            img_tok_id,
+            vid_tok_id,
+            merge,
+        ) {
+            Ok(x) => x,
+            Err(e) => return bad_req(e),
+        };
+        let mut h = addon_plan.addon_hash ^ 0x9E37_79B9_7F4A_7C15u64;
+        for d in &vis_digests {
+            for chunk in d.as_chunks::<8>().0 {
+                let v = u64::from_le_bytes(*chunk);
+                h = h.rotate_left(7) ^ v;
+                h = h.wrapping_mul(0x1000_0000_01B3u64);
+            }
+        }
+        addon_plan.addon_hash = h | (1u64 << 63);
+        (
+            prompt_tokens,
+            prompt_starts_in_thinking(&last_text_tail),
+            Some(MultimodalPrefillInput {
+                vis_embeds_f32,
+                vis_token_positions,
+                pos3,
+                rope_pos_delta,
+            }),
+        )
+    };
     let prompt_len = prompt_tokens.len();
     if prompt_tokens.is_empty() || prompt_len >= st.max_context {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
@@ -1274,6 +1413,7 @@ async fn q4_handle_openai_chat(
         stop_sequences: stops.clone(),
         enable_thinking,
         addon_plan,
+        mm: mm_input,
     };
     let stream_mode = req.stream.unwrap_or(false);
     let mut c_stream = match st.cohort.submit(cohort_req) {
@@ -1466,6 +1606,7 @@ async fn q4_handle_openai_completions(
         stop_sequences: Vec::new(),
         enable_thinking: false,
         addon_plan,
+        mm: None,
     }) {
         Ok(s) => s,
         Err((c, msg)) => return (StatusCode::from_u16(c).unwrap_or(StatusCode::TOO_MANY_REQUESTS), Json(serde_json::json!({"error": msg}))).into_response(),
@@ -1573,6 +1714,7 @@ async fn q4_handle_anthropic_messages(
         stop_sequences: stops.clone(),
         enable_thinking,
         addon_plan,
+        mm: None,
     }) {
         Ok(s) => s,
         Err((c, msg)) => {

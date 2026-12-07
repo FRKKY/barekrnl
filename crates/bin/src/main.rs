@@ -51,6 +51,8 @@ enum Cmd {
         addons_dir: Option<PathBuf>,
         #[arg(long = "draft-model")]
         draft_model: Option<PathBuf>,
+        #[arg(long = "no-vision")]
+        no_vision: bool,
     },
     /// Run live GPU roofline bandwidth & end-to-end tok/s benchmark
     Bench {
@@ -125,6 +127,8 @@ enum Cmd {
         addons_dir: Option<PathBuf>,
         #[arg(long = "draft-model")]
         draft_model: Option<PathBuf>,
+        #[arg(long = "check-vision")]
+        check_vision: Option<PathBuf>,
     },
     /// Sweep per-layer adaptive routing thresholds (tau / k_min / gdn_f16 / hc_q4) for KLD < 5e-4
     Calibrate {
@@ -364,6 +368,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             addons,
             addons_dir,
             draft_model,
+            check_vision,
         } => {
             let rt = HipRuntime::init(None)?;
             let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive);
@@ -377,6 +382,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt.clone(),
                 barekrnl_amd::qwen4_model::Qwen4LoadOptions { hc_q4, load_mtp },
             )?);
+            if let Some(vis_path) = check_vision {
+                let tower = barekrnl_amd::qwen4_vision::Qwen4VisionTower::load(&model, rt.clone(), &q4.cfg)?
+                    .ok_or("model config has no vision_config")?;
+                let raw_img = std::fs::read(&vis_path)?;
+                let enc = tower.encode_image_bytes(&raw_img)?;
+                let mut sum_sq = 0.0f64;
+                let mut min_v = f32::INFINITY;
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in &enc.embeds_f32 {
+                    if !v.is_finite() {
+                        return Err("vision output contains NaN/Inf".into());
+                    }
+                    sum_sq += (v as f64) * (v as f64);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+                let raw_f32 = unsafe {
+                    std::slice::from_raw_parts(
+                        enc.embeds_f32.as_ptr() as *const u8,
+                        enc.embeds_f32.len() * 4,
+                    )
+                };
+                std::fs::write("/tmp/barekrnl_vis_out.f32", raw_f32)?;
+                println!(
+                    "VISION_CHECK grid={:?} merged_tokens={} elems={} l2={:.4} min={min_v:.4} max={max_v:.4} out=/tmp/barekrnl_vis_out.f32",
+                    enc.grid_thw,
+                    enc.merged_tokens(tower.cfg.spatial_merge_size),
+                    enc.embeds_f32.len(),
+                    sum_sq.sqrt()
+                );
+                return Ok(());
+            }
             let tok = barekrnl_decode::Tokenizer::from_hf_tokenizer_json(&model.join("tokenizer.json"))?;
             let prompt_ids: Vec<u32> = if let Some(raw) = ids {
                 raw.split(',')
@@ -680,6 +717,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             addons,
             addons_dir,
             draft_model,
+            no_vision,
         } => {
             let is_strata = !no_hip && barekrnl_core::formats::strata::is_strata_pack(&model);
             let is_qwen4 = !no_hip
@@ -720,6 +758,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     templates,
                     cohort,
                     model: None,
+                    vision: None,
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,
@@ -746,6 +785,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     avail_mib.map_or_else(|| "unknown".into(), |v| v.to_string())
                 );
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
+                let vision = if !no_vision {
+                    barekrnl_amd::qwen4_vision::Qwen4VisionTower::load(&model, rt.clone(), &q4.cfg)?
+                        .map(std::sync::Arc::new)
+                } else {
+                    None
+                };
                 let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4.clone(), max_ctx, acfg)?;
                 let _ = load_startup_addons(&addons, addons_dir.as_ref(), draft_model.as_deref(), &model, &mut sess)?;
                 sess.ensure_spec_state()?;
@@ -766,6 +811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     templates,
                     cohort,
                     model: Some(q4),
+                    vision,
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,

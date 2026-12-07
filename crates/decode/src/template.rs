@@ -3,16 +3,149 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MessageContent {
+    Text(String),
+    Parts(Vec<serde_json::Value>),
+}
+
+impl From<String> for MessageContent {
+    fn from(s: String) -> Self {
+        Self::Text(s)
+    }
+}
+
+impl From<&str> for MessageContent {
+    fn from(s: &str) -> Self {
+        Self::Text(s.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisualPlaceholder {
+    ImageUrl(String),
+    VideoFrames { urls: Vec<String>, fps: f32 },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptSegment {
+    Text(String),
+    Visual(VisualPlaceholder),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
-    pub content: Option<String>,
+    pub content: Option<MessageContent>,
+    #[serde(default, alias = "reasoning")]
+    pub reasoning_content: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn content_text(&self) -> String {
+        match &self.content {
+            None => String::new(),
+            Some(MessageContent::Text(s)) => s.clone(),
+            Some(MessageContent::Parts(parts)) => {
+                let mut out = String::new();
+                for p in parts {
+                    if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
+                        out.push_str(txt);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub fn has_visual_parts(&self) -> bool {
+        let Some(MessageContent::Parts(parts)) = &self.content else {
+            return false;
+        };
+        parts.iter().any(|p| parse_visual_part(p).is_ok_and(|x| x.is_some()))
+    }
+}
+
+fn parse_visual_part(p: &serde_json::Value) -> Result<Option<VisualPlaceholder>, String> {
+    let ty = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "image_url" => {
+            let url = match p.get("image_url") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Object(o)) => o
+                    .get("url")
+                    .and_then(|u| u.as_str())
+                    .ok_or("image_url object missing string `url`")?
+                    .to_string(),
+                _ => return Err("image_url part missing `image_url` field".into()),
+            };
+            Ok(Some(VisualPlaceholder::ImageUrl(url)))
+        }
+        "image" => {
+            let url = ["image", "url", "base64", "path"]
+                .iter()
+                .find_map(|k| p.get(*k).and_then(|v| v.as_str()))
+                .ok_or("image part missing url/base64 string")?
+                .to_string();
+            Ok(Some(VisualPlaceholder::ImageUrl(url)))
+        }
+        "video" | "video_url" => {
+            let fps = p.get("fps").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
+            let raw_v = p
+                .get("video")
+                .or_else(|| p.get("video_url"))
+                .ok_or("video part missing `video`/`video_url` frames")?;
+            let urls = match raw_v {
+                serde_json::Value::Array(arr) => arr
+                    .iter()
+                    .map(|item| match item {
+                        serde_json::Value::String(s) => Ok(s.clone()),
+                        serde_json::Value::Object(o) => o
+                            .get("url")
+                            .and_then(|u| u.as_str())
+                            .map(str::to_string)
+                            .ok_or_else(|| "video frame object missing `url`".to_string()),
+                        _ => Err("video frame must be string URL or `{url}` object".to_string()),
+                    })
+                    .collect::<Result<Vec<String>, String>>()?,
+                serde_json::Value::String(s) => vec![s.clone()],
+                serde_json::Value::Object(o) => {
+                    if let Some(arr) = o.get("frames").and_then(|x| x.as_array()) {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    } else if let Some(u) = o.get("url").and_then(|x| x.as_str()) {
+                        vec![u.to_string()]
+                    } else {
+                        return Err("video_url object missing `frames` or `url`".into());
+                    }
+                }
+                _ => return Err("unsupported video payload".into()),
+            };
+            if urls.is_empty() {
+                return Err("video frame list cannot be empty".into());
+            }
+            Ok(Some(VisualPlaceholder::VideoFrames { urls, fps }))
+        }
+        "text" | "input_text" | "" => Ok(None),
+        _ => Ok(None),
+    }
+}
+
+#[derive(Serialize)]
+struct TextOnlyChatMessage<'a> {
+    role: &'a str,
+    content: Option<String>,
+    tool_calls: &'a Option<Vec<serde_json::Value>>,
+    tool_call_id: &'a Option<String>,
+    name: &'a Option<String>,
 }
 
 pub struct ChatTemplateEngine {
@@ -167,8 +300,20 @@ impl ChatTemplateEngine {
                 out.push_str("<|im_start|>");
                 out.push_str(&m.role);
                 out.push('\n');
-                if let Some(c) = &m.content {
-                    out.push_str(c);
+                if self.is_qwen4 && m.role == "assistant" {
+                    let body = m.content_text();
+                    let body_trim = body.trim();
+                    if body_trim.starts_with("<think>") {
+                        out.push_str(body_trim);
+                    } else {
+                        let rtxt = m.reasoning_content.as_deref().unwrap_or("").trim();
+                        out.push_str("<think>");
+                        out.push_str(rtxt);
+                        out.push_str("</think>");
+                        out.push_str(body_trim);
+                    }
+                } else if m.content.is_some() {
+                    out.push_str(&m.content_text());
                 }
                 out.push_str("<|im_end|>\n");
             }
@@ -188,9 +333,19 @@ impl ChatTemplateEngine {
             return Ok(out);
         }
 
+        let norm_msgs: Vec<TextOnlyChatMessage<'_>> = messages
+            .iter()
+            .map(|m| TextOnlyChatMessage {
+                role: &m.role,
+                content: m.content.as_ref().map(|_| m.content_text()),
+                tool_calls: &m.tool_calls,
+                tool_call_id: &m.tool_call_id,
+                name: &m.name,
+            })
+            .collect();
         let tmpl = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let ctx = minijinja::context! {
-            messages => Value::from_serialize(messages),
+            messages => Value::from_serialize(norm_msgs),
             tools => tools.map(Value::from_serialize),
             add_generation_prompt => add_generation_prompt,
             enable_thinking => enable_thinking,
@@ -199,6 +354,92 @@ impl ChatTemplateEngine {
         };
         tmpl.render(ctx).map_err(|e| format!("render chat template: {e}"))
     }
+
+    pub fn render_multimodal_segments(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> Result<(Vec<PromptSegment>, bool), String> {
+        let has_visual = messages.iter().any(|m| m.has_visual_parts());
+        if !has_visual {
+            let txt = self.render(messages, tools, add_generation_prompt, enable_thinking)?;
+            return Ok((vec![PromptSegment::Text(txt)], false));
+        }
+
+        let mut segs: Vec<PromptSegment> = Vec::new();
+        let mut text_buf = String::new();
+        for m in messages {
+            text_buf.push_str("<|im_start|>");
+            text_buf.push_str(&m.role);
+            text_buf.push('\n');
+            if self.is_qwen4 && m.role == "assistant" {
+                let body = m.content_text();
+                let body_trim = body.trim();
+                if body_trim.starts_with("<think>") {
+                    text_buf.push_str(body_trim);
+                } else {
+                    let rtxt = m.reasoning_content.as_deref().unwrap_or("").trim();
+                    text_buf.push_str("<think>");
+                    text_buf.push_str(rtxt);
+                    text_buf.push_str("</think>");
+                    text_buf.push_str(body_trim);
+                }
+            } else {
+                match &m.content {
+                    None => {}
+                    Some(MessageContent::Text(s)) => text_buf.push_str(s),
+                    Some(MessageContent::Parts(parts)) => {
+                        for p in parts {
+                            if let Some(vis) = parse_visual_part(p)? {
+                                if !text_buf.is_empty() {
+                                    segs.push(PromptSegment::Text(std::mem::take(&mut text_buf)));
+                                }
+                                segs.push(PromptSegment::Visual(vis));
+                            } else if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
+                                text_buf.push_str(txt);
+                            }
+                        }
+                    }
+                }
+            }
+            text_buf.push_str("<|im_end|>\n");
+        }
+        if add_generation_prompt {
+            if self.is_qwen4 {
+                text_buf.push_str("<|im_start|>assistant\n<think>");
+                if !enable_thinking {
+                    text_buf.push_str("</think>");
+                }
+            } else {
+                text_buf.push_str("<|im_start|>assistant\n");
+                if !enable_thinking {
+                    text_buf.push_str("<think>\n\n</think>\n\n");
+                }
+            }
+        }
+        if !text_buf.is_empty() {
+            segs.push(PromptSegment::Text(text_buf));
+        }
+        Ok((segs, true))
+    }
+}
+
+/// Compute per-pair midpoint timestamps for video frames matching `processing_qwen4.py`.
+pub fn qwen4_video_timestamps(n_frames: usize, fps: f32, temporal_patch_size: usize) -> Vec<f32> {
+    if n_frames == 0 || temporal_patch_size == 0 {
+        return Vec::new();
+    }
+    let fps = fps.max(0.01);
+    let mut indices: Vec<usize> = (0..n_frames).collect();
+    while !indices.len().is_multiple_of(temporal_patch_size) {
+        indices.push(*indices.last().unwrap());
+    }
+    indices
+        .chunks(temporal_patch_size)
+        .map(|chunk| ((chunk[0] + chunk[temporal_patch_size - 1]) as f32) / (2.0 * fps))
+        .collect()
 }
 
 fn extract_token_str(v: Option<&serde_json::Value>) -> Option<String> {
@@ -221,6 +462,7 @@ mod tests {
         let msgs = vec![ChatMessage {
             role: "user".into(),
             content: Some("hi".into()),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
             name: None,
@@ -229,5 +471,31 @@ mod tests {
         assert!(no_think.ends_with("<|im_start|>assistant\n<think></think>"));
         let think = eng.render(&msgs, None, true, true).unwrap();
         assert!(think.ends_with("<|im_start|>assistant\n<think>"));
+    }
+
+    #[test]
+    fn parses_multimodal_parts_and_renders_segments() {
+        let json_msg = r#"{
+          "role": "user",
+          "content": [
+            {"type": "text", "text": "Count shapes: "},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            {"type": "video", "video": ["data:image/png;base64,AA==", "data:image/png;base64,AQ=="], "fps": 2.0}
+          ]
+        }"#;
+        let msg: ChatMessage = serde_json::from_str(json_msg).unwrap();
+        assert!(msg.has_visual_parts());
+        assert_eq!(msg.content_text(), "Count shapes: ");
+        let eng = ChatTemplateEngine::from_raw(None, String::new(), "<|im_end|>".into())
+            .unwrap()
+            .with_qwen4(true);
+        let (segs, has_vis) = eng.render_multimodal_segments(&[msg], None, true, false).unwrap();
+        assert!(has_vis);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0], PromptSegment::Text("<|im_start|>user\nCount shapes: ".into()));
+        assert!(matches!(segs[1], PromptSegment::Visual(VisualPlaceholder::ImageUrl(_))));
+        assert!(matches!(segs[2], PromptSegment::Visual(VisualPlaceholder::VideoFrames { .. })));
+        assert_eq!(segs[3], PromptSegment::Text("<|im_end|>\n<|im_start|>assistant\n<think></think>".into()));
+        assert_eq!(qwen4_video_timestamps(3, 2.0, 2), vec![0.25, 1.0]);
     }
 }
