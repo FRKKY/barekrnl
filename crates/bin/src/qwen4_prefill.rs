@@ -1,5 +1,6 @@
 use crate::qwen4_runner::{AttnState, QsaLayerState, Qwen4Session};
 use barekrnl_amd::hip_ffi::{HipApi, HipEvent, HipStream, HIP_MEMCPY_DEVICE_TO_DEVICE};
+use barekrnl_amd::qwen4_addons::{LoraTarget, SteeringHook};
 use barekrnl_amd::qwen4_model::{GpuExl3Weight, GpuHcMixer, Qwen4AttnWeights, Qwen4Layer};
 use barekrnl_amd::{HipDevBuf, HipRuntime};
 use barekrnl_core::cpu_oracle::kl_divergence;
@@ -113,9 +114,11 @@ struct HybridRadixNode {
     last_tick: u64,
 }
 
-/// Token-prefix radix cache storing self-contained GDN/conv/PLE + QSA KV+indexer checkpoints.
+/// Token-prefix radix cache storing self-contained GDN/conv/PLE + QSA KV+indexer checkpoints,
+/// partitioned by `addon_hash` so steered/LoRA/PLE variants never bleed across cache buckets.
 pub struct HybridRadixCache {
     nodes: Vec<HybridRadixNode>,
+    roots: HashMap<u64, usize>,
     tick: u64,
     max_ckpts: usize,
     max_bytes: usize,
@@ -134,6 +137,8 @@ impl HybridRadixCache {
     }
 
     pub fn with_budget(max_ckpts: usize, max_bytes: usize) -> Self {
+        let mut roots = HashMap::new();
+        roots.insert(0u64, 0usize);
         Self {
             nodes: vec![HybridRadixNode {
                 tokens: Vec::new(),
@@ -141,6 +146,7 @@ impl HybridRadixCache {
                 children: HashMap::new(),
                 last_tick: 0,
             }],
+            roots,
             tick: 1,
             max_ckpts: max_ckpts.max(2),
             max_bytes: max_bytes.max(64 * 1024 * 1024),
@@ -156,17 +162,38 @@ impl HybridRadixCache {
         self.nodes.truncate(1);
         self.nodes[0].children.clear();
         self.nodes[0].ckpt = None;
+        self.roots.clear();
+        self.roots.insert(0u64, 0usize);
         self.tick = 1;
         self.cur_bytes = 0;
     }
 
+    fn root_for_insert(&mut self, addon_hash: u64) -> usize {
+        if let Some(&id) = self.roots.get(&addon_hash) {
+            return id;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(HybridRadixNode {
+            tokens: Vec::new(),
+            ckpt: None,
+            children: HashMap::new(),
+            last_tick: self.tick,
+        });
+        self.roots.insert(addon_hash, id);
+        id
+    }
+
     pub fn insert_checkpoint(&mut self, prefix_tokens: &[u32], ckpt: HybridCheckpoint) {
+        self.insert_checkpoint_for(0, prefix_tokens, ckpt);
+    }
+
+    pub fn insert_checkpoint_for(&mut self, addon_hash: u64, prefix_tokens: &[u32], ckpt: HybridCheckpoint) {
         if prefix_tokens.is_empty() {
             return;
         }
         let added_bytes = ckpt.byte_size();
         self.tick += 1;
-        let mut cur = 0usize;
+        let mut cur = self.root_for_insert(addon_hash);
         let mut pos = 0usize;
         while pos < prefix_tokens.len() {
             let tok = prefix_tokens[pos];
@@ -253,18 +280,33 @@ impl HybridRadixCache {
     /// Match the deepest checkpoint strictly shorter than `prompt.len()` whose tokens match
     /// the prompt prefix, usable across requests even if GPU QSA KV changed (`HybridCheckpoint` stores QSA slices).
     pub fn match_prefix_any(&mut self, prompt: &[u32]) -> Option<HybridCheckpoint> {
+        self.match_prefix_any_for(0, prompt)
+    }
+
+    pub fn match_prefix_any_for(&mut self, addon_hash: u64, prompt: &[u32]) -> Option<HybridCheckpoint> {
         self.tick += 1;
         let limit = prompt.len().saturating_sub(1);
         if limit == 0 {
             return None;
         }
-        self.walk_max(prompt, limit)
+        let &root = self.roots.get(&addon_hash)?;
+        self.walk_max_from(root, prompt, limit)
     }
 
     /// Match the deepest checkpoint strictly shorter than `prompt.len()` whose tokens also match
     /// `resident_history`.
     pub fn match_prefix(&mut self, prompt: &[u32], resident_history: &[u32]) -> Option<HybridCheckpoint> {
+        self.match_prefix_for(0, prompt, resident_history)
+    }
+
+    pub fn match_prefix_for(
+        &mut self,
+        addon_hash: u64,
+        prompt: &[u32],
+        resident_history: &[u32],
+    ) -> Option<HybridCheckpoint> {
         self.tick += 1;
+        let &root = self.roots.get(&addon_hash)?;
         let max_match = resident_history.len().min(prompt.len().saturating_sub(1));
         if max_match == 0 || resident_history[..max_match] != prompt[..max_match] {
             let res_common = resident_history
@@ -276,13 +318,13 @@ impl HybridRadixCache {
             if res_common == 0 {
                 return None;
             }
-            return self.walk_max(prompt, res_common);
+            return self.walk_max_from(root, prompt, res_common);
         }
-        self.walk_max(prompt, max_match)
+        self.walk_max_from(root, prompt, max_match)
     }
 
-    fn walk_max(&mut self, prompt: &[u32], limit: usize) -> Option<HybridCheckpoint> {
-        let mut cur = 0usize;
+    fn walk_max_from(&mut self, root: usize, prompt: &[u32], limit: usize) -> Option<HybridCheckpoint> {
+        let mut cur = root;
         let mut pos = 0usize;
         let mut best: Option<HybridCheckpoint> = None;
         while pos < limit {
@@ -1997,7 +2039,11 @@ fn run_moe_prefill(
         trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sort_cnt"))?;
     }
     let sh_inter = cfg.shared_expert_intermediate_size;
-    let use_concurrent_shared = use_hipblaslt_shared
+    let has_shared_lora = session.has_layer_target(layer_idx, LoraTarget::SharedGate)
+        || session.has_layer_target(layer_idx, LoraTarget::SharedUp)
+        || session.has_layer_target(layer_idx, LoraTarget::SharedDown);
+    let use_concurrent_shared = !has_shared_lora
+        && use_hipblaslt_shared
         && sh_inter.is_multiple_of(128)
         && d.is_multiple_of(128)
         && use_packed_moe
@@ -2041,6 +2087,32 @@ fn run_moe_prefill(
                 0.0,
                 sh_stream,
             )?;
+            if has_shared_lora {
+                session.apply_lora_on_strided(
+                    Some(layer_idx),
+                    LoraTarget::SharedGate,
+                    pf.x_chunk_f16.ptr,
+                    0,
+                    0,
+                    pf.shared_y_tmp.ptr,
+                    b_toks,
+                    2 * sh_inter,
+                    0,
+                    sh_stream,
+                )?;
+                session.apply_lora_on_strided(
+                    Some(layer_idx),
+                    LoraTarget::SharedUp,
+                    pf.x_chunk_f16.ptr,
+                    0,
+                    0,
+                    pf.shared_y_tmp.ptr,
+                    b_toks,
+                    2 * sh_inter,
+                    sh_inter,
+                    sh_stream,
+                )?;
+            }
             {
                 let (mut guf, mut mf, mut shii) = (pf.shared_y_tmp.ptr, pf.moe_sh_mid_f16.ptr, sh_inter as i32);
                 let mut swa = [
@@ -2075,6 +2147,18 @@ fn run_moe_prefill(
                 0.0,
                 sh_stream,
             )?;
+            if has_shared_lora {
+                session.apply_lora_on(
+                    Some(layer_idx),
+                    LoraTarget::SharedDown,
+                    pf.moe_sh_mid_f16.ptr,
+                    0,
+                    0,
+                    pf.shared_y_tmp.ptr,
+                    b_toks,
+                    sh_stream,
+                )?;
+            }
             {
                 let (mut yr, mut yshp) = (pf.shared_y_tmp.ptr, if use_atomic_down { pf.y_moe.ptr } else { y_shared_ptr });
                 let mut sca = [
@@ -4797,7 +4881,8 @@ impl Qwen4Session {
         self.ensure_kv_capacity(ckpt.kv_len)?;
         self.rt.sync_stream_fast()?;
         let stream = self.rt.stream;
-        let resident_match = !ckpt.tokens.is_empty()
+        let resident_match = self.resident_addon_hash == self.active_addons.addon_hash
+            && !ckpt.tokens.is_empty()
             && ckpt.tokens.len() == ckpt.kv_len
             && self.resident_tokens.len() >= ckpt.kv_len
             && self.resident_tokens[..ckpt.kv_len] == ckpt.tokens[..ckpt.kv_len];
@@ -4824,6 +4909,7 @@ impl Qwen4Session {
         self.ple_hist.upload_async(&ckpt.ple_hist, stream)?;
         self.rt.sync_stream_fast()?;
         self.pos = ckpt.kv_len;
+        self.resident_addon_hash = self.active_addons.addon_hash;
         if !ckpt.tokens.is_empty() {
             self.token_history.clear();
             self.token_history.extend_from_slice(&ckpt.tokens[..ckpt.kv_len.min(ckpt.tokens.len())]);
@@ -4913,7 +4999,7 @@ impl Qwen4Session {
             *dst = src as i32;
         }
         let mut ple_worker = PleJoinGuard(None);
-        if let Some(ref ptbl) = self.model.ple_table {
+        if let Some(ptbl) = self.model.ple_table() {
             let eos = cfg.eos_token_id;
             let tok_at = |abs_p: isize| -> u32 {
                 if abs_p < 0 {
@@ -4958,7 +5044,8 @@ impl Qwen4Session {
                 let f32_addr = pf.ple_e_uma.host_ptr() as usize;
                 let f16_addr = pf.ple_e_f16_uma.host_ptr() as usize;
                 ple_worker.0 = Some(std::thread::spawn(move || -> Result<(), String> {
-                    let ptbl = model.ple_table.as_ref().ok_or("missing ple_table")?;
+                    let ptbl_arc = model.ple_table().ok_or("missing ple_table")?;
+                    let ptbl = ptbl_arc.as_ref();
                     let ple_host = unsafe { std::slice::from_raw_parts_mut(f32_addr as *mut f32, b_toks * d) };
                     let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(f16_addr as *mut u16, b_toks * d) };
                     let n_threads = std::thread::available_parallelism()
@@ -5074,7 +5161,9 @@ impl Qwen4Session {
         let n_layers = self.model.layers.len();
         let mut hc_prepacked = false;
         let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() { 0u64 } else { pf.x_chunk.ptr };
-        let prepack_next = b_toks > 64 && self.rt.api.has_hipblaslt();
+        let prepack_next = b_toks > 64
+            && self.rt.api.has_hipblaslt()
+            && !self.active_addons.has_forward_mods();
         let prepack_opt = if prepack_next { Some((pf.hc_up_logits_f16.ptr, pf.hc_ss.ptr)) } else { None };
         let min_hf16_layer = self.model.ple_weights.as_ref().map_or(1, |pw| pw.target_layer.max(1));
         let fa2_t4_allowed = cfg.head_dim == 256 && std::env::var_os("BAREKRNL_FA2_T8").is_none();
@@ -5532,7 +5621,7 @@ impl Qwen4Session {
                         }
                         let qkv_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_qkv, w_tmp, y_tmp, b_toks);
                         let z_f16 = b_toks > 64 && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
-                        let fz = b_toks > 64 && z_f16;
+                        let fz = b_toks > 64 && z_f16 && !self.has_layer_target(l, LoraTarget::GdnZ);
                         launch_exl3_wmma_dense(&self.rt, in_proj_qkv, pf.xh_a.ptr, pf.qkv_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qkv_f16, stream)?;
                         if fz {
                             let (mut zp_tr, mut wf16, mut z_id, mut z_od, mut zk2, mut zcb, mut zmod, mut zsk) = (
@@ -5606,6 +5695,62 @@ impl Qwen4Session {
                     } else {
                         launch_f16_wmma_dense(&self.rt, in_proj_ab_f16.ptr, pf.x_chunk.ptr, pf.ab_chunk.ptr, b_toks, 2 * vh, d, true, stream)?;
                     }
+                    if self.active_addons.has_forward_mods() {
+                        let (xf16_p, xf32_p) = if use_iu4_gdn_proj || use_wht_gdn || b_toks > 16 {
+                            (pf.x_chunk_f16.ptr, 0u64)
+                        } else {
+                            (0u64, pf.x_chunk.ptr)
+                        };
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::GdnQkv,
+                            xf16_p,
+                            xf32_p,
+                            if gdn_qkv_is_f16 { 0 } else { pf.qkv_raw.ptr },
+                            if gdn_qkv_is_f16 { pf.qkv_raw.ptr } else { 0 },
+                            b_toks,
+                            stream,
+                        )?;
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::GdnZ,
+                            xf16_p,
+                            xf32_p,
+                            if gdn_z_is_f16 { 0 } else { pf.z_chunk.ptr },
+                            if gdn_z_is_f16 { pf.z_chunk.ptr } else { 0 },
+                            b_toks,
+                            stream,
+                        )?;
+                        let (ab_xf16, ab_xf32) = if aux_ab_launched || (b_toks > 16 && self.rt.api.has_hipblaslt()) {
+                            (pf.x_chunk_f16.ptr, 0u64)
+                        } else {
+                            (0u64, pf.x_chunk.ptr)
+                        };
+                        self.apply_lora_on_strided(
+                            Some(l),
+                            LoraTarget::GdnA,
+                            ab_xf16,
+                            ab_xf32,
+                            pf.ab_chunk.ptr,
+                            0,
+                            b_toks,
+                            2 * vh,
+                            0,
+                            stream,
+                        )?;
+                        self.apply_lora_on_strided(
+                            Some(l),
+                            LoraTarget::GdnB,
+                            ab_xf16,
+                            ab_xf32,
+                            pf.ab_chunk.ptr,
+                            0,
+                            b_toks,
+                            2 * vh,
+                            vh,
+                            stream,
+                        )?;
+                    }
                     trace_sync(&self.rt, trace, format!("L{l} gdn_proj"))?;
                     let mut gdn_sub_t = if stage_prof {
                         self.rt.sync_stream_fast()?;
@@ -5655,7 +5800,9 @@ impl Qwen4Session {
                     let absorb_out_wht = b_toks > 64
                         && self.rt.api.has_hipblaslt()
                         && out_proj.in_dim.is_multiple_of(128)
-                        && out_proj.out_dim.is_multiple_of(128);
+                        && out_proj.out_dim.is_multiple_of(128)
+                        && !self.has_attn_out_mod(l);
+                    let need_gdn_out_lora = self.has_layer_target(l, LoraTarget::GdnOut);
 
                     let hist_out = if b_toks > 128 { pf.conv_hist_tmp.ptr } else { st.conv_hist.ptr };
                     let (mut rq, mut cq, mut chi, mut cho, mut cw, mut cdim, mut p0i, mut qkv_f16_i, mut vt_conv_p, mut qkdim_i, mut vh_conv_i) = (
@@ -6047,7 +6194,7 @@ impl Qwen4Session {
                                 &mut nwa,
                             )?;
                             gdn_x_iu4_opt = Some((xq_out, sx_out));
-                        } else if b_toks > 64 {
+                        } else if b_toks > 64 && !need_gdn_out_lora {
                             let (mut suhp, mut xhp, mut pk_i, mut z_f16_i, mut out_hb_i, mut z_svh_opt) = (
                                 out_proj.suh.as_ref().map_or(0, |b| b.ptr),
                                 pf.xh_out.ptr,
@@ -6112,7 +6259,7 @@ impl Qwen4Session {
                             t_stage = *t0;
                         }
                     }
-                    if ref_gdn || b_toks <= 64 {
+                    if ref_gdn || b_toks <= 64 || need_gdn_out_lora {
                         launch_hadamard_prefill(
                             &self.rt,
                             pf.attn_out.ptr,
@@ -6125,7 +6272,9 @@ impl Qwen4Session {
                         )?;
                     }
                     if absorb_out_wht {
+                        let attn_out_mod = self.has_attn_out_mod(l);
                         let fuse_iu4_hc = h_f16_active
+                            && !attn_out_mod
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (out_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
@@ -6202,6 +6351,28 @@ impl Qwen4Session {
                                 )?;
                             }
                         } else {
+                            if attn_out_mod {
+                                self.apply_lora_on(
+                                    Some(l),
+                                    LoraTarget::GdnOut,
+                                    pf.xh_out.ptr,
+                                    0,
+                                    0,
+                                    pf.y_raw_f16.ptr,
+                                    b_toks,
+                                    stream,
+                                )?;
+                                self.apply_steering_on(
+                                    l,
+                                    SteeringHook::AttnOut,
+                                    0,
+                                    pf.y_raw_f16.ptr,
+                                    b_toks,
+                                    1,
+                                    b_toks,
+                                    stream,
+                                )?;
+                            }
                             let (mut yptr, mut hchp, mut hcip, mut odi, mut hcs) = (
                                 pf.y_raw_f16.ptr,
                                 pf.h_chunk.ptr,
@@ -6234,6 +6405,69 @@ impl Qwen4Session {
                                 &mut hca,
                             )?;
                         }
+                    } else if self.has_attn_out_mod(l) {
+                        let out_dst = pf.x_chunk.ptr;
+                        launch_exl3_wmma_dense(
+                            &self.rt,
+                            out_proj,
+                            pf.xh_out.ptr,
+                            out_dst,
+                            0,
+                            0,
+                            None,
+                            Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
+                            Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)),
+                            b_toks,
+                            s,
+                            false,
+                            stream,
+                        )?;
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::GdnOut,
+                            0,
+                            pf.attn_out.ptr,
+                            out_dst,
+                            0,
+                            b_toks,
+                            stream,
+                        )?;
+                        self.apply_steering_on(
+                            l,
+                            SteeringHook::AttnOut,
+                            out_dst,
+                            0,
+                            b_toks,
+                            1,
+                            b_toks,
+                            stream,
+                        )?;
+                        let (mut hp, mut yp, mut hcip, mut ak_zero, mut si_i, mut tk_zero) = (
+                            pf.h_chunk.ptr,
+                            out_dst,
+                            pf.hc_inj.ptr,
+                            0u64,
+                            s as i32,
+                            0i32,
+                        );
+                        let mut hia = [
+                            &mut hp as *mut _ as *mut c_void,
+                            &mut yp as *mut _ as *mut c_void,
+                            &mut hcip as *mut _ as *mut c_void,
+                            &mut ak_zero as *mut _ as *mut c_void,
+                            &mut bi as *mut _ as *mut c_void,
+                            &mut di as *mut _ as *mut c_void,
+                            &mut si_i as *mut _ as *mut c_void,
+                            &mut tk_zero as *mut _ as *mut c_void,
+                        ];
+                        self.rt.launch_kernel(
+                            "moe_hc_inject_prefill_f32",
+                            ((d / 128) as u32, b_toks.div_ceil(4) as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            &mut hia,
+                        )?;
                     } else {
                         launch_exl3_wmma_dense(
                             &self.rt,
@@ -6304,7 +6538,8 @@ impl Qwen4Session {
                     let use_fast_fa2 = use_t8_qreg_fa2 || use_t16_fa2 || use_qlds_fa2;
                     let absorb_o_wht = use_fast_fa2
                         && o_proj.in_dim.is_multiple_of(128)
-                        && o_proj.out_dim.is_multiple_of(128);
+                        && o_proj.out_dim.is_multiple_of(128)
+                        && !self.has_attn_out_mod(l);
                     let use_wht_qsa = b_toks > 64
                         && self.rt.api.has_hipblaslt()
                         && q_proj.in_dim.is_multiple_of(128)
@@ -6520,6 +6755,44 @@ impl Qwen4Session {
                         launch_exl3_wmma_dense(&self.rt, indexer_qk_proj, pf.xh_d.ptr, pf.idx_qk.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, false, stream)?;
                         qf16
                     };
+                    if self.active_addons.has_forward_mods() {
+                        let (xf16_p, xf32_p) = if use_wht_qsa || b_toks > 16 {
+                            (pf.x_chunk_f16.ptr, 0u64)
+                        } else {
+                            (0u64, pf.x_chunk.ptr)
+                        };
+                        let qsa_kv_is_f16 = use_wht_qsa;
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::QsaQ,
+                            xf16_p,
+                            xf32_p,
+                            if qsa_q_is_f16 { 0 } else { pf.q_proj.ptr },
+                            if qsa_q_is_f16 { pf.q_proj.ptr } else { 0 },
+                            b_toks,
+                            stream,
+                        )?;
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::QsaK,
+                            xf16_p,
+                            xf32_p,
+                            if qsa_kv_is_f16 { 0 } else { pf.k_raw.ptr },
+                            if qsa_kv_is_f16 { pf.k_raw.ptr } else { 0 },
+                            b_toks,
+                            stream,
+                        )?;
+                        self.apply_lora_on(
+                            Some(l),
+                            LoraTarget::QsaV,
+                            xf16_p,
+                            xf32_p,
+                            if qsa_kv_is_f16 { 0 } else { pf.v_raw.ptr },
+                            if qsa_kv_is_f16 { pf.v_raw.ptr } else { 0 },
+                            b_toks,
+                            stream,
+                        )?;
+                    }
                     trace_sync(&self.rt, trace, format!("L{l} qsa_proj"))?;
 
                     let (mut qpp, mut krp, mut vrp, mut iqkp, mut qnp, mut knp, mut iqnp) = (
@@ -7026,7 +7299,9 @@ impl Qwen4Session {
                     }
 
                     if absorb_o_wht {
+                        let attn_out_mod = self.has_attn_out_mod(l);
                         let fuse_iu4_hc = h_f16_active
+                            && !attn_out_mod
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (o_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
@@ -7103,6 +7378,28 @@ impl Qwen4Session {
                                 )?;
                             }
                         } else {
+                            if attn_out_mod {
+                                self.apply_lora_on(
+                                    Some(l),
+                                    LoraTarget::QsaO,
+                                    pf.xh_out.ptr,
+                                    0,
+                                    0,
+                                    pf.y_raw_f16.ptr,
+                                    b_toks,
+                                    stream,
+                                )?;
+                                self.apply_steering_on(
+                                    l,
+                                    SteeringHook::AttnOut,
+                                    0,
+                                    pf.y_raw_f16.ptr,
+                                    b_toks,
+                                    1,
+                                    b_toks,
+                                    stream,
+                                )?;
+                            }
                             let (mut yptr, mut hchp, mut hcip, mut odi, mut hcs) = (
                                 pf.y_raw_f16.ptr,
                                 pf.h_chunk.ptr,
@@ -7159,21 +7456,86 @@ impl Qwen4Session {
                                 stream,
                             )?;
                         }
-                        launch_exl3_wmma_dense(
-                            &self.rt,
-                            o_proj,
-                            pf.xh_out.ptr,
-                            0,
-                            pf.h_chunk.ptr,
-                            pf.hc_inj.ptr,
-                            prepack_opt,
-                            Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
-                            Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)),
-                            b_toks,
-                            s,
-                            false,
-                            stream,
-                        )?;
+                        if self.has_attn_out_mod(l) {
+                            let out_dst = pf.x_chunk.ptr;
+                            launch_exl3_wmma_dense(
+                                &self.rt,
+                                o_proj,
+                                pf.xh_out.ptr,
+                                out_dst,
+                                0,
+                                0,
+                                None,
+                                Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
+                                Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)),
+                                b_toks,
+                                s,
+                                false,
+                                stream,
+                            )?;
+                            self.apply_lora_on(
+                                Some(l),
+                                LoraTarget::QsaO,
+                                0,
+                                pf.attn_out.ptr,
+                                out_dst,
+                                0,
+                                b_toks,
+                                stream,
+                            )?;
+                            self.apply_steering_on(
+                                l,
+                                SteeringHook::AttnOut,
+                                out_dst,
+                                0,
+                                b_toks,
+                                1,
+                                b_toks,
+                                stream,
+                            )?;
+                            let (mut hp, mut yp, mut hcip, mut ak_zero, mut si_i, mut tk_zero) = (
+                                pf.h_chunk.ptr,
+                                out_dst,
+                                pf.hc_inj.ptr,
+                                0u64,
+                                s as i32,
+                                0i32,
+                            );
+                            let mut hia = [
+                                &mut hp as *mut _ as *mut c_void,
+                                &mut yp as *mut _ as *mut c_void,
+                                &mut hcip as *mut _ as *mut c_void,
+                                &mut ak_zero as *mut _ as *mut c_void,
+                                &mut bi as *mut _ as *mut c_void,
+                                &mut di as *mut _ as *mut c_void,
+                                &mut si_i as *mut _ as *mut c_void,
+                                &mut tk_zero as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "moe_hc_inject_prefill_f32",
+                                ((d / 128) as u32, b_toks.div_ceil(4) as u32, 1),
+                                (128, 1, 1),
+                                0,
+                                stream,
+                                &mut hia,
+                            )?;
+                        } else {
+                            launch_exl3_wmma_dense(
+                                &self.rt,
+                                o_proj,
+                                pf.xh_out.ptr,
+                                0,
+                                pf.h_chunk.ptr,
+                                pf.hc_inj.ptr,
+                                prepack_opt,
+                                Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
+                                Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)),
+                                b_toks,
+                                s,
+                                false,
+                                stream,
+                            )?;
+                        }
                     }
                     trace_sync(&self.rt, trace, format!("L{l} qsa_out"))?;
                     if stage_prof {
@@ -7279,6 +7641,33 @@ impl Qwen4Session {
                 }
             } else {
                 run_moe_prefill(self, pf, layer, l, b_toks, prepack_next, prepack_after_moe, h_f16_active, trace, stream)?;
+            }
+            if last_h_in_hbuf {
+                self.apply_steering_on(l, SteeringHook::PostLayerHc, self.h_buf.ptr, 0, 1, s, 1, stream)?;
+            } else if !prune_last_moe {
+                if h_f16_active {
+                    self.apply_steering_on(
+                        l,
+                        SteeringHook::PostLayerHc,
+                        0,
+                        pf.hc_up_logits_f16.ptr,
+                        b_toks,
+                        s,
+                        b_toks,
+                        stream,
+                    )?;
+                } else {
+                    self.apply_steering_on(
+                        l,
+                        SteeringHook::PostLayerHc,
+                        pf.h_chunk.ptr,
+                        0,
+                        b_toks,
+                        s,
+                        b_toks,
+                        stream,
+                    )?;
+                }
             }
             if stage_prof {
                 self.rt.sync_stream_fast()?;
@@ -7413,6 +7802,9 @@ impl Qwen4Session {
                 max_moe_prep_l,
             );
         }
+        if pos0 == 0 {
+            self.resident_addon_hash = self.active_addons.addon_hash;
+        }
         self.token_history.extend_from_slice(tokens);
         self.resident_tokens.truncate(pos0);
         self.resident_tokens.extend_from_slice(tokens);
@@ -7455,8 +7847,9 @@ impl Qwen4Session {
         let t0 = Instant::now();
 
         let mut start = 0usize;
+        let addon_hash = self.active_addons.addon_hash;
         if let Some(ref mut c) = cache
-            && let Some(ckpt) = c.match_prefix_any(tokens)
+            && let Some(ckpt) = c.match_prefix_any_for(addon_hash, tokens)
         {
             self.restore_hybrid_checkpoint(&ckpt)?;
             start = ckpt.kv_len;
@@ -7471,7 +7864,29 @@ impl Qwen4Session {
             .unwrap_or(PREFILL_CHUNK_CAP);
         let rem = tokens.len() - start;
         self.ensure_prefill_workspace(rem.min(chunk_cap))?;
+        let has_shared_lora_small = rem > 1
+            && rem < FAST_PREFILL_MIN_B
+            && !self.active_addons.lora_active.is_empty()
+            && self
+                .addons
+                .read()
+                .map(|r| {
+                    (0..self.model.layers.len()).any(|ll| {
+                        r.plan_has_layer_target(&self.active_addons, ll, LoraTarget::SharedGate)
+                            || r.plan_has_layer_target(&self.active_addons, ll, LoraTarget::SharedUp)
+                            || r.plan_has_layer_target(&self.active_addons, ll, LoraTarget::SharedDown)
+                    })
+                })
+                .unwrap_or(false);
+        if has_shared_lora_small {
+            let mut next_tok = 0u32;
+            for &tok in &tokens[start..] {
+                next_tok = self.forward_token_fast(tok)?.0;
+            }
+            return Ok((next_tok, start, t0.elapsed().as_secs_f64() * 1e3));
+        }
         let mtp_enabled = start == 0
+            && !self.active_addons.has_forward_mods()
             && self.model.mtp.is_some()
             && self.spec.is_some()
             && std::env::var_os("BAREKRNL_NO_PF_MTP_WARM").is_none();
@@ -7520,7 +7935,7 @@ impl Qwen4Session {
                     cur = end;
                 }
                 let ckpt = self.capture_hybrid_checkpoint()?;
-                c.insert_checkpoint(&tokens[..penult], ckpt);
+                c.insert_checkpoint_for(addon_hash, &tokens[..penult], ckpt);
                 let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
                 next_tok = tok_id;
                 if warm_mtp || (defer_single_chunk_mtp && single_chunk && mtp_enabled) {
@@ -8070,14 +8485,19 @@ impl Qwen4Session {
         spec_mode: Option<&str>,
         mut on_tok: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, usize, f64, f64), String> {
-        if spec_mode.is_some_and(|m| matches!(m, "mtp" | "auto")) && self.model.mtp.is_some() {
+        if !self.active_addons.has_forward_mods()
+            && spec_mode.is_some_and(|m| matches!(m, "mtp" | "auto"))
+            && self.model.mtp.is_some()
+        {
             self.ensure_spec_state()?;
         }
         let (first_tok, cached, ttft_ms) = self.prefill_chunked(prompt_tokens, cache)?;
         if max_tokens == 0 {
             return Ok((Vec::new(), cached, ttft_ms, 0.0));
         }
-        if let Some(mode) = spec_mode {
+        if !self.active_addons.has_forward_mods()
+            && let Some(mode) = spec_mode
+        {
             let (out, dec_tps) =
                 self.continue_speculative_from_state(prompt_tokens, first_tok, max_tokens, mode, 8, on_tok)?;
             return Ok((out, cached, ttft_ms, dec_tps));
@@ -8149,5 +8569,21 @@ mod hybrid_radix_tests {
         assert!(cache.match_prefix_any(&[1, 2, 3, 4, 99]).is_none(), "oldest p1 should be evicted");
         assert!(cache.match_prefix_any(&[5, 6, 7, 8, 99]).is_some());
         assert!(cache.match_prefix_any(&[9, 10, 11, 12, 99]).is_some());
+    }
+
+    #[test]
+    fn radix_cache_isolates_distinct_addon_hashes() {
+        let mut cache = HybridRadixCache::with_budget(8, 64 * 1024 * 1024);
+        let p: Vec<u32> = (10..50).collect();
+        cache.insert_checkpoint_for(0, &p, fake_ckpt(&p, 256));
+        cache.insert_checkpoint_for(0xDEADBEEF, &p, fake_ckpt(&p, 512));
+
+        let mut ext = p.clone();
+        ext.push(999);
+        let c0 = cache.match_prefix_any_for(0, &ext).expect("hash 0 hit");
+        assert_eq!(c0.gdn_states[0].len(), 256);
+        let c1 = cache.match_prefix_any_for(0xDEADBEEF, &ext).expect("steered hash hit");
+        assert_eq!(c1.gdn_states[0].len(), 512);
+        assert!(cache.match_prefix_any_for(0xCAFEBABE, &ext).is_none(), "unseen addon hash must miss");
     }
 }

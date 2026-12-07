@@ -1,6 +1,10 @@
 use crate::engine::GenerationRequest;
 use crate::qwen4_cohort::{CohortEvent, CohortRequest, CohortScheduler};
 use crate::scheduler::{BatchScheduler, StreamEvent};
+use barekrnl_amd::qwen4_addons::{
+    ActiveAddonPlan, AddonKind, AddonSpec, LoadedOutcome, RequestAddonOverrides, SteeringMode,
+};
+use barekrnl_amd::qwen4_model::Qwen4GpuModel;
 use barekrnl_amd::RooflineArbiter;
 use barekrnl_core::traits::KvDTypePolicy;
 use barekrnl_decode::{ChatMessage, ChatTemplateEngine, SamplingParams, StreamDelta, StreamingOutputParser, Tokenizer};
@@ -11,7 +15,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,6 +102,12 @@ async fn handle_models(State(st): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct CoreParametersReq {
+    #[serde(default)]
+    steering_scale: Option<f32>,
+}
+
 #[derive(Deserialize)]
 struct OpenAiChatReq {
     #[serde(default)]
@@ -141,6 +151,16 @@ struct OpenAiChatReq {
     chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
     logit_bias: Option<HashMap<String, f32>>,
+    #[serde(default)]
+    core_parameters: Option<CoreParametersReq>,
+    #[serde(default)]
+    steer: Option<serde_json::Value>,
+    #[serde(default)]
+    lora: Option<serde_json::Value>,
+    #[serde(default)]
+    adapter: Option<serde_json::Value>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
 }
 
 fn resolve_enable_thinking(
@@ -402,6 +422,16 @@ struct OpenAiCompReq {
     temperature: Option<f32>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    core_parameters: Option<CoreParametersReq>,
+    #[serde(default)]
+    steer: Option<serde_json::Value>,
+    #[serde(default)]
+    lora: Option<serde_json::Value>,
+    #[serde(default)]
+    adapter: Option<serde_json::Value>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
 }
 
 async fn handle_openai_completions(
@@ -477,6 +507,16 @@ struct AnthropicMsgReq {
     tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     thinking: Option<serde_json::Value>,
+    #[serde(default)]
+    core_parameters: Option<CoreParametersReq>,
+    #[serde(default)]
+    steer: Option<serde_json::Value>,
+    #[serde(default)]
+    lora: Option<serde_json::Value>,
+    #[serde(default)]
+    adapter: Option<serde_json::Value>,
+    #[serde(default)]
+    lora_scale: Option<f32>,
 }
 
 fn convert_anthropic_messages(system: &Option<serde_json::Value>, msgs: &[serde_json::Value]) -> Vec<ChatMessage> {
@@ -808,6 +848,7 @@ pub struct Qwen4AppState {
     pub tokenizer: Arc<Tokenizer>,
     pub templates: Arc<ChatTemplateEngine>,
     pub cohort: Arc<CohortScheduler>,
+    pub model: Option<Arc<Qwen4GpuModel>>,
     pub api_key: Option<String>,
     pub max_context: usize,
     pub gpu_arch: String,
@@ -818,6 +859,9 @@ pub fn build_qwen4_router(state: Qwen4AppState) -> Router {
         .route("/health", get(q4_handle_health))
         .route("/metrics", get(q4_handle_metrics))
         .route("/v1/models", get(q4_handle_models))
+        .route("/v1/addons", get(q4_handle_addons_list))
+        .route("/v1/addons/load", post(q4_handle_addons_load))
+        .route("/v1/addons/unload", post(q4_handle_addons_unload))
         .route("/v1/chat/completions", post(q4_handle_openai_chat))
         .route("/v1/completions", post(q4_handle_openai_completions))
         .route("/v1/messages", post(q4_handle_anthropic_messages))
@@ -825,8 +869,254 @@ pub fn build_qwen4_router(state: Qwen4AppState) -> Router {
         .with_state(state)
 }
 
+fn bad_req(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": {"message": msg.into(), "type": "invalid_request_error"}})),
+    )
+        .into_response()
+}
+
+fn parse_lora_names_val(v: Option<&serde_json::Value>, out: &mut Vec<String>) -> Result<(), String> {
+    let Some(val) = v else { return Ok(()) };
+    match val {
+        serde_json::Value::Null => Ok(()),
+        serde_json::Value::String(s) => {
+            if !s.trim().is_empty() {
+                out.push(s.trim().to_string());
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "`lora`/`adapter` array entries must be strings".to_string())?;
+                if !s.trim().is_empty() {
+                    out.push(s.trim().to_string());
+                }
+            }
+            Ok(())
+        }
+        _ => Err("`lora`/`adapter` must be a string or array of strings".to_string()),
+    }
+}
+
+fn resolve_q4_addons(
+    st: &Qwen4AppState,
+    req_model: Option<&str>,
+    core_parameters: Option<&CoreParametersReq>,
+    steer: Option<&serde_json::Value>,
+    lora: Option<&serde_json::Value>,
+    adapter: Option<&serde_json::Value>,
+    lora_scale: Option<f32>,
+) -> Result<(String, ActiveAddonPlan), Response> {
+    let model_name = req_model
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| st.model_id.clone());
+    let mut steer_map = BTreeMap::new();
+    if let Some(sv) = steer && !sv.is_null() {
+        let obj = sv
+            .as_object()
+            .ok_or_else(|| bad_req("`steer` must be a JSON object mapping addon names to numbers"))?;
+        for (k, v) in obj {
+            let num = v
+                .as_f64()
+                .ok_or_else(|| bad_req(format!("`steer.{k}` must be a finite number")))?;
+            if !num.is_finite() {
+                return Err(bad_req(format!("`steer.{k}` must be a finite number")));
+            }
+            steer_map.insert(k.clone(), num as f32);
+        }
+    }
+    let mut lora_names = Vec::new();
+    parse_lora_names_val(lora, &mut lora_names).map_err(bad_req)?;
+    parse_lora_names_val(adapter, &mut lora_names).map_err(bad_req)?;
+    if lora_names.is_empty()
+        && let Some(rm) = req_model
+        && rm != st.model_id
+        && let Some((base, suffix)) = rm.rsplit_once(':')
+        && !suffix.is_empty()
+        && (base == st.model_id || !base.is_empty())
+    {
+        lora_names.push(suffix.to_string());
+    }
+    let overrides = RequestAddonOverrides {
+        core_steering_scale: core_parameters.and_then(|c| c.steering_scale),
+        steer_map,
+        lora_names,
+        lora_scale,
+    };
+    let Some(addons_lock) = st.cohort.addons() else {
+        if overrides.core_steering_scale.unwrap_or(0.0) != 0.0
+            || !overrides.steer_map.is_empty()
+            || !overrides.lora_names.is_empty()
+        {
+            return Err(bad_req("addons are not supported on this backend"));
+        }
+        return Ok((model_name, ActiveAddonPlan::default()));
+    };
+    let reg = addons_lock
+        .read()
+        .map_err(|_| bad_req("addons lock poisoned"))?;
+    let plan = reg.resolve_request_plan(&overrides).map_err(bad_req)?;
+    Ok((model_name, plan))
+}
+
+#[derive(Deserialize)]
+struct LoadAddonReq {
+    path: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    layers: Option<String>,
+    #[serde(default)]
+    default_scale: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct UnloadAddonReq {
+    name: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+async fn q4_handle_addons_list(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let Some(addons_lock) = st.cohort.addons() else {
+        return bad_req("addons not initialized");
+    };
+    let snap = match addons_lock.read() {
+        Ok(reg) => reg.snapshot(),
+        Err(_) => return bad_req("addons lock poisoned"),
+    };
+    Json(snap).into_response()
+}
+
+async fn q4_handle_addons_load(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoadAddonReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let Some(addons_lock) = st.cohort.addons() else {
+        return bad_req("addons not initialized");
+    };
+    let kind = match req.kind.as_deref().unwrap_or("auto").to_ascii_lowercase().as_str() {
+        "auto" => AddonKind::Auto,
+        "steer" | "steering" => AddonKind::Steering,
+        "lora" | "adapter" => AddonKind::Lora,
+        "ple" => AddonKind::Ple,
+        other => return bad_req(format!("unknown addon kind `{other}`")),
+    };
+    let mode = match req.mode.as_deref() {
+        None => None,
+        Some(m) => match m.to_ascii_lowercase().as_str() {
+            "add" => Some(SteeringMode::Add),
+            "project" | "proj" | "subspace" => Some(SteeringMode::Project),
+            other => return bad_req(format!("unknown steering mode `{other}`")),
+        },
+    };
+    let layer_range = match req.layers.as_deref() {
+        None => None,
+        Some(s) => match s.split_once('-') {
+            Some((a, b)) => match (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
+                (Ok(sa), Ok(sb)) if sb >= sa => Some((sa, sb)),
+                _ => return bad_req(format!("invalid layer range `{s}`")),
+            },
+            None => return bad_req(format!("invalid layer range `{s}` (expected A-B)")),
+        },
+    };
+    let spec = AddonSpec {
+        kind,
+        name: req.name.filter(|s| !s.trim().is_empty()),
+        mode,
+        layer_range,
+        default_scale: req.default_scale,
+        path: PathBuf::from(&req.path),
+    };
+    let snap = {
+        let mut reg = match addons_lock.write() {
+            Ok(g) => g,
+            Err(_) => return bad_req("addons lock poisoned"),
+        };
+        match reg.load_spec(&spec) {
+            Ok(LoadedOutcome::Ple { table, .. }) => {
+                if let Some(ref m) = st.model {
+                    m.set_ple_table(Some(table));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => return bad_req(e),
+        }
+        reg.snapshot()
+    };
+    st.cohort.invalidate_caches();
+    Json(snap).into_response()
+}
+
+async fn q4_handle_addons_unload(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UnloadAddonReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let Some(addons_lock) = st.cohort.addons() else {
+        return bad_req("addons not initialized");
+    };
+    let kind = match req.kind.as_deref() {
+        None => None,
+        Some(k) => match k.to_ascii_lowercase().as_str() {
+            "steer" | "steering" => Some(AddonKind::Steering),
+            "lora" | "adapter" => Some(AddonKind::Lora),
+            other => return bad_req(format!("cannot unload kind `{other}`")),
+        },
+    };
+    let (removed, snap) = {
+        let mut reg = match addons_lock.write() {
+            Ok(g) => g,
+            Err(_) => return bad_req("addons lock poisoned"),
+        };
+        match reg.unload(&req.name, kind) {
+            Ok(r) => (r, reg.snapshot()),
+            Err(e) => return bad_req(e),
+        }
+    };
+    if !removed {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": {"message": format!("addon `{}` not found", req.name)}})),
+        )
+            .into_response();
+    }
+    st.cohort.invalidate_caches();
+    Json(snap).into_response()
+}
+
 async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse {
     let (gtt_used, gtt_total) = RooflineArbiter::read_gtt_bytes();
+    let addons_summary = st.cohort.addons().and_then(|a| a.read().ok()).map(|reg| {
+        let snap = reg.snapshot();
+        serde_json::json!({
+            "steering": snap.steering.len(),
+            "loras": snap.loras.len(),
+            "ple": snap.ple.is_some(),
+            "epoch": snap.epoch,
+        })
+    });
     Json(serde_json::json!({
         "status": "ok",
         "model": st.model_id,
@@ -837,6 +1127,7 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
         "max_sessions": st.cohort.max_sessions,
         "gtt_used_mib": gtt_used / (1024 * 1024),
         "gtt_total_mib": gtt_total / (1024 * 1024),
+        "addons": addons_summary,
     }))
 }
 
@@ -873,6 +1164,18 @@ async fn q4_handle_openai_chat(
     if let Err(e) = check_auth(&headers, &st.api_key) {
         return e.into_response();
     }
+    let (model_name, addon_plan) = match resolve_q4_addons(
+        &st,
+        req.model.as_deref(),
+        req.core_parameters.as_ref(),
+        req.steer.as_ref(),
+        req.lora.as_ref(),
+        req.adapter.as_ref(),
+        req.lora_scale,
+    ) {
+        Ok(x) => x,
+        Err(resp) => return resp,
+    };
     let enable_thinking = resolve_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref(), true);
     let rendered = match st.templates.render(&req.messages, req.tools.as_deref(), true, enable_thinking) {
         Ok(t) => t,
@@ -915,8 +1218,8 @@ async fn q4_handle_openai_chat(
         json_schema: extract_json_schema(&req.response_format),
         stop_sequences: stops.clone(),
         enable_thinking,
+        addon_plan,
     };
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let stream_mode = req.stream.unwrap_or(false);
     let mut c_stream = match st.cohort.submit(cohort_req) {
         Ok(s) => s,
@@ -1075,13 +1378,24 @@ async fn q4_handle_openai_completions(
     if let Err(e) = check_auth(&headers, &st.api_key) {
         return e.into_response();
     }
+    let (model_name, addon_plan) = match resolve_q4_addons(
+        &st,
+        req.model.as_deref(),
+        req.core_parameters.as_ref(),
+        req.steer.as_ref(),
+        req.lora.as_ref(),
+        req.adapter.as_ref(),
+        req.lora_scale,
+    ) {
+        Ok(x) => x,
+        Err(resp) => return resp,
+    };
     let prompt_tokens = st.tokenizer.encode(&req.prompt, true);
     let prompt_len = prompt_tokens.len();
     if prompt_tokens.is_empty() || prompt_len >= st.max_context {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
     }
     let max_tokens = req.max_tokens.unwrap_or(256).min(st.max_context.saturating_sub(prompt_len).max(1));
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let mut c_stream = match st.cohort.submit(CohortRequest {
         prompt_tokens,
         max_tokens,
@@ -1093,6 +1407,7 @@ async fn q4_handle_openai_completions(
         json_schema: None,
         stop_sequences: Vec::new(),
         enable_thinking: false,
+        addon_plan,
     }) {
         Ok(s) => s,
         Err((c, msg)) => return (StatusCode::from_u16(c).unwrap_or(StatusCode::TOO_MANY_REQUESTS), Json(serde_json::json!({"error": msg}))).into_response(),
@@ -1171,8 +1486,19 @@ async fn q4_handle_anthropic_messages(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
     }
     let max_tokens = req.max_tokens.min(st.max_context.saturating_sub(prompt_len).max(1));
+    let (model_name, addon_plan) = match resolve_q4_addons(
+        &st,
+        req.model.as_deref(),
+        req.core_parameters.as_ref(),
+        req.steer.as_ref(),
+        req.lora.as_ref(),
+        req.adapter.as_ref(),
+        req.lora_scale,
+    ) {
+        Ok(x) => x,
+        Err(resp) => return resp,
+    };
     let stops = req.stop_sequences.clone().unwrap_or_default();
-    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
     let mut c_stream = match st.cohort.submit(CohortRequest {
         prompt_tokens,
         max_tokens,
@@ -1185,6 +1511,7 @@ async fn q4_handle_anthropic_messages(
         json_schema: None,
         stop_sequences: stops.clone(),
         enable_thinking,
+        addon_plan,
     }) {
         Ok(s) => s,
         Err((c, msg)) => {

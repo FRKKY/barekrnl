@@ -45,6 +45,10 @@ enum Cmd {
         max_batched_tokens: usize,
         #[arg(long)]
         adaptive: bool,
+        #[arg(long = "addon")]
+        addons: Vec<String>,
+        #[arg(long = "addons-dir")]
+        addons_dir: Option<PathBuf>,
     },
     /// Run live GPU roofline bandwidth & end-to-end tok/s benchmark
     Bench {
@@ -113,6 +117,10 @@ enum Cmd {
         radix_warm: bool,
         #[arg(long)]
         gate_all: bool,
+        #[arg(long = "addon")]
+        addons: Vec<String>,
+        #[arg(long = "addons-dir")]
+        addons_dir: Option<PathBuf>,
     },
     /// Sweep per-layer adaptive routing thresholds (tau / k_min / gdn_f16 / hc_q4) for KLD < 5e-4
     Calibrate {
@@ -349,6 +357,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             check_prefill_parity,
             radix_warm,
             gate_all,
+            addons,
+            addons_dir,
         } => {
             let rt = HipRuntime::init(None)?;
             let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive);
@@ -379,6 +389,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 expand_len + max_tokens + 64,
                 acfg,
             )?;
+            if let Some(plan) = load_startup_addons(&addons, addons_dir.as_ref(), &model, &mut sess)? {
+                sess.set_active_addons(plan)?;
+            }
             let make_tokens = |n: usize| -> Vec<u32> {
                 if prompt_ids.len() >= n {
                     prompt_ids[..n].to_vec()
@@ -658,6 +671,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_num_seqs,
             max_batched_tokens,
             adaptive,
+            addons,
+            addons_dir,
         } => {
             let is_strata = !no_hip && barekrnl_core::formats::strata::is_strata_pack(&model);
             let is_qwen4 = !no_hip
@@ -697,6 +712,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokenizer: tok,
                     templates,
                     cohort,
+                    model: None,
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,
@@ -720,7 +736,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     avail_mib.map_or_else(|| "unknown".into(), |v| v.to_string())
                 );
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
-                let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4, max_ctx, acfg)?;
+                let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4.clone(), max_ctx, acfg)?;
+                let _ = load_startup_addons(&addons, addons_dir.as_ref(), &model, &mut sess)?;
                 sess.ensure_spec_state()?;
                 sess.ensure_prefill_workspace(512)?;
                 let mid = model_id.unwrap_or_else(|| {
@@ -738,6 +755,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tokenizer: tok,
                     templates,
                     cohort,
+                    model: Some(q4),
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,
@@ -763,6 +781,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn load_startup_addons(
+    specs_raw: &[String],
+    addons_dir: Option<&PathBuf>,
+    model_dir: &std::path::Path,
+    sess: &mut barekrnl::qwen4_runner::Qwen4Session,
+) -> Result<Option<barekrnl_amd::qwen4_addons::ActiveAddonPlan>, Box<dyn std::error::Error>> {
+    use barekrnl_amd::qwen4_addons::{AddonKind, AddonSpec, LoadedOutcome, RequestAddonOverrides};
+
+    let init_ple = model_dir.join("ngram_embedding.safetensors");
+    {
+        let mut reg = sess.addons.write().map_err(|_| "addons rwlock poisoned")?;
+        if init_ple.is_file() {
+            reg.set_initial_ple(&init_ple);
+        }
+        if let Some(dir) = addons_dir {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .collect();
+            entries.sort();
+            for p in entries {
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() || fname.ends_with(".gguf") || fname.ends_with(".safetensors") || fname.ends_with(".f32") {
+                    let spec = AddonSpec {
+                        kind: AddonKind::Auto,
+                        name: None,
+                        mode: None,
+                        layer_range: None,
+                        default_scale: None,
+                        path: p,
+                    };
+                    if let LoadedOutcome::Ple { table, .. } = reg.load_spec(&spec)? {
+                        sess.model.set_ple_table(Some(table));
+                    }
+                }
+            }
+        }
+        for raw in specs_raw {
+            for spec in AddonSpec::parse_list(raw)? {
+                match reg.load_spec(&spec)? {
+                    LoadedOutcome::Ple { table, .. } => {
+                        sess.model.set_ple_table(Some(table));
+                    }
+                    LoadedOutcome::Steering(n) => {
+                        eprintln!("[barekrnl] loaded steering addon `{n}`");
+                    }
+                    LoadedOutcome::Lora(n) => {
+                        eprintln!("[barekrnl] loaded LoRA addon `{n}`");
+                    }
+                }
+            }
+        }
+        let snap = reg.snapshot();
+        if !snap.steering.is_empty() || !snap.loras.is_empty() {
+            eprintln!(
+                "[barekrnl] active addon registry: {} steering, {} loras, ple={}",
+                snap.steering.len(),
+                snap.loras.len(),
+                snap.ple.is_some()
+            );
+        }
+        let plan = reg.resolve_request_plan(&RequestAddonOverrides::default())?;
+        Ok(Some(plan))
+    }
 }
 
 #[cfg(test)]

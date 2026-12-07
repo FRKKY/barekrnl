@@ -1101,6 +1101,10 @@ impl HipRuntime {
                     "argmax_partial_m_f32",
                     "verify_greedy_from_argmax_m",
                     "argmax_m_from_partial_f32",
+                    "steering_apply_hc_f32",
+                    "steering_apply_hc_f16",
+                    "lora_a_f16_f32",
+                    "lora_b_add_f16_f32",
                 ][..],
             ),
             (

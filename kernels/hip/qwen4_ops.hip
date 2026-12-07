@@ -9518,3 +9518,247 @@ void hc_up_bw_m8_f32(
 }
 
 
+
+// ---------- M4: Plug-and-Play Steering & LoRA Addon Kernels ----------
+
+__device__ __forceinline__ void steering_hc_block_core(
+    float* __restrict__ fp32_ptr,
+    uint16_t* __restrict__ f16_ptr,
+    size_t row_off,
+    const float* __restrict__ basis,
+    float eff_scale,
+    int mode,
+    int rank,
+    int D
+) {
+    if (eff_scale == 0.0f) return;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (mode == 0) {
+        // Vector addition: h += eff_scale * basis[0..D]
+        if (fp32_ptr) {
+            float* x = fp32_ptr + row_off;
+            for (int d = tid; d < D; d += 256) {
+                x[d] = __builtin_fmaf(eff_scale, basis[d], x[d]);
+            }
+        } else {
+            uint16_t* x = f16_ptr + row_off;
+            for (int d = tid; d < D; d += 256) {
+                const float v = __builtin_fmaf(eff_scale, basis[d], f16_bits_to_f32(x[d]));
+                x[d] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(v)));
+            }
+        }
+        return;
+    }
+
+    // Orthogonal subspace removal (WARMIND rank-2 or Cudecnik rank-1 projection):
+    // x' = x - eff_scale * sum_{r=0..rank-1} dot(x, b_r) * b_r
+    __shared__ float s_dots[8][4];
+    __shared__ float s_coeff[4];
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int k_rank = (rank > 4) ? 4 : ((rank < 1) ? 1 : rank);
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (fp32_ptr) {
+        const float* x = fp32_ptr + row_off;
+        for (int d = tid; d < D; d += 256) {
+            const float xv = x[d];
+            for (int r = 0; r < k_rank; ++r) {
+                acc[r] = __builtin_fmaf(xv, basis[static_cast<size_t>(r) * D + d], acc[r]);
+            }
+        }
+    } else {
+        const uint16_t* x = f16_ptr + row_off;
+        for (int d = tid; d < D; d += 256) {
+            const float xv = f16_bits_to_f32(x[d]);
+            for (int r = 0; r < k_rank; ++r) {
+                acc[r] = __builtin_fmaf(xv, basis[static_cast<size_t>(r) * D + d], acc[r]);
+            }
+        }
+    }
+
+    for (int r = 0; r < k_rank; ++r) {
+        float w = acc[r];
+        for (int off = 16; off > 0; off >>= 1) {
+            w += __shfl_xor(w, off, 32);
+        }
+        if (lane == 0) {
+            s_dots[wave][r] = w;
+        }
+    }
+    __syncthreads();
+
+    if (tid < k_rank) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            tot += s_dots[w][tid];
+        }
+        s_coeff[tid] = eff_scale * tot;
+    }
+    __syncthreads();
+
+    if (fp32_ptr) {
+        float* x = fp32_ptr + row_off;
+        for (int d = tid; d < D; d += 256) {
+            float xv = x[d];
+            for (int r = 0; r < k_rank; ++r) {
+                xv = __builtin_fmaf(-s_coeff[r], basis[static_cast<size_t>(r) * D + d], xv);
+            }
+            x[d] = xv;
+        }
+    } else {
+        uint16_t* x = f16_ptr + row_off;
+        for (int d = tid; d < D; d += 256) {
+            float xv = f16_bits_to_f32(x[d]);
+            for (int r = 0; r < k_rank; ++r) {
+                xv = __builtin_fmaf(-s_coeff[r], basis[static_cast<size_t>(r) * D + d], xv);
+            }
+            x[d] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(xv)));
+        }
+    }
+}
+
+// Grid: (M, S, 1), Block: (256, 1, 1). hc_msd has shape [M, S, D] in FP32.
+extern "C" __global__ __launch_bounds__(256)
+void steering_apply_hc_f32(
+    float* __restrict__ hc_msd,
+    const float* __restrict__ basis,
+    float eff_scale,
+    int mode,
+    int rank,
+    int M,
+    int S,
+    int D
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int s = static_cast<int>(blockIdx.y);
+    if (m >= M || s >= S) return;
+    const size_t row_off = (static_cast<size_t>(m) * S + s) * D;
+    steering_hc_block_core(hc_msd, nullptr, row_off, basis, eff_scale, mode, rank, D);
+}
+
+// Grid: (M, S, 1), Block: (256, 1, 1). hc_smd_f16 has shape [S, m_pitch, D] in FP16.
+extern "C" __global__ __launch_bounds__(256)
+void steering_apply_hc_f16(
+    uint16_t* __restrict__ hc_smd_f16,
+    const float* __restrict__ basis,
+    float eff_scale,
+    int mode,
+    int rank,
+    int M,
+    int S,
+    int D,
+    int m_pitch
+) {
+    const int m = static_cast<int>(blockIdx.x);
+    const int s = static_cast<int>(blockIdx.y);
+    if (m >= M || s >= S) return;
+    const size_t row_off = (static_cast<size_t>(s) * m_pitch + m) * D;
+    steering_hc_block_core(nullptr, hc_smd_f16, row_off, basis, eff_scale, mode, rank, D);
+}
+
+// tmp_f32[m, r] = dot(x[m, 0..K], A_f16[r, 0..K]). Grid: (R, M, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void lora_a_f16_f32(
+    const uint16_t* __restrict__ x_f16_opt,
+    const float* __restrict__ x_f32_opt,
+    const uint16_t* __restrict__ a_f16,
+    float* __restrict__ tmp_f32,
+    int M,
+    int K,
+    int R
+) {
+    __shared__ float s_sum[8];
+    const int r = static_cast<int>(blockIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (r >= R || m >= M) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const size_t a_row = static_cast<size_t>(r) * K;
+    const size_t x_row = static_cast<size_t>(m) * K;
+
+    float acc = 0.0f;
+    if (x_f16_opt) {
+        for (int k = tid; k < K; k += 256) {
+            const float xv = f16_bits_to_f32(x_f16_opt[x_row + k]);
+            const float av = f16_bits_to_f32(a_f16[a_row + k]);
+            acc = __builtin_fmaf(xv, av, acc);
+        }
+    } else {
+        for (int k = tid; k < K; k += 256) {
+            const float xv = x_f32_opt[x_row + k];
+            const float av = f16_bits_to_f32(a_f16[a_row + k]);
+            acc = __builtin_fmaf(xv, av, acc);
+        }
+    }
+
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, 32);
+    }
+    if (lane == 0) {
+        s_sum[wave] = acc;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) {
+            tot += s_sum[w];
+        }
+        tmp_f32[static_cast<size_t>(m) * R + r] = tot;
+    }
+}
+
+// out[m * y_stride + y_col_off + n] += eff_scale * dot(tmp_f32[m, 0..R], B_f16[n, 0..R]). Grid: (ceil(N/256), M, 1), Block: (256, 1, 1).
+extern "C" __global__ __launch_bounds__(256)
+void lora_b_add_f16_f32(
+    const float* __restrict__ tmp_f32,
+    const uint16_t* __restrict__ b_f16,
+    float* __restrict__ y_f32_opt,
+    uint16_t* __restrict__ y_f16_opt,
+    float eff_scale,
+    int M,
+    int N,
+    int R,
+    int y_row_stride,
+    int y_col_off
+) {
+    __shared__ float s_tmp[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n = static_cast<int>(blockIdx.x) * 256 + tid;
+    const int m = static_cast<int>(blockIdx.y);
+    if (m >= M) return;
+
+    const float* tmp_row = tmp_f32 + static_cast<size_t>(m) * R;
+    const size_t b_row = static_cast<size_t>(n) * R;
+    float acc = 0.0f;
+
+    for (int r0 = 0; r0 < R; r0 += 256) {
+        const int r_tile = (R - r0 < 256) ? (R - r0) : 256;
+        if (tid < r_tile) {
+            s_tmp[tid] = tmp_row[r0 + tid];
+        }
+        __syncthreads();
+        if (n < N) {
+            for (int r = 0; r < r_tile; ++r) {
+                const float bv = f16_bits_to_f32(b_f16[b_row + r0 + r]);
+                acc = __builtin_fmaf(s_tmp[r], bv, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (n < N) {
+        const size_t stride = (y_row_stride > 0) ? static_cast<size_t>(y_row_stride) : static_cast<size_t>(N);
+        const size_t out_idx = static_cast<size_t>(m) * stride + static_cast<size_t>(y_col_off) + n;
+        if (y_f32_opt) {
+            y_f32_opt[out_idx] = __builtin_fmaf(eff_scale, acc, y_f32_opt[out_idx]);
+        } else if (y_f16_opt) {
+            const float cur = f16_bits_to_f32(y_f16_opt[out_idx]);
+            y_f16_opt[out_idx] = static_cast<uint16_t>(__half_as_ushort(__float2half_rn(__builtin_fmaf(eff_scale, acc, cur))));
+        }
+    }
+}
