@@ -615,6 +615,9 @@ impl Edge0Slot {
                         idx_scores,
                         sel_positions,
                         sel_lens,
+                        capacity: max_seq,
+                        qsa_kv_f16: false,
+                        sel_rows: 16,
                     })));
                 }
             }

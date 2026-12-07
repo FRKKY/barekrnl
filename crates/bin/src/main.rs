@@ -136,6 +136,50 @@ fn read_available_ram_mib() -> Option<usize> {
     None
 }
 
+fn auto_size_ctx_for_budget(
+    bytes_per_tok: usize,
+    indexer_compress_ratio: usize,
+    max_position_embeddings: usize,
+    streams: usize,
+    avail_mib: Option<usize>,
+) -> usize {
+    let bytes_per_tok = bytes_per_tok.max(1);
+    let cr = indexer_compress_ratio.max(1);
+    // `qsa_select_positions_m_core` keeps a 4096-word (131,072-block) LDS bitmask, capping safe sparse context at 524,288 for cr=4.
+    let safe_max_ctx = (4096usize * 32 * cr).min(max_position_embeddings);
+    let fallback_ctx = if streams <= 1 {
+        262_144
+    } else if streams <= 4 {
+        131_072
+    } else {
+        65_536
+    };
+    let default_ctx = match avail_mib {
+        Some(avail) => {
+            // Slots boot at 32K KV and scale QSA buffers dynamically on demand (resetting on completion),
+            // so size max_context for 1 active ultra-long sequence cleanly fitting within 40% free RAM.
+            let kv_budget_bytes = (avail * 2 / 5).saturating_mul(1024 * 1024);
+            let base_kv_bytes = streams.saturating_sub(1) * 32_768 * bytes_per_tok;
+            let long_slot_bytes = kv_budget_bytes.saturating_sub(base_kv_bytes);
+            let raw_toks = long_slot_bytes / bytes_per_tok;
+            let quantized = if raw_toks >= 524_288 {
+                524_288
+            } else if raw_toks >= 262_144 {
+                262_144
+            } else {
+                (raw_toks / 4096) * 4096
+            };
+            quantized.max(32_768)
+        }
+        None => fallback_ctx,
+    };
+    std::env::var("BAREKRNL_MAX_CONTEXT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_ctx)
+        .min(safe_max_ctx)
+}
+
 fn auto_size_qwen4_serve(
     q4: &barekrnl_amd::qwen4_model::Qwen4GpuModel,
     streams: usize,
@@ -158,28 +202,13 @@ fn auto_size_qwen4_serve(
             + q4.cfg.indexer_head_dim * 4
             + (q4.cfg.indexer_head_dim * 4) / cr))
         .max(1);
-    let fallback_ctx = if streams <= 1 {
-        32768
-    } else if streams <= 4 {
-        16384
-    } else {
-        8192
-    };
-    let default_ctx = match avail_mib {
-        Some(avail) => {
-            let kv_budget_bytes = (avail / 5).min(12 * 1024) * 1024 * 1024;
-            let raw_toks = kv_budget_bytes / (streams.max(1) * bytes_per_tok);
-            let aligned = (raw_toks / 4096) * 4096;
-            let upper = if streams <= 4 { 65536 } else { 32768 };
-            aligned.clamp(8192, upper)
-        }
-        None => fallback_ctx,
-    };
-    let max_ctx = std::env::var("BAREKRNL_MAX_CONTEXT")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(default_ctx)
-        .min(q4.cfg.max_position_embeddings);
+    let max_ctx = auto_size_ctx_for_budget(
+        bytes_per_tok,
+        cr,
+        q4.cfg.max_position_embeddings,
+        streams,
+        avail_mib,
+    );
     let default_cache_mib = avail_mib.map_or(2048, |a| (a / 4).clamp(512, 16384));
     let prefix_cache_mib = std::env::var("BAREKRNL_PREFIX_CACHE_MIB")
         .ok()
@@ -734,4 +763,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_size_ctx_for_budget;
+
+    #[test]
+    fn auto_size_ctx_unlocks_512k_on_bosgame_headroom() {
+        // 10 QSA layers * (2*2*256*2 + 128*4 + 128*4/4) = 26,880 bytes/tok.
+        let bytes_per_tok = 26_880;
+        let max_pos = 1_048_576;
+        // ~95 GiB free after model load with 8 streams -> 524K safe sparse context unlocked.
+        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(95_000)), 524_288);
+        // ~40 GiB free -> at least 262K context.
+        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(40_000)), 262_144);
+        // Low-memory host -> safely clamps to >= 32K.
+        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(16_000)), 32_768);
+    }
 }
