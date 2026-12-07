@@ -10,7 +10,11 @@ use barekrnl_amd::{
 };
 use barekrnl_core::mem::uma::UmaSlab;
 use barekrnl_core::traits::UnifiedBuffer;
-use barekrnl_decode::spec::SsdL3Drafter;
+use barekrnl_decode::spec::{SsdL3Drafter, philox4x32_10, u32_to_uniform01};
+use barekrnl_decode::{
+    GrammarSession, SamplingParams, canonical_probs_sparse, canonical_sample,
+    sample_from_sparse_probs,
+};
 use std::os::raw::c_void;
 use std::sync::Arc;
 use std::time::Instant;
@@ -591,7 +595,7 @@ fn moe_sg_grid(cu_count: u32, m_toks: usize) -> u32 {
     }
 }
 
-fn front8_split_k() -> i32 {
+pub(crate) fn front8_split_k() -> i32 {
     static SK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *SK.get_or_init(|| {
         std::env::var("BAREKRNL_FRONT8_SPLITK")
@@ -1377,7 +1381,7 @@ impl BatchedVerifyState {
             mtp_pending_tokens: Vec::with_capacity(m),
             mtp_pending_base_pos: 0,
             mtp_meta_uma: rt.alloc_mapped_uma_slab(256)?,
-            mtp_sync_tokens_uma: rt.alloc_mapped_uma_slab(256)?,
+            mtp_sync_tokens_uma: rt.alloc_mapped_uma_slab(crate::qwen4_prefill::PREFILL_CHUNK_CAP * 4)?,
             mtp_pos: 0,
             mtp_lm_q2_data,
             mtp_lm_q2_sc,
@@ -1399,7 +1403,7 @@ impl BatchedVerifyState {
         })
     }
 
-    pub(crate) fn reset_caches(&mut self) -> Result<(), String> {
+    pub(crate) fn reset_caches_on(&mut self, stream: HipStream) -> Result<(), String> {
         if let (Some(buf), Some(st)) = (&self.lookahead_state, self.lookahead_stream) {
             let mut s_arg = buf.ptr;
             let mut stop_args = [&mut s_arg as *mut _ as *mut c_void];
@@ -1426,19 +1430,13 @@ impl BatchedVerifyState {
         self.mtp_pending_base_pos = 0;
         self.mtp_pos = 0;
         self.mtp_warmed_pos = usize::MAX;
-        self.mtp_h_trunk_last.zero()?;
-        self.mtp_h_feed_buf.zero()?;
-        self.mtp_pending_h_buf.zero()?;
-        self.ple_hist_trial.zero()?;
-        for g in &self.gdn_states_trial {
-            g.zero()?;
-        }
+        self.mtp_h_trunk_last.zero_async(stream)?;
+        self.mtp_h_feed_buf.zero_async(stream)?;
+        self.mtp_pending_h_buf.zero_async(stream)?;
+        self.ple_hist_trial.zero_async(stream)?;
         if let Some(ref q) = self.mtp_qsa_state {
-            q.k_cache.zero()?;
-            q.v_cache.zero()?;
-            q.idx_k_raw.zero()?;
-            q.idx_k_pool.zero()?;
-            q.sel_lens.zero()?;
+            // k_cache/v_cache/idx_k_raw/idx_k_pool are strictly written at 0..=pos before read.
+            q.sel_lens.zero_async(stream)?;
         }
         Ok(())
     }
@@ -4858,6 +4856,34 @@ impl Qwen4Session {
         copy_h_to_feed: bool,
         stream: HipStream,
     ) -> Result<(), String> {
+        self.enqueue_mtp_step_ex(
+            h_in_ptr,
+            tok,
+            mtp_pos,
+            meta_ptr_opt,
+            need_logits,
+            eval_items,
+            eval_vocab,
+            copy_h_to_feed,
+            false,
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_mtp_step_ex(
+        &self,
+        h_in_ptr: u64,
+        tok: u32,
+        mtp_pos: usize,
+        meta_ptr_opt: Option<u64>,
+        need_logits: bool,
+        eval_items: i32,
+        eval_vocab: usize,
+        copy_h_to_feed: bool,
+        force_full_exl3: bool,
+        stream: HipStream,
+    ) -> Result<(), String> {
         let Some(ref mtp) = self.model.mtp else {
             return Err("MTP weights not loaded".into());
         };
@@ -5067,7 +5093,8 @@ impl Qwen4Session {
         )];
         self.rt
             .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, 1, stream)?;
-        let use_q2_head = sp.mtp_lm_q2_data.is_some()
+        let use_q2_head = !force_full_exl3
+            && sp.mtp_lm_q2_data.is_some()
             && sp.mtp_lm_q2_sc.is_some()
             && std::env::var_os("BAREKRNL_MTP_FULL_VOCAB").is_none();
         if use_q2_head {
@@ -5148,6 +5175,16 @@ impl Qwen4Session {
     }
 
     pub(crate) fn sync_mtp_batch(&mut self, h_src_ptr: u64, tokens: &[u32], base_pos: usize) -> Result<(), String> {
+        self.sync_mtp_batch_into_qsa(None, h_src_ptr, tokens, base_pos)
+    }
+
+    pub(crate) fn sync_mtp_batch_into_qsa(
+        &mut self,
+        qsa_override: Option<&QsaLayerState>,
+        h_src_ptr: u64,
+        tokens: &[u32],
+        base_pos: usize,
+    ) -> Result<(), String> {
         let Some(ref mtp) = self.model.mtp else {
             return Err("MTP weights not loaded".into());
         };
@@ -5160,184 +5197,188 @@ impl Qwen4Session {
         let w_dim = s * d;
         let stream = self.rt.stream;
 
-        let mut offset = 0usize;
-        while offset < tokens.len() {
-            let chunk_n = (tokens.len() - offset).min(VERIFY_MAX_M);
-            let sub = &tokens[offset..offset + chunk_n];
-            let sp = self.spec.as_ref().unwrap();
-            let h_feed = sp.mtp_h_feed_buf.ptr;
-            let src_chunk_ptr = h_src_ptr + (offset * w_dim * 4) as u64;
-            if src_chunk_ptr != h_feed {
-                self.rt.api.check(
-                    unsafe {
-                        (self.rt.api.hip_memcpy_async)(
-                            h_feed as *mut c_void,
-                            src_chunk_ptr as *const c_void,
-                            chunk_n * w_dim * 4,
-                            HIP_MEMCPY_DEVICE_TO_DEVICE,
-                            stream,
-                        )
-                    },
-                    "copy sync_mtp_batch h",
-                )?;
-            }
-            if offset > 0 {
+        let super_cap = self.spec.as_ref().unwrap().mtp_sync_tokens_uma.len() / 4;
+        let mut super_off = 0usize;
+        while super_off < tokens.len() {
+            if super_off > 0 {
                 self.rt.sync_stream_fast()?;
             }
-            let tok_slab = if offset == 0 {
-                &sp.mtp_sync_tokens_uma
-            } else {
-                &sp.tokens_m_uma
-            };
+            let super_n = (tokens.len() - super_off).min(super_cap);
+            let tok_slab = &self.spec.as_ref().unwrap().mtp_sync_tokens_uma;
             let tok_slice = unsafe {
-                std::slice::from_raw_parts_mut(tok_slab.host_ptr() as *mut i32, chunk_n)
+                std::slice::from_raw_parts_mut(tok_slab.host_ptr() as *mut i32, super_n)
             };
-            for (dst, &src) in tok_slice.iter_mut().zip(sub.iter()) {
+            for (dst, &src) in tok_slice.iter_mut().zip(tokens[super_off..super_off + super_n].iter()) {
                 *dst = src as i32;
             }
+            let tok_dev_base = tok_slab.dev_ptr();
 
-            let e_norm = sp.mtp_e_norm.as_ref().unwrap().ptr;
-            let h_norm = sp.mtp_h_norm.as_ref().unwrap().ptr;
-            let xh_emb = sp.mtp_xh_emb.as_ref().unwrap().ptr;
-            let xh_hid = sp.mtp_xh_hid.as_ref().unwrap().ptr;
-            let e_proj = sp.mtp_e_proj.as_ref().unwrap().ptr;
-            let h_proj = sp.mtp_h_proj.as_ref().unwrap().ptr;
+            let mut offset = 0usize;
+            while offset < super_n {
+                let chunk_n = (super_n - offset).min(VERIFY_MAX_M);
+                let global_off = super_off + offset;
+                let sp = self.spec.as_ref().unwrap();
+                let h_feed = sp.mtp_h_feed_buf.ptr;
+                let src_chunk_ptr = h_src_ptr + (global_off * w_dim * 4) as u64;
+                if src_chunk_ptr != h_feed {
+                    self.rt.api.check(
+                        unsafe {
+                            (self.rt.api.hip_memcpy_async)(
+                                h_feed as *mut c_void,
+                                src_chunk_ptr as *const c_void,
+                                chunk_n * w_dim * 4,
+                                HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                stream,
+                            )
+                        },
+                        "copy sync_mtp_batch h",
+                    )?;
+                }
 
-            let mut emb_p = self.model.embed_tokens_bf16.ptr;
-            let mut t_p = tok_slab.dev_ptr();
-            let mut ne_p = mtp.pre_fc_norm_embedding_bf16.ptr;
-            let mut hin_p = h_feed;
-            let mut nh_p = mtp.pre_fc_norm_hidden_f16.ptr;
-            let mut eno = e_norm;
-            let mut hno = h_norm;
-            let mut di = d as i32;
-            let mut wi = w_dim as i32;
-            let mut eps = cfg.rms_norm_eps;
-            let mut fn_args = [
-                &mut emb_p as *mut _ as *mut c_void,
-                &mut t_p as *mut _ as *mut c_void,
-                &mut ne_p as *mut _ as *mut c_void,
-                &mut hin_p as *mut _ as *mut c_void,
-                &mut nh_p as *mut _ as *mut c_void,
-                &mut eno as *mut _ as *mut c_void,
-                &mut hno as *mut _ as *mut c_void,
-                &mut di as *mut _ as *mut c_void,
-                &mut wi as *mut _ as *mut c_void,
-                &mut eps as *mut _ as *mut c_void,
-            ];
-            self.rt.launch_kernel(
-                "mtp_fuse_norm_m_f32",
-                (2, chunk_n as u32, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut fn_args,
-            )?;
+                let e_norm = sp.mtp_e_norm.as_ref().unwrap().ptr;
+                let h_norm = sp.mtp_h_norm.as_ref().unwrap().ptr;
+                let xh_emb = sp.mtp_xh_emb.as_ref().unwrap().ptr;
+                let xh_hid = sp.mtp_xh_hid.as_ref().unwrap().ptr;
+                let e_proj = sp.mtp_e_proj.as_ref().unwrap().ptr;
+                let h_proj = sp.mtp_h_proj.as_ref().unwrap().ptr;
 
-            self.rt.launch_hadamard128_in_m(
-                e_norm,
-                0,
-                &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
-                d as i32,
-                chunk_n,
-                stream,
-            )?;
-            self.rt.launch_hadamard128_in_m(
-                h_norm,
-                0,
-                &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
-                d as i32,
-                chunk_n * s,
-                stream,
-            )?;
-            let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
-            let sk = front8_split_k();
-            self.rt.launch_exl3_gemm_front8_splitk(
-                mtp.fc_embedding.trellis.ptr,
-                xh_emb,
-                mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
-                f8_part,
-                e_proj,
-                d as i32,
-                d as i32,
-                mtp.fc_embedding.k2 as i32,
-                chunk_n as i32,
-                sk,
-                stream,
-            )?;
-            self.rt.launch_exl3_gemm_front8_splitk(
-                mtp.fc_hidden.trellis.ptr,
-                xh_hid,
-                mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
-                f8_part,
-                h_proj,
-                d as i32,
-                d as i32,
-                mtp.fc_hidden.k2 as i32,
-                (chunk_n * s) as i32,
-                sk,
-                stream,
-            )?;
+                let mut emb_p = self.model.embed_tokens_bf16.ptr;
+                let mut t_p = tok_dev_base + (offset * 4) as u64;
+                let mut ne_p = mtp.pre_fc_norm_embedding_bf16.ptr;
+                let mut hin_p = h_feed;
+                let mut nh_p = mtp.pre_fc_norm_hidden_f16.ptr;
+                let mut eno = e_norm;
+                let mut hno = h_norm;
+                let mut di = d as i32;
+                let mut wi = w_dim as i32;
+                let mut eps = cfg.rms_norm_eps;
+                let mut fn_args = [
+                    &mut emb_p as *mut _ as *mut c_void,
+                    &mut t_p as *mut _ as *mut c_void,
+                    &mut ne_p as *mut _ as *mut c_void,
+                    &mut hin_p as *mut _ as *mut c_void,
+                    &mut nh_p as *mut _ as *mut c_void,
+                    &mut eno as *mut _ as *mut c_void,
+                    &mut hno as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut wi as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "mtp_fuse_norm_m_f32",
+                    (2, chunk_n as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut fn_args,
+                )?;
 
-            let mut hm = sp.h_m.ptr;
-            let mut hp = h_proj;
-            let mut ep = e_proj;
-            let mut mi = chunk_n as i32;
-            let mut add_args = [
-                &mut hm as *mut _ as *mut c_void,
-                &mut hp as *mut _ as *mut c_void,
-                &mut ep as *mut _ as *mut c_void,
-                &mut di as *mut _ as *mut c_void,
-                &mut wi as *mut _ as *mut c_void,
-                &mut mi as *mut _ as *mut c_void,
-            ];
-            self.rt.launch_kernel(
-                "mtp_add_stream_embed_m_f32",
-                (((chunk_n * w_dim) as u32).div_ceil(256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                &mut add_args,
-            )?;
+                self.rt.launch_hadamard128_in_m(
+                    e_norm,
+                    0,
+                    &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
+                    d as i32,
+                    chunk_n,
+                    stream,
+                )?;
+                self.rt.launch_hadamard128_in_m(
+                    h_norm,
+                    0,
+                    &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
+                    d as i32,
+                    chunk_n * s,
+                    stream,
+                )?;
+                let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
+                let sk = front8_split_k();
+                self.rt.launch_exl3_gemm_front8_splitk(
+                    mtp.fc_embedding.trellis.ptr,
+                    xh_emb,
+                    mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
+                    f8_part,
+                    e_proj,
+                    d as i32,
+                    d as i32,
+                    mtp.fc_embedding.k2 as i32,
+                    chunk_n as i32,
+                    sk,
+                    stream,
+                )?;
+                self.rt.launch_exl3_gemm_front8_splitk(
+                    mtp.fc_hidden.trellis.ptr,
+                    xh_hid,
+                    mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
+                    f8_part,
+                    h_proj,
+                    d as i32,
+                    d as i32,
+                    mtp.fc_hidden.k2 as i32,
+                    (chunk_n * s) as i32,
+                    sk,
+                    stream,
+                )?;
 
-            run_hc_read_m(self, sp, &mtp.layer.attn_hc, sp.x_m.ptr, chunk_n, stream)?;
-            let Qwen4AttnWeights::Qsa {
-                q_proj,
-                k_proj,
-                v_proj,
-                indexer_qk_proj,
-                o_proj,
-                q_norm_bf16,
-                k_norm_bf16,
-                indexer_q_norm_bf16,
-                indexer_k_norm_bf16,
-            } = &mtp.layer.attn
-            else {
-                return Err("MTP layer must be QSA".into());
-            };
-            let qst = sp.mtp_qsa_state.as_ref().unwrap();
-            run_qsa_layer_m(
-                self,
-                sp,
-                q_proj,
-                k_proj,
-                v_proj,
-                indexer_qk_proj,
-                o_proj,
-                q_norm_bf16.ptr,
-                k_norm_bf16.ptr,
-                indexer_q_norm_bf16.ptr,
-                indexer_k_norm_bf16.ptr,
-                qst,
-                &sp.mtp_ring_in,
-                &sp.mtp_ring_out,
-                base_pos + offset,
-                None,
-                chunk_n,
-                true,
-                stream,
-            )?;
-            offset += chunk_n;
+                let mut hm = sp.h_m.ptr;
+                let mut hp = h_proj;
+                let mut ep = e_proj;
+                let mut mi = chunk_n as i32;
+                let mut add_args = [
+                    &mut hm as *mut _ as *mut c_void,
+                    &mut hp as *mut _ as *mut c_void,
+                    &mut ep as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut wi as *mut _ as *mut c_void,
+                    &mut mi as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "mtp_add_stream_embed_m_f32",
+                    (((chunk_n * w_dim) as u32).div_ceil(256), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut add_args,
+                )?;
+
+                run_hc_read_m(self, sp, &mtp.layer.attn_hc, sp.x_m.ptr, chunk_n, stream)?;
+                let Qwen4AttnWeights::Qsa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    indexer_qk_proj,
+                    o_proj,
+                    q_norm_bf16,
+                    k_norm_bf16,
+                    indexer_q_norm_bf16,
+                    indexer_k_norm_bf16,
+                } = &mtp.layer.attn
+                else {
+                    return Err("MTP layer must be QSA".into());
+                };
+                let qst = qsa_override.unwrap_or_else(|| sp.mtp_qsa_state.as_ref().unwrap());
+                run_qsa_layer_m(
+                    self,
+                    sp,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    indexer_qk_proj,
+                    o_proj,
+                    q_norm_bf16.ptr,
+                    k_norm_bf16.ptr,
+                    indexer_q_norm_bf16.ptr,
+                    indexer_k_norm_bf16.ptr,
+                    qst,
+                    &sp.mtp_ring_in,
+                    &sp.mtp_ring_out,
+                    base_pos + global_off,
+                    None,
+                    chunk_n,
+                    true,
+                    stream,
+                )?;
+                offset += chunk_n;
+            }
+            super_off += super_n;
         }
         Ok(())
     }
@@ -6482,6 +6523,288 @@ impl Qwen4Session {
             branch_b_start: 0,
             margin_buckets: Vec::new(),
         })
+    }
+
+    /// Draft up to `k_steps` tokens using MTP with full sampling parameters (`temperature > 0`
+    /// downloads exact MTP logits and records draft distributions `q_k` for lossless Leviathan
+    /// verification; greedy requests reuse fast Q2 tree drafting).
+    pub(crate) fn mtp_draft_chain_sampled(
+        &mut self,
+        next_tok: u32,
+        k_steps: usize,
+        sampling: &SamplingParams,
+        history: &[u32],
+        step_counter: u64,
+        draft_cal: &DraftCalibration,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), String> {
+        if self.model.mtp.is_none() || k_steps == 0 || self.pos == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        if sampling.temperature <= 0.0 {
+            let plan = self.mtp_draft_chain_tree(next_tok, k_steps, draft_cal)?;
+            return Ok((plan.tokens, Vec::new()));
+        }
+
+        self.flush_pending_mtp_sync()?;
+        let cfg = &self.model.cfg;
+        let d = cfg.hidden_size;
+        let s = cfg.hc_count;
+        let vocab_size = cfg.vocab_size;
+        let stream = self.rt.stream;
+        let (h_last_ptr, h_feed_ptr, eval_items, eval_vocab, use_q2, logits_ptr, logits_bytes) = {
+            let sp = self.spec.as_ref().unwrap();
+            let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
+            let use_q2 = sp.mtp_lm_q2_data.is_some()
+                && sp.mtp_lm_q2_sc.is_some()
+                && std::env::var_os("BAREKRNL_MTP_FULL_VOCAB").is_none();
+            let eval_vocab = if use_q2 { 65536usize.min(vocab_size) } else { vocab_size };
+            (
+                sp.mtp_h_trunk_last.ptr,
+                sp.mtp_h_feed_buf.ptr,
+                rg_lm.n_items,
+                eval_vocab,
+                use_q2,
+                sp.logits_m.ptr,
+                eval_vocab * 4,
+            )
+        };
+        self.rt.api.check(
+            unsafe {
+                (self.rt.api.hip_memcpy_async)(
+                    h_feed_ptr as *mut c_void,
+                    h_last_ptr as *const c_void,
+                    s * d * 4,
+                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                )
+            },
+            "copy mtp h_feed sampled",
+        )?;
+
+        let mut cur_hist: Vec<u32> = history.to_vec();
+        let mut cur_tok = next_tok;
+        let mut drafts = Vec::with_capacity(k_steps);
+        let mut q_rows = Vec::with_capacity(k_steps);
+        let mut logits_f32 = vec![0.0f32; eval_vocab];
+
+        for step in 0..k_steps {
+            let p = self.pos - 1 + step;
+            self.enqueue_mtp_step_ex(
+                h_feed_ptr,
+                cur_tok,
+                p,
+                None,
+                true,
+                eval_items,
+                eval_vocab,
+                !use_q2,
+                true,
+                stream,
+            )?;
+            self.rt.sync_stream_fast()?;
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy)(
+                        logits_f32.as_mut_ptr() as *mut c_void,
+                        logits_ptr as *const c_void,
+                        logits_bytes,
+                        HIP_MEMCPY_DEVICE_TO_HOST,
+                    )
+                },
+                "download sampled MTP logits",
+            )?;
+            let q_k = canonical_probs_sparse(&logits_f32, &cur_hist, sampling, None);
+            let d_k = sample_from_sparse_probs(
+                &q_k,
+                sampling.seed,
+                step_counter + step as u64,
+                0xA1F0 + step as u32,
+            );
+            drafts.push(d_k);
+            q_rows.push(q_k);
+            cur_tok = d_k;
+            cur_hist.push(d_k);
+        }
+        Ok((drafts, q_rows))
+    }
+
+    /// Verify `[anchor_tok, drafts...]` with exact canonical sampling (`temperature > 0` Leviathan
+    /// residual rejection sampling and/or grammar bitmasks + penalties), commit accepted KV/GDN/PLE
+    /// state, and return all accepted tokens `[tok_1, ...]` (`1 <= len <= drafts.len() + 1`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_and_commit_sampled(
+        &mut self,
+        anchor_tok: u32,
+        drafts: &[u32],
+        draft_probs: &[Vec<(u32, f32)>],
+        sampling: &SamplingParams,
+        history: &[u32],
+        grammar: &mut Option<GrammarSession>,
+        step_counter: u64,
+    ) -> Result<Vec<u32>, String> {
+        let mut batch = Vec::with_capacity(drafts.len() + 1);
+        batch.push(anchor_tok);
+        batch.extend_from_slice(drafts);
+
+        self.ensure_spec_state()?;
+        self.forward_verify_batch_mode(&batch, false, 0, None)?;
+        self.rt.sync_stream_fast()?;
+
+        let vocab_size = self.model.cfg.vocab_size;
+        let total_bytes = batch.len() * vocab_size * 4;
+        let sp_logits_ptr = self.spec.as_ref().unwrap().logits_m.ptr;
+        let mut all_logits = vec![0.0f32; batch.len() * vocab_size];
+        self.rt.api.check(
+            unsafe {
+                (self.rt.api.hip_memcpy)(
+                    all_logits.as_mut_ptr() as *mut c_void,
+                    sp_logits_ptr as *const c_void,
+                    total_bytes,
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                )
+            },
+            "download verify sampled logits",
+        )?;
+
+        let mut cur_hist: Vec<u32> = history.to_vec();
+        let mut accepted: Vec<u32> = Vec::with_capacity(batch.len());
+
+        if sampling.temperature <= 0.0 {
+            for k in 0..batch.len() {
+                let row = &all_logits[k * vocab_size..(k + 1) * vocab_size];
+                let mask = grammar.as_mut().and_then(|g| g.next_mask().ok());
+                let out = canonical_sample(
+                    row,
+                    &cur_hist,
+                    sampling,
+                    mask.as_ref(),
+                    step_counter + k as u64,
+                    0,
+                );
+                let t = out.token_id;
+                let mut stopped = false;
+                if let Some(g) = grammar.as_mut() {
+                    let _ = g.commit_token(t);
+                    stopped = g.is_stopped();
+                }
+                accepted.push(t);
+                cur_hist.push(t);
+                if stopped || k >= drafts.len() || t != drafts[k] {
+                    break;
+                }
+            }
+        } else {
+            let mut all_accepted = true;
+            for k in 0..drafts.len() {
+                let row = &all_logits[k * vocab_size..(k + 1) * vocab_size];
+                let mask = grammar.as_mut().and_then(|g| g.next_mask().ok());
+                let d_tok = drafts[k];
+                if k < draft_probs.len() && !draft_probs[k].is_empty() {
+                    let p_k = canonical_probs_sparse(row, &cur_hist, sampling, mask.as_ref());
+                    let q_k = &draft_probs[k];
+                    let p_d = p_k.iter().find(|&&(t, _)| t == d_tok).map_or(0.0, |&(_, pr)| pr);
+                    let q_d = q_k
+                        .iter()
+                        .find(|&&(t, _)| t == d_tok)
+                        .map_or(0.0, |&(_, pr)| pr)
+                        .max(1e-12);
+                    let rng = philox4x32_10(
+                        [(step_counter + k as u64) as u32, cur_hist.len() as u32, 0xCAFE_0002, k as u32],
+                        [sampling.seed as u32, (sampling.seed >> 32) as u32],
+                    );
+                    let u = u32_to_uniform01(rng[0]);
+                    if u <= (p_d / q_d).min(1.0) && p_d > 0.0 {
+                        let mut stopped = false;
+                        if let Some(g) = grammar.as_mut() {
+                            let _ = g.commit_token(d_tok);
+                            stopped = g.is_stopped();
+                        }
+                        accepted.push(d_tok);
+                        cur_hist.push(d_tok);
+                        if stopped {
+                            all_accepted = false;
+                            break;
+                        }
+                    } else {
+                        let mut residual: Vec<(u32, f32)> = p_k
+                            .iter()
+                            .filter_map(|&(t, pv)| {
+                                let qv = q_k.iter().find(|&&(qt, _)| qt == t).map_or(0.0, |&(_, qp)| qp);
+                                let diff = (pv - qv).max(0.0);
+                                (diff > 0.0).then_some((t, diff))
+                            })
+                            .collect();
+                        let r_sum: f32 = residual.iter().map(|&(_, r)| r).sum();
+                        let bonus = if r_sum > 1e-12 {
+                            for (_, r) in &mut residual {
+                                *r /= r_sum;
+                            }
+                            sample_from_sparse_probs(
+                                &residual,
+                                sampling.seed,
+                                step_counter + k as u64,
+                                0xB041 + k as u32,
+                            )
+                        } else {
+                            sample_from_sparse_probs(
+                                &p_k,
+                                sampling.seed,
+                                step_counter + k as u64,
+                                0xB041 + k as u32,
+                            )
+                        };
+                        if let Some(g) = grammar.as_mut() {
+                            let _ = g.commit_token(bonus);
+                        }
+                        accepted.push(bonus);
+                        all_accepted = false;
+                        break;
+                    }
+                } else {
+                    let out = canonical_sample(
+                        row,
+                        &cur_hist,
+                        sampling,
+                        mask.as_ref(),
+                        step_counter + k as u64,
+                        0,
+                    );
+                    let t = out.token_id;
+                    let mut stopped = false;
+                    if let Some(g) = grammar.as_mut() {
+                        let _ = g.commit_token(t);
+                        stopped = g.is_stopped();
+                    }
+                    accepted.push(t);
+                    cur_hist.push(t);
+                    if stopped || t != d_tok {
+                        all_accepted = false;
+                        break;
+                    }
+                }
+            }
+            if all_accepted {
+                let b_k = drafts.len();
+                let row = &all_logits[b_k * vocab_size..(b_k + 1) * vocab_size];
+                let mask = grammar.as_mut().and_then(|g| g.next_mask().ok());
+                let out = canonical_sample(
+                    row,
+                    &cur_hist,
+                    sampling,
+                    mask.as_ref(),
+                    step_counter + drafts.len() as u64,
+                    0,
+                );
+                let bonus = out.token_id;
+                if let Some(g) = grammar.as_mut() {
+                    let _ = g.commit_token(bonus);
+                }
+                accepted.push(bonus);
+            }
+        }
+
+        self.commit_verify_batch(&batch, accepted.len())?;
+        Ok(accepted)
     }
 
     pub fn verify_batch_vs_serial_parity(&mut self, prompt_tokens: &[u32]) -> Result<(), String> {

@@ -138,15 +138,24 @@ impl StreamingOutputParser {
                 break;
             }
 
-            // 3. Hold back suffix that could be a prefix of any stop sequence or tag
-            let max_hold = self
+            // 3. Hold back only an exact suffix that is a non-empty strict prefix of a stop sequence or tag
+            let mut hold = 0usize;
+            let hb = self.text_holdback.as_bytes();
+            for pat in self
                 .stop_sequences
                 .iter()
-                .map(|s| s.len().saturating_sub(1))
-                .chain(tags.iter().map(|t| t.len().saturating_sub(1)))
-                .max()
-                .unwrap_or(0);
-            let mut safe_end = self.text_holdback.len().saturating_sub(max_hold);
+                .map(|s| s.as_bytes())
+                .chain(tags.iter().map(|t| t.as_bytes()))
+            {
+                let max_k = pat.len().saturating_sub(1).min(hb.len());
+                for k in (hold + 1..=max_k).rev() {
+                    if hb.ends_with(&pat[..k]) {
+                        hold = k;
+                        break;
+                    }
+                }
+            }
+            let mut safe_end = self.text_holdback.len().saturating_sub(hold);
             while safe_end > 0 && !self.text_holdback.is_char_boundary(safe_end) {
                 safe_end -= 1;
             }
@@ -298,4 +307,23 @@ fn parse_qwen_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
         }
     }
     Some((name, serde_json::Value::Object(map)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_prefix_holdback_emits_token_zero_immediately_while_holding_partial_tags() {
+        let mut p = StreamingOutputParser::new(vec!["<|im_end|>".to_string()], false);
+        assert_eq!(p.push_bytes(b"#"), vec![StreamDelta::Text("#".to_string())]);
+        assert_eq!(
+            p.push_bytes(b"abc</thi"),
+            vec![StreamDelta::Text("abc".to_string())]
+        );
+        assert_eq!(
+            p.push_bytes(b"nk>ok"),
+            vec![StreamDelta::Text("ok".to_string())]
+        );
+    }
 }

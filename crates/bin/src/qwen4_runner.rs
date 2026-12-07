@@ -25,6 +25,34 @@ pub(crate) struct QsaLayerState {
     pub(crate) sel_lens: HipDevBuf,      // [M] i32
 }
 
+impl QsaLayerState {
+    pub(crate) fn alloc(
+        rt: &HipRuntime,
+        cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
+        max_seq: usize,
+        qsa_kv_f16: bool,
+        sel_rows: usize,
+    ) -> Result<Self, String> {
+        let kv_out_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let max_blocks = max_seq.div_ceil(cfg.indexer_compress_ratio.max(1));
+        let qsa_elem_bytes = if qsa_kv_f16 { 2 } else { 4 };
+        let sel_lens = HipDevBuf::alloc(rt.api.clone(), sel_rows.max(1) * 4)?;
+        sel_lens.zero()?;
+        Ok(Self {
+            k_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
+            v_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
+            idx_k_raw: HipDevBuf::alloc(rt.api.clone(), max_seq * cfg.indexer_head_dim * 4)?,
+            idx_k_pool: HipDevBuf::alloc(rt.api.clone(), max_blocks * cfg.indexer_head_dim * 4)?,
+            idx_scores: HipDevBuf::alloc(rt.api.clone(), max_blocks * 4)?,
+            sel_positions: HipDevBuf::alloc(
+                rt.api.clone(),
+                sel_rows.max(1) * (cfg.indexer_budget + cfg.indexer_compress_ratio + 8) * 4,
+            )?,
+            sel_lens,
+        })
+    }
+}
+
 pub(crate) enum AttnState {
     Gdn(GdnLayerState),
     Qsa(Box<QsaLayerState>),
@@ -346,16 +374,16 @@ pub(crate) fn alloc_attn_states(
     Ok(attn_states)
 }
 
-pub(crate) fn reset_attn_states(states: &[AttnState]) -> Result<(), String> {
+pub(crate) fn reset_attn_states_on(states: &[AttnState], stream: HipStream) -> Result<(), String> {
     for st in states {
         match st {
             AttnState::Gdn(g) => {
-                g.conv_hist.zero()?;
-                g.state.zero()?;
+                g.conv_hist.zero_async(stream)?;
+                g.state.zero_async(stream)?;
             }
             AttnState::Qsa(q) => {
                 // k_cache/v_cache/idx_k_raw/idx_k_pool are strictly written at 0..=pos before read.
-                q.sel_lens.zero()?;
+                q.sel_lens.zero_async(stream)?;
             }
         }
     }
@@ -755,14 +783,15 @@ impl Qwen4Session {
     }
 
     pub fn reset_state(&mut self) -> Result<(), String> {
+        let stream = self.rt.stream;
         self.rt.sync_stream_fast()?;
         self.pos = 0;
         self.token_history.clear();
-        self.h_buf.zero()?;
-        self.ple_hist.zero()?;
-        reset_attn_states(&self.attn_states)?;
+        self.h_buf.zero_async(stream)?;
+        self.ple_hist.zero_async(stream)?;
+        reset_attn_states_on(&self.attn_states, stream)?;
         if let Some(ref mut sp) = self.spec {
-            sp.reset_caches()?;
+            sp.reset_caches_on(stream)?;
         }
         Ok(())
     }
