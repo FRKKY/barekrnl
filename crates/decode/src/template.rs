@@ -18,6 +18,7 @@ pub struct ChatMessage {
 pub struct ChatTemplateEngine {
     env: Environment<'static>,
     has_template: bool,
+    is_qwen4: bool,
     pub bos_token: String,
     pub eos_token: String,
 }
@@ -26,6 +27,10 @@ impl ChatTemplateEngine {
     pub fn from_model_dir(dir: &Path) -> Result<Self, String> {
         let cfg_path = dir.join("tokenizer_config.json");
         let jinja_path = dir.join("chat_template.jinja");
+        let is_qwen4 = dir.join("encoding_qwen4.py").is_file()
+            || std::fs::read_to_string(dir.join("config.json"))
+                .ok()
+                .is_some_and(|s| s.contains("\"qwen4"));
         let mut tmpl_src: Option<String> = None;
         let mut bos = String::new();
         let mut eos = "<|im_end|>".to_string();
@@ -51,7 +56,12 @@ impl ChatTemplateEngine {
         if tmpl_src.is_none() && jinja_path.exists() {
             tmpl_src = std::fs::read_to_string(&jinja_path).ok();
         }
-        Self::from_raw(tmpl_src.as_deref(), bos, eos)
+        Ok(Self::from_raw(tmpl_src.as_deref(), bos, eos)?.with_qwen4(is_qwen4))
+    }
+
+    pub fn with_qwen4(mut self, qwen4: bool) -> Self {
+        self.is_qwen4 = qwen4;
+        self
     }
 
     pub fn from_raw(template_src: Option<&str>, bos_token: String, eos_token: String) -> Result<Self, String> {
@@ -137,6 +147,7 @@ impl ChatTemplateEngine {
         Ok(Self {
             env,
             has_template,
+            is_qwen4: false,
             bos_token,
             eos_token,
         })
@@ -162,9 +173,16 @@ impl ChatTemplateEngine {
                 out.push_str("<|im_end|>\n");
             }
             if add_generation_prompt {
-                out.push_str("<|im_start|>assistant\n");
-                if !enable_thinking {
-                    out.push_str("<think>\n\n</think>\n\n");
+                if self.is_qwen4 {
+                    out.push_str("<|im_start|>assistant\n<think>");
+                    if !enable_thinking {
+                        out.push_str("</think>");
+                    }
+                } else {
+                    out.push_str("<|im_start|>assistant\n");
+                    if !enable_thinking {
+                        out.push_str("<think>\n\n</think>\n\n");
+                    }
                 }
             }
             return Ok(out);
@@ -188,5 +206,28 @@ fn extract_token_str(v: Option<&serde_json::Value>) -> Option<String> {
         Some(serde_json::Value::String(s)) => Some(s.clone()),
         Some(serde_json::Value::Object(o)) => o.get("content").and_then(|c| c.as_str()).map(|s| s.to_string()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_fallback_matches_encoding_qwen4_no_newlines() {
+        let eng = ChatTemplateEngine::from_raw(None, String::new(), "<|im_end|>".into())
+            .unwrap()
+            .with_qwen4(true);
+        let msgs = vec![ChatMessage {
+            role: "user".into(),
+            content: Some("hi".into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        }];
+        let no_think = eng.render(&msgs, None, true, false).unwrap();
+        assert!(no_think.ends_with("<|im_start|>assistant\n<think></think>"));
+        let think = eng.render(&msgs, None, true, true).unwrap();
+        assert!(think.ends_with("<|im_start|>assistant\n<think>"));
     }
 }
