@@ -1,4 +1,4 @@
-use crate::qwen4_runner::{AttnState, Qwen4Session};
+use crate::qwen4_runner::{AttnState, QsaLayerState, Qwen4Session};
 use barekrnl_amd::hip_ffi::{HipApi, HipEvent, HipStream, HIP_MEMCPY_DEVICE_TO_DEVICE};
 use barekrnl_amd::qwen4_model::{GpuExl3Weight, GpuHcMixer, Qwen4AttnWeights, Qwen4Layer};
 use barekrnl_amd::{HipDevBuf, HipRuntime};
@@ -146,6 +146,10 @@ impl HybridRadixCache {
             max_bytes: max_bytes.max(64 * 1024 * 1024),
             cur_bytes: 0,
         }
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub fn clear(&mut self) {
@@ -352,6 +356,7 @@ pub(crate) struct PrefillWorkspace {
     sel_blocks: HipDevBuf,
     sel_counts: HipDevBuf,
     idx_scores_tmp: HipDevBuf,
+    idx_scores_blocks: usize,
     attn_out: HipDevBuf,
 
     router_logits: HipDevBuf,
@@ -420,7 +425,6 @@ impl PrefillWorkspace {
         let n_q_groups = b.div_ceil(16);
         let cr = cfg.indexer_compress_ratio.max(1);
         let top_k_blocks = (cfg.indexer_budget / cr).max(1);
-        let max_blocks = session.max_seq.div_ceil(cr);
 
         let top_k = cfg.num_experts_per_tok;
         let total_slots = b * (top_k + 1);
@@ -483,7 +487,8 @@ impl PrefillWorkspace {
             idx_q: alloc(b * idx_q_dim * 4)?,
             sel_blocks: alloc(n_q_groups * top_k_blocks * 4)?,
             sel_counts: alloc(n_q_groups * 4)?,
-            idx_scores_tmp: alloc(if max_blocks > 4096 { n_q_groups * max_blocks * 4 } else { 64 })?,
+            idx_scores_tmp: alloc(64)?,
+            idx_scores_blocks: 0,
             attn_out: alloc(b * out_xh_dim * 4)?,
             router_logits: alloc(b * (cfg.num_experts + 1).next_multiple_of(16) * 4)?,
             expert_ids: alloc(b * top_k * 4)?,
@@ -546,6 +551,22 @@ impl PrefillWorkspace {
                 .collect::<Result<Vec<_>, _>>()?,
             ckpt_ple_hist: HipDevBuf::alloc_mapped_uma(rt.api.clone(), session.ple_hist.bytes)?,
         })
+    }
+
+    pub(crate) fn ensure_idx_scores_blocks(
+        &mut self,
+        rt: &HipRuntime,
+        needed_blocks: usize,
+    ) -> Result<(), String> {
+        if needed_blocks <= 4096 || needed_blocks <= self.idx_scores_blocks {
+            return Ok(());
+        }
+        let target_blocks = needed_blocks.next_multiple_of(1024);
+        let n_q_groups = self.chunk_cap.div_ceil(16);
+        rt.sync_stream_fast()?;
+        self.idx_scores_tmp = HipDevBuf::alloc(rt.api.clone(), n_q_groups * target_blocks * 4)?;
+        self.idx_scores_blocks = target_blocks;
+        Ok(())
     }
 }
 
@@ -1358,6 +1379,29 @@ fn run_hc_read_prefill(
     hc_prepacked: bool,
     stream: HipStream,
 ) -> Result<(), String> {
+    run_hc_read_prefill_from(
+        session,
+        pf,
+        hc,
+        pf.h_chunk.ptr,
+        x_out_ptr,
+        b_toks,
+        hc_prepacked,
+        stream,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hc_read_prefill_from(
+    session: &Qwen4Session,
+    pf: &PrefillWorkspace,
+    hc: &GpuHcMixer,
+    h_in_ptr: u64,
+    x_out_ptr: u64,
+    b_toks: usize,
+    hc_prepacked: bool,
+    stream: HipStream,
+) -> Result<(), String> {
     if hc.is_q4 {
         return Err("chunked prefill requires Q8 HC mixer".into());
     }
@@ -1369,7 +1413,7 @@ fn run_hc_read_prefill(
     let num_rows_pad = num_rows.next_multiple_of(16);
 
     let (mut hp, mut ssp, mut dp, mut wtmp, mut di, mut si, mut bi, mut nr, mut nrp, mut li) = (
-        pf.h_chunk.ptr,
+        h_in_ptr,
         pf.hc_ss.ptr,
         pf.hc_down.ptr,
         pf.w_f16_tmp.ptr,
@@ -3596,7 +3640,7 @@ fn run_moe_prefill(
                 && moe.experts_up.cb_id == 0
                 && pc_grid > 0
                 && (max_work_tiles as usize) <= pf.moe_pc_ctl_stride
-                && std::env::var_os("BAREKRNL_MOE_FX").is_some()
+                && std::env::var_os("BAREKRNL_NO_MOE_FX").is_none()
                 && std::env::var_os("BAREKRNL_MOE_192_WHT").is_none()
                 && std::env::var_os("BAREKRNL_MOE_PREP_V1").is_none()
                 && std::env::var_os("BAREKRNL_MOE_PREP_SLICE").is_none();
@@ -4628,6 +4672,17 @@ impl Qwen4Session {
         Ok(())
     }
 
+    #[inline]
+    fn uninit_byte_vec(len: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(len);
+        // Every byte in `0..len` is filled by `download_async` before `sync_stream_fast()`.
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            v.set_len(len);
+        }
+        v
+    }
+
     fn capture_qsa_prefix_slices(
         &self,
         kv_len: usize,
@@ -4641,16 +4696,21 @@ impl Qwen4Session {
         let idx_pool_bytes = pool_blocks * cfg.indexer_head_dim * 4;
         let stream = self.rt.stream;
 
-        let mut qsa_k = Vec::new();
-        let mut qsa_v = Vec::new();
-        let mut qsa_idx_k_raw = Vec::new();
-        let mut qsa_idx_k_pool = Vec::new();
+        let n_qsa = self
+            .attn_states
+            .iter()
+            .filter(|st| matches!(st, AttnState::Qsa(_)))
+            .count();
+        let mut qsa_k = Vec::with_capacity(n_qsa);
+        let mut qsa_v = Vec::with_capacity(n_qsa);
+        let mut qsa_idx_k_raw = Vec::with_capacity(n_qsa);
+        let mut qsa_idx_k_pool = Vec::with_capacity(n_qsa);
         for st in &self.attn_states {
             if let AttnState::Qsa(q) = st {
-                let mut kb = vec![0u8; kv_bytes];
-                let mut vb = vec![0u8; kv_bytes];
-                let mut irb = vec![0u8; idx_raw_bytes];
-                let mut ipb = vec![0u8; idx_pool_bytes];
+                let mut kb = Self::uninit_byte_vec(kv_bytes);
+                let mut vb = Self::uninit_byte_vec(kv_bytes);
+                let mut irb = Self::uninit_byte_vec(idx_raw_bytes);
+                let mut ipb = Self::uninit_byte_vec(idx_pool_bytes);
                 q.k_cache.download_async(&mut kb, stream)?;
                 q.v_cache.download_async(&mut vb, stream)?;
                 q.idx_k_raw.download_async(&mut irb, stream)?;
@@ -4696,21 +4756,22 @@ impl Qwen4Session {
     }
 
     pub fn capture_hybrid_checkpoint(&self) -> Result<HybridCheckpoint, String> {
+        let stream = self.rt.stream;
         self.rt.sync_stream_fast()?;
         let mut gdn_states = Vec::new();
         let mut conv_hists = Vec::new();
         for st in &self.attn_states {
             if let AttnState::Gdn(g) = st {
-                let mut sb = vec![0u8; g.state.bytes];
-                let mut cb = vec![0u8; g.conv_hist.bytes];
-                g.state.download(&mut sb)?;
-                g.conv_hist.download(&mut cb)?;
+                let mut sb = Self::uninit_byte_vec(g.state.bytes);
+                let mut cb = Self::uninit_byte_vec(g.conv_hist.bytes);
+                g.state.download_async(&mut sb, stream)?;
+                g.conv_hist.download_async(&mut cb, stream)?;
                 gdn_states.push(sb);
                 conv_hists.push(cb);
             }
         }
-        let mut ple_hist = vec![0u8; self.ple_hist.bytes];
-        self.ple_hist.download(&mut ple_hist)?;
+        let mut ple_hist = Self::uninit_byte_vec(self.ple_hist.bytes);
+        self.ple_hist.download_async(&mut ple_hist, stream)?;
         let kv_len = self.pos.min(self.token_history.len());
         let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
         Ok(HybridCheckpoint {
@@ -4733,6 +4794,7 @@ impl Qwen4Session {
                 ckpt.kv_len, self.max_seq
             ));
         }
+        self.ensure_kv_capacity(ckpt.kv_len)?;
         self.rt.sync_stream_fast()?;
         let stream = self.rt.stream;
         let resident_match = !ckpt.tokens.is_empty()
@@ -4814,6 +4876,11 @@ impl Qwen4Session {
         }
         if pos0 + b_toks > self.max_seq {
             return Err(format!("prefill {} exceeds max_seq {}", pos0 + b_toks, self.max_seq));
+        }
+        let needed_blocks = (pos0 + b_toks).div_ceil(self.model.cfg.indexer_compress_ratio.max(1));
+        self.ensure_kv_capacity(pos0 + b_toks)?;
+        if let Some(ref mut pf_mut) = self.prefill {
+            pf_mut.ensure_idx_scores_blocks(&self.rt, needed_blocks)?;
         }
 
         let cfg = &self.model.cfg;
@@ -6560,13 +6627,13 @@ impl Qwen4Session {
                         let mut bi_1 = 1i32;
                         let mut p0_last = (pos0 + last) as i32;
                         let (mut sb_ptr, mut sc_ptr) = if use_sparse {
-                            let max_blocks = self.max_seq.div_ceil(cr);
+                            let used_blocks = (pos0 + b_toks).div_ceil(cr);
                             let (mut gsp, mut sbp, mut scp, mut tkbi, mut mbki) = (
-                                if max_blocks > 4096 { pf.idx_scores_tmp.ptr } else { 0u64 },
+                                if used_blocks > 4096 { pf.idx_scores_tmp.ptr } else { 0u64 },
                                 pf.sel_blocks.ptr,
                                 pf.sel_counts.ptr,
                                 top_k_blocks as i32,
-                                max_blocks as i32,
+                                used_blocks as i32,
                             );
                             let mut iqo_last = pf.idx_q.ptr + (last * idx_h * idx_hd * 4) as u64;
                             let mut idxa = [
@@ -6744,13 +6811,13 @@ impl Qwen4Session {
                         }
                     } else {
                     let (mut sb_ptr, mut sc_ptr) = if use_sparse {
-                        let max_blocks = self.max_seq.div_ceil(cr);
+                        let used_blocks = (pos0 + b_toks).div_ceil(cr);
                         let (mut gsp, mut sbp, mut scp, mut tkbi, mut mbki) = (
-                            if max_blocks > 4096 { pf.idx_scores_tmp.ptr } else { 0u64 },
+                            if used_blocks > 4096 { pf.idx_scores_tmp.ptr } else { 0u64 },
                             pf.sel_blocks.ptr,
                             pf.sel_counts.ptr,
                             top_k_blocks as i32,
-                            max_blocks as i32,
+                            used_blocks as i32,
                         );
                         let mut idxa = [
                             &mut iqop as *mut _ as *mut c_void,
@@ -7382,6 +7449,7 @@ impl Qwen4Session {
         if tokens.len() > self.max_seq {
             return Err(format!("prompt {} exceeds max_seq {}", tokens.len(), self.max_seq));
         }
+        self.ensure_kv_capacity(tokens.len())?;
 
         self.model.wait_all_experts_ready()?;
         let t0 = Instant::now();
@@ -7414,9 +7482,22 @@ impl Qwen4Session {
             sp.mtp_warmed_pos = usize::MAX;
         }
 
+        let n_qsa = self
+            .attn_states
+            .iter()
+            .filter(|st| matches!(st, AttnState::Qsa(_)))
+            .count();
+        let qsa_elem_bytes = if self.qsa_kv_f16 { 2 } else { 4 };
+        let cr = self.model.cfg.indexer_compress_ratio.max(1);
+        let qsa_bytes_per_tok = n_qsa
+            * (2 * self.model.cfg.num_key_value_heads * self.model.cfg.head_dim * qsa_elem_bytes
+                + self.model.cfg.indexer_head_dim * 4
+                + (self.model.cfg.indexer_head_dim * 4) / cr);
+        let est_ckpt_bytes = tokens.len() * qsa_bytes_per_tok + 64 * 1024 * 1024;
         let mut next_tok = 0u32;
         if let Some(c) = cache
             && tokens.len() >= RADIX_CKPT_STRIDE
+            && est_ckpt_bytes <= c.budget_bytes() / 4
         {
             let penult = tokens.len() - 1;
             if start == penult {
@@ -7552,6 +7633,364 @@ impl Qwen4Session {
         sp.mtp_pos = tokens.len() - 1;
         sp.mtp_warmed_pos = tokens.len();
         Ok(())
+    }
+
+    /// Chunked hipBLASLt/WMMA MTP KV prefill sync, replacing the M<=16 GEMV loop on large prompts.
+    /// Reads `h_src_ptr` (`[tokens.len(), S*D] f32`) without clobbering `pf.h_chunk`, returning the
+    /// number of leading tokens processed (`< 24` remainder handled by caller's GEMV tail).
+    pub(crate) fn sync_mtp_prefill_chunk(
+        &mut self,
+        qsa_override: Option<&QsaLayerState>,
+        h_src_ptr: u64,
+        tokens: &[u32],
+        base_pos: usize,
+    ) -> Result<usize, String> {
+        let Some(ref mtp) = self.model.mtp else {
+            return Ok(0);
+        };
+        if tokens.len() < FAST_PREFILL_MIN_B || !self.rt.api.has_hipblaslt() || self.prefill.is_none() {
+            return Ok(0);
+        }
+        let cfg = &self.model.cfg;
+        let d = cfg.hidden_size;
+        let s = cfg.hc_count;
+        if s == 0 {
+            return Ok(0);
+        }
+        let w_dim = s * d;
+        let n_q = cfg.num_attention_heads;
+        let n_kv = cfg.num_key_value_heads;
+        let q_hd = cfg.head_dim;
+        let idx_h = cfg.indexer_n_heads;
+        let idx_hd = cfg.indexer_head_dim;
+        let cr = cfg.indexer_compress_ratio.max(1);
+        let rot_dim = ((q_hd as f32) * cfg.partial_rotary_factor).round() as i32;
+        let rope_theta = cfg.rope_parameters.rope_theta;
+        let stream = self.rt.stream;
+
+        let Qwen4AttnWeights::Qsa {
+            q_proj: _,
+            k_proj,
+            v_proj,
+            indexer_qk_proj,
+            o_proj: _,
+            q_norm_bf16,
+            k_norm_bf16,
+            indexer_q_norm_bf16,
+            indexer_k_norm_bf16,
+        } = &mtp.layer.attn
+        else {
+            return Err("MTP layer must be QSA".into());
+        };
+        if mtp.layer.attn_hc.is_q4 {
+            return Ok(0);
+        }
+        let (kcp, vcp, ikrp, ikpc, qst_cap) = if let Some(qst) = qsa_override {
+            (qst.k_cache.ptr, qst.v_cache.ptr, qst.idx_k_raw.ptr, qst.idx_k_pool.ptr, qst.capacity)
+        } else {
+            let sp = self.spec.as_ref().ok_or("spec state uninitialized")?;
+            let qst = sp.mtp_qsa_state.as_ref().ok_or("missing mtp_qsa_state")?;
+            (qst.k_cache.ptr, qst.v_cache.ptr, qst.idx_k_raw.ptr, qst.idx_k_pool.ptr, qst.capacity)
+        };
+        if base_pos + tokens.len() > qst_cap {
+            return Err(format!(
+                "sync_mtp_prefill_chunk {} exceeds QSA capacity {}",
+                base_pos + tokens.len(),
+                qst_cap
+            ));
+        }
+
+        let pf = self.prefill.as_ref().unwrap();
+        let sub_b = (pf.chunk_cap / s).max(FAST_PREFILL_MIN_B);
+        let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
+        let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
+        let mut synced = 0usize;
+
+        while tokens.len() - synced >= FAST_PREFILL_MIN_B {
+            let n = (tokens.len() - synced).min(sub_b);
+            let chunk_pos0 = base_pos + synced;
+            if synced > 0 {
+                self.rt.sync_stream_fast()?;
+            }
+            let tok_slice = unsafe {
+                std::slice::from_raw_parts_mut(pf.tokens_uma.host_ptr() as *mut i32, n)
+            };
+            for (dst, &src) in tok_slice.iter_mut().zip(tokens[synced..synced + n].iter()) {
+                *dst = src as i32;
+            }
+
+            let mut emb_p = self.model.embed_tokens_bf16.ptr;
+            let mut t_p = pf.tokens_uma.dev_ptr();
+            let mut ne_p = mtp.pre_fc_norm_embedding_bf16.ptr;
+            let mut hin_p = h_src_ptr + (synced * w_dim * 4) as u64;
+            let mut nh_p = mtp.pre_fc_norm_hidden_f16.ptr;
+            let mut eno = pf.ple_v.ptr;
+            let mut hno = pf.ple_k.ptr;
+            let mut di = d as i32;
+            let mut wi = w_dim as i32;
+            let mut eps = cfg.rms_norm_eps;
+            let mut fn_args = [
+                &mut emb_p as *mut _ as *mut c_void,
+                &mut t_p as *mut _ as *mut c_void,
+                &mut ne_p as *mut _ as *mut c_void,
+                &mut hin_p as *mut _ as *mut c_void,
+                &mut nh_p as *mut _ as *mut c_void,
+                &mut eno as *mut _ as *mut c_void,
+                &mut hno as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut wi as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "mtp_fuse_norm_m_f32",
+                (2, n as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut fn_args,
+            )?;
+
+            launch_hadamard_prefill(
+                &self.rt,
+                pf.ple_v.ptr,
+                0,
+                mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr),
+                pf.xh_a.ptr,
+                d,
+                n,
+                stream,
+            )?;
+            launch_exl3_wmma_dense(
+                &self.rt,
+                &mtp.fc_embedding,
+                pf.xh_a.ptr,
+                pf.x_chunk.ptr,
+                0,
+                0,
+                None,
+                w_tmp,
+                y_tmp,
+                n,
+                0,
+                false,
+                stream,
+            )?;
+
+            launch_hadamard_prefill(
+                &self.rt,
+                pf.ple_k.ptr,
+                0,
+                mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr),
+                pf.xh_b.ptr,
+                d,
+                n * s,
+                stream,
+            )?;
+            launch_exl3_wmma_dense(
+                &self.rt,
+                &mtp.fc_hidden,
+                pf.xh_b.ptr,
+                pf.ple_u.ptr,
+                0,
+                0,
+                None,
+                w_tmp,
+                y_tmp,
+                n * s,
+                0,
+                false,
+                stream,
+            )?;
+
+            let mut hm = pf.ple_n.ptr;
+            let mut hp = pf.ple_u.ptr;
+            let mut ep = pf.x_chunk.ptr;
+            let mut mi = n as i32;
+            let mut add_args = [
+                &mut hm as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut ep as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut wi as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "mtp_add_stream_embed_m_f32",
+                (((n * w_dim) as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut add_args,
+            )?;
+
+            run_hc_read_prefill_from(
+                self,
+                pf,
+                &mtp.layer.attn_hc,
+                pf.ple_n.ptr,
+                pf.x_chunk.ptr,
+                n,
+                false,
+                stream,
+            )?;
+
+            let use_wht_kv = n > 64
+                && k_proj.in_dim.is_multiple_of(128)
+                && k_proj.out_dim.is_multiple_of(128)
+                && v_proj.in_dim.is_multiple_of(128)
+                && v_proj.out_dim.is_multiple_of(128)
+                && indexer_qk_proj.in_dim.is_multiple_of(128)
+                && indexer_qk_proj.out_dim.is_multiple_of(128);
+            if use_wht_kv {
+                for (w, dst_ptr) in [
+                    (k_proj, pf.k_raw.ptr),
+                    (v_proj, pf.v_raw.ptr),
+                    (indexer_qk_proj, pf.idx_qk.ptr),
+                ] {
+                    launch_exl3_dequant_wht_dense(&self.rt, w, pf.w_f16_tmp.ptr, 0, stream)?;
+                    self.rt.hipblaslt_gemm_f16(
+                        pf.w_f16_tmp.ptr,
+                        pf.x_chunk_f16.ptr,
+                        dst_ptr,
+                        mi,
+                        w.out_dim as i32,
+                        w.in_dim as i32,
+                        1,
+                        0,
+                        0,
+                        0,
+                        false,
+                        1.0,
+                        0.0,
+                        stream,
+                    )?;
+                }
+            } else {
+                launch_hadamard_prefill(
+                    &self.rt,
+                    pf.x_chunk.ptr,
+                    0,
+                    k_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                    pf.xh_b.ptr,
+                    d,
+                    n,
+                    stream,
+                )?;
+                launch_hadamard_prefill(
+                    &self.rt,
+                    pf.x_chunk.ptr,
+                    0,
+                    v_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                    pf.xh_c.ptr,
+                    d,
+                    n,
+                    stream,
+                )?;
+                launch_hadamard_prefill(
+                    &self.rt,
+                    pf.x_chunk.ptr,
+                    0,
+                    indexer_qk_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                    pf.xh_d.ptr,
+                    d,
+                    n,
+                    stream,
+                )?;
+                launch_exl3_wmma_dense(&self.rt, k_proj, pf.xh_b.ptr, pf.k_raw.ptr, 0, 0, None, w_tmp, y_tmp, n, 0, false, stream)?;
+                launch_exl3_wmma_dense(&self.rt, v_proj, pf.xh_c.ptr, pf.v_raw.ptr, 0, 0, None, w_tmp, y_tmp, n, 0, false, stream)?;
+                launch_exl3_wmma_dense(&self.rt, indexer_qk_proj, pf.xh_d.ptr, pf.idx_qk.ptr, 0, 0, None, w_tmp, y_tmp, n, 0, false, stream)?;
+            }
+
+            let (mut qpp, mut krp, mut vrp, mut iqkp, mut qnp, mut knp, mut iqnp) = (
+                pf.q_proj.ptr,
+                pf.k_raw.ptr,
+                pf.v_raw.ptr,
+                pf.idx_qk.ptr,
+                q_norm_bf16.ptr,
+                k_norm_bf16.ptr,
+                indexer_q_norm_bf16.ptr,
+            );
+            let (mut qop, mut gop, mut iqop, mut kcp_arg, mut vcp_arg, mut ikrp_arg) = (
+                pf.q_split.ptr,
+                pf.q_gate.ptr,
+                pf.idx_q.ptr,
+                kcp,
+                vcp,
+                ikrp,
+            );
+            let (mut nqi, mut nkvi, mut hdi, mut ihi, mut ihdi, mut rdi, mut rth, mut p0i) = (
+                n_q as i32,
+                n_kv as i32,
+                q_hd as i32,
+                idx_h as i32,
+                idx_hd as i32,
+                rot_dim,
+                rope_theta,
+                chunk_pos0 as i32,
+            );
+            let mut qis_f16 = (if use_wht_kv { 2i32 } else { 0i32 })
+                | (if self.qsa_kv_f16 { 8i32 } else { 0i32 });
+            let (mut zero_u64_a, mut zero_u64_b, mut zero_u64_c) = (0u64, 0u64, 0u64);
+            let mut p_args = [
+                &mut qpp as *mut _ as *mut c_void, &mut krp as *mut _ as *mut c_void,
+                &mut vrp as *mut _ as *mut c_void, &mut iqkp as *mut _ as *mut c_void,
+                &mut qnp as *mut _ as *mut c_void, &mut knp as *mut _ as *mut c_void,
+                &mut iqnp as *mut _ as *mut c_void, &mut qop as *mut _ as *mut c_void,
+                &mut gop as *mut _ as *mut c_void, &mut iqop as *mut _ as *mut c_void,
+                &mut kcp_arg as *mut _ as *mut c_void, &mut vcp_arg as *mut _ as *mut c_void,
+                &mut ikrp_arg as *mut _ as *mut c_void,
+                &mut nqi as *mut _ as *mut c_void, &mut nkvi as *mut _ as *mut c_void,
+                &mut hdi as *mut _ as *mut c_void, &mut ihi as *mut _ as *mut c_void,
+                &mut ihdi as *mut _ as *mut c_void, &mut rdi as *mut _ as *mut c_void,
+                &mut rth as *mut _ as *mut c_void, &mut p0i as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+                &mut qis_f16 as *mut _ as *mut c_void, &mut zero_u64_a as *mut _ as *mut c_void,
+                &mut zero_u64_b as *mut _ as *mut c_void, &mut zero_u64_c as *mut _ as *mut c_void,
+            ];
+            let prep_gx = (n_q + n_kv + idx_h + 1) as u32;
+            self.rt.launch_kernel(
+                "qsa_prep_cache_chunk_f32",
+                (prep_gx, n.div_ceil(8) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut p_args,
+            )?;
+
+            let b0 = chunk_pos0 / cr;
+            let b_end = (chunk_pos0 + n) / cr;
+            let n_pool = b_end.saturating_sub(b0);
+            if n_pool > 0 {
+                let (mut iknp, mut ikpc, mut b0i, mut cri) = (
+                    indexer_k_norm_bf16.ptr,
+                    ikpc,
+                    b0 as i32,
+                    cr as i32,
+                );
+                let mut pool_args = [
+                    &mut ikrp_arg as *mut _ as *mut c_void,
+                    &mut iknp as *mut _ as *mut c_void,
+                    &mut ikpc as *mut _ as *mut c_void,
+                    &mut b0i as *mut _ as *mut c_void,
+                    &mut ihdi as *mut _ as *mut c_void,
+                    &mut rdi as *mut _ as *mut c_void,
+                    &mut rth as *mut _ as *mut c_void,
+                    &mut cri as *mut _ as *mut c_void,
+                    &mut eps as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "qsa_pool_idx_chunk_f32",
+                    (n_pool as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    &mut pool_args,
+                )?;
+            }
+
+            synced += n;
+        }
+        Ok(synced)
     }
 
     /// Compare chunked prefill final logits vs token-by-token serial decode (`KLD < 1e-5`).

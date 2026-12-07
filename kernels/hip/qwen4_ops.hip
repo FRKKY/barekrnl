@@ -5894,9 +5894,9 @@ __device__ __forceinline__ void qsa_select_positions_m_core(
     __shared__ int s_cnt;
 
     const int k_sel = (max_blocks_budget > 0) ? max_blocks_budget : 1;
-    if (tid < idx_heads * idx_hd) {
-        const int h = tid / idx_hd;
-        const int d = tid - h * idx_hd;
+    for (int idx = tid; idx < idx_heads * idx_hd; idx += 256) {
+        const int h = idx / idx_hd;
+        const int d = idx - h * idx_hd;
         s_q[h][d] = idx_q_m[(static_cast<size_t>(m) * idx_heads + h) * idx_hd + d];
     }
     __syncthreads();

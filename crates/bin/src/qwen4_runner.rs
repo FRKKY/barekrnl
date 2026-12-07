@@ -16,32 +16,36 @@ pub(crate) struct GdnLayerState {
 }
 
 pub(crate) struct QsaLayerState {
-    pub(crate) k_cache: HipDevBuf,       // [max_seq, kv_heads, hd] f32
-    pub(crate) v_cache: HipDevBuf,       // [max_seq, kv_heads, hd] f32
-    pub(crate) idx_k_raw: HipDevBuf,     // [max_seq, idx_hd] f32
-    pub(crate) idx_k_pool: HipDevBuf,    // [max_seq / compress_ratio, idx_hd] f32
-    pub(crate) idx_scores: HipDevBuf,    // [max_seq / compress_ratio] f32
+    pub(crate) k_cache: HipDevBuf,       // [capacity, kv_heads, hd]
+    pub(crate) v_cache: HipDevBuf,       // [capacity, kv_heads, hd]
+    pub(crate) idx_k_raw: HipDevBuf,     // [capacity, idx_hd] f32
+    pub(crate) idx_k_pool: HipDevBuf,    // [capacity / compress_ratio, idx_hd] f32
+    pub(crate) idx_scores: HipDevBuf,    // [capacity / compress_ratio] f32
     pub(crate) sel_positions: HipDevBuf, // [M, budget + compress_ratio + 8] i32
     pub(crate) sel_lens: HipDevBuf,      // [M] i32
+    pub(crate) capacity: usize,
+    pub(crate) qsa_kv_f16: bool,
+    pub(crate) sel_rows: usize,
 }
 
 impl QsaLayerState {
     pub(crate) fn alloc(
         rt: &HipRuntime,
         cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
-        max_seq: usize,
+        capacity: usize,
         qsa_kv_f16: bool,
         sel_rows: usize,
     ) -> Result<Self, String> {
+        let capacity = capacity.max(64);
         let kv_out_dim = cfg.num_key_value_heads * cfg.head_dim;
-        let max_blocks = max_seq.div_ceil(cfg.indexer_compress_ratio.max(1));
+        let max_blocks = capacity.div_ceil(cfg.indexer_compress_ratio.max(1));
         let qsa_elem_bytes = if qsa_kv_f16 { 2 } else { 4 };
         let sel_lens = HipDevBuf::alloc(rt.api.clone(), sel_rows.max(1) * 4)?;
         sel_lens.zero()?;
         Ok(Self {
-            k_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
-            v_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
-            idx_k_raw: HipDevBuf::alloc(rt.api.clone(), max_seq * cfg.indexer_head_dim * 4)?,
+            k_cache: HipDevBuf::alloc(rt.api.clone(), capacity * kv_out_dim * qsa_elem_bytes)?,
+            v_cache: HipDevBuf::alloc(rt.api.clone(), capacity * kv_out_dim * qsa_elem_bytes)?,
+            idx_k_raw: HipDevBuf::alloc(rt.api.clone(), capacity * cfg.indexer_head_dim * 4)?,
             idx_k_pool: HipDevBuf::alloc(rt.api.clone(), max_blocks * cfg.indexer_head_dim * 4)?,
             idx_scores: HipDevBuf::alloc(rt.api.clone(), max_blocks * 4)?,
             sel_positions: HipDevBuf::alloc(
@@ -49,7 +53,90 @@ impl QsaLayerState {
                 sel_rows.max(1) * (cfg.indexer_budget + cfg.indexer_compress_ratio + 8) * 4,
             )?,
             sel_lens,
+            capacity,
+            qsa_kv_f16,
+            sel_rows: sel_rows.max(1),
         })
+    }
+
+    pub(crate) fn grow_to(
+        &mut self,
+        rt: &HipRuntime,
+        cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
+        needed_seq: usize,
+        max_seq: usize,
+        live_pos: usize,
+        stream: HipStream,
+    ) -> Result<bool, String> {
+        let needed = needed_seq.min(max_seq);
+        if needed <= self.capacity {
+            return Ok(false);
+        }
+        let mut new_cap = self.capacity.max(32768);
+        while new_cap < needed {
+            let next = new_cap.saturating_mul(2);
+            if next <= new_cap {
+                new_cap = needed;
+                break;
+            }
+            new_cap = next;
+        }
+        let new_cap = new_cap.min(max_seq.max(needed).next_multiple_of(4096)).max(needed);
+        let new_state = Self::alloc(rt, cfg, new_cap, self.qsa_kv_f16, self.sel_rows)?;
+        let live = live_pos.min(self.capacity);
+        if live > 0 {
+            let cr = cfg.indexer_compress_ratio.max(1);
+            let kv_out_dim = cfg.num_key_value_heads * cfg.head_dim;
+            let elem_bytes = if self.qsa_kv_f16 { 2 } else { 4 };
+            let copy_d2d = |dst: u64, src: u64, bytes: usize| -> Result<(), String> {
+                if bytes == 0 {
+                    return Ok(());
+                }
+                rt.api.check(
+                    unsafe {
+                        (rt.api.hip_memcpy_async)(
+                            dst as *mut c_void,
+                            src as *const c_void,
+                            bytes,
+                            barekrnl_amd::hip_ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    },
+                    "qsa grow_to D2D",
+                )
+            };
+            copy_d2d(new_state.k_cache.ptr, self.k_cache.ptr, live * kv_out_dim * elem_bytes)?;
+            copy_d2d(new_state.v_cache.ptr, self.v_cache.ptr, live * kv_out_dim * elem_bytes)?;
+            copy_d2d(
+                new_state.idx_k_raw.ptr,
+                self.idx_k_raw.ptr,
+                live * cfg.indexer_head_dim * 4,
+            )?;
+            let pool_blocks = live / cr;
+            copy_d2d(
+                new_state.idx_k_pool.ptr,
+                self.idx_k_pool.ptr,
+                pool_blocks * cfg.indexer_head_dim * 4,
+            )?;
+            // Wait for D2D copies to finish before dropping old buffers.
+            rt.sync_stream_fast()?;
+        }
+        *self = new_state;
+        Ok(true)
+    }
+
+    pub(crate) fn shrink_to(
+        &mut self,
+        rt: &HipRuntime,
+        cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
+        target_cap: usize,
+    ) -> Result<bool, String> {
+        if self.capacity <= target_cap.max(65536) {
+            return Ok(false);
+        }
+        rt.sync_stream_fast()?;
+        *self = Self::alloc(rt, cfg, target_cap, self.qsa_kv_f16, self.sel_rows)?;
+        Ok(true)
     }
 }
 
@@ -213,6 +300,7 @@ pub struct Qwen4Session {
     pub model_graph: barekrnl_core::graph::ModelGraph,
     pub adaptive: AdaptiveConfig,
     pub(crate) qsa_kv_f16: bool,
+    pub(crate) kv_init_cap: usize,
     pub max_seq: usize,
     pub pos: usize,
     pub token_history: Vec<u32>,
@@ -331,8 +419,6 @@ pub(crate) fn alloc_attn_states(
     let qk_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let v_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
     let qkv_dim = 2 * qk_dim + v_dim;
-    let kv_out_dim = cfg.num_key_value_heads * cfg.head_dim;
-    let qsa_elem_bytes = if qsa_kv_f16 { 2 } else { 4 };
     let mut attn_states = Vec::with_capacity(model.layers.len());
     for layer in &model.layers {
         match &layer.attn {
@@ -347,27 +433,8 @@ pub(crate) fn alloc_attn_states(
                 attn_states.push(AttnState::Gdn(GdnLayerState { conv_hist, state }));
             }
             Qwen4AttnWeights::Qsa { .. } => {
-                let k_cache = HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?;
-                let v_cache = HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?;
-                let idx_k_raw = HipDevBuf::alloc(rt.api.clone(), max_seq * cfg.indexer_head_dim * 4)?;
-                let max_blocks = max_seq.div_ceil(cfg.indexer_compress_ratio.max(1));
-                let idx_k_pool = HipDevBuf::alloc(rt.api.clone(), max_blocks * cfg.indexer_head_dim * 4)?;
-                let idx_scores = HipDevBuf::alloc(rt.api.clone(), max_blocks * 4)?;
-                let sel_positions = HipDevBuf::alloc(
-                    rt.api.clone(),
-                    16 * (cfg.indexer_budget + cfg.indexer_compress_ratio + 8) * 4,
-                )?;
-                let sel_lens = HipDevBuf::alloc(rt.api.clone(), 16 * 4)?;
-                sel_lens.zero()?;
-                attn_states.push(AttnState::Qsa(Box::new(QsaLayerState {
-                    k_cache,
-                    v_cache,
-                    idx_k_raw,
-                    idx_k_pool,
-                    idx_scores,
-                    sel_positions,
-                    sel_lens,
-                })));
+                let st = QsaLayerState::alloc(rt, cfg, max_seq, qsa_kv_f16, 16)?;
+                attn_states.push(AttnState::Qsa(Box::new(st)));
             }
         }
     }
@@ -420,7 +487,8 @@ impl Qwen4Session {
         let moe_inter = cfg.moe_intermediate_size;
         let top_k = cfg.num_experts_per_tok;
         let qsa_kv_f16 = std::env::var_os("BAREKRNL_QSA_KV_F32").is_none();
-        let attn_states = alloc_attn_states(&rt, &model, max_seq, qsa_kv_f16)?;
+        let kv_init_cap = max_seq.min(32768);
+        let attn_states = alloc_attn_states(&rt, &model, kv_init_cap, qsa_kv_f16)?;
 
         let ple_hist = HipDevBuf::alloc(rt.api.clone(), 9 * w_dim * 4)?;
         ple_hist.zero()?;
@@ -685,10 +753,11 @@ impl Qwen4Session {
             model_graph,
             adaptive,
             qsa_kv_f16,
+            kv_init_cap,
             max_seq,
             pos: 0,
-            token_history: Vec::with_capacity(max_seq),
-            resident_tokens: Vec::with_capacity(max_seq),
+            token_history: Vec::with_capacity(kv_init_cap),
+            resident_tokens: Vec::with_capacity(kv_init_cap),
             dense_graph_key,
             step_meta_uma: rt.alloc_mapped_uma_slab(256)?,
             ple_e_uma: rt.alloc_mapped_uma_slab(d * 4)?,
@@ -720,7 +789,7 @@ impl Qwen4Session {
             attn_out_buf,
             qsa_scores_scratch: HipDevBuf::alloc(
                 rt.api.clone(),
-                max_seq.div_ceil(cfg.indexer_compress_ratio.max(1)) * 4,
+                kv_init_cap.div_ceil(cfg.indexer_compress_ratio.max(1)) * 4,
             )?,
             exl3_xh_f16: HipDevBuf::alloc(rt.api.clone(), max_in * 2)?,
             batch4_xh_f16,
@@ -782,6 +851,82 @@ impl Qwen4Session {
         }
     }
 
+    pub(crate) fn ensure_kv_capacity(&mut self, needed_seq: usize) -> Result<(), String> {
+        if needed_seq > self.max_seq {
+            return Err(format!(
+                "requested seq {} exceeds max_seq {}",
+                needed_seq, self.max_seq
+            ));
+        }
+        let stream = self.rt.stream;
+        let cfg = &self.model.cfg;
+        let cr = cfg.indexer_compress_ratio.max(1);
+        let mut grew = false;
+        let mut max_cap = self.kv_init_cap;
+        for st in &mut self.attn_states {
+            if let AttnState::Qsa(q) = st {
+                if q.grow_to(&self.rt, cfg, needed_seq, self.max_seq, self.pos, stream)? {
+                    grew = true;
+                }
+                max_cap = max_cap.max(q.capacity);
+            }
+        }
+        if let Some(ref mut sp) = self.spec {
+            let mtp_pos = sp.mtp_pos;
+            if let Some(ref mut mq) = sp.mtp_qsa_state {
+                if mq.grow_to(&self.rt, cfg, needed_seq, self.max_seq, mtp_pos, stream)? {
+                    grew = true;
+                }
+                max_cap = max_cap.max(mq.capacity);
+            }
+            let need_spec_scores = crate::qwen4_spec::VERIFY_MAX_M * max_cap.div_ceil(cr) * 4;
+            if sp.qsa_scores_scratch.bytes < need_spec_scores {
+                self.rt.sync_stream_fast()?;
+                sp.qsa_scores_scratch = HipDevBuf::alloc(self.rt.api.clone(), need_spec_scores)?;
+                grew = true;
+            }
+        }
+        let need_sess_scores = max_cap.div_ceil(cr) * 4;
+        if self.qsa_scores_scratch.bytes < need_sess_scores {
+            self.rt.sync_stream_fast()?;
+            self.qsa_scores_scratch = HipDevBuf::alloc(self.rt.api.clone(), need_sess_scores)?;
+            grew = true;
+        }
+        if grew {
+            self.invalidate_spec_graphs();
+            if let Ok(mut cache) = self.rt.graphs.lock() {
+                cache.invalidate(self.dense_graph_key);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_scores_scratch_for_cap(&mut self, cap: usize) -> Result<(), String> {
+        let cr = self.model.cfg.indexer_compress_ratio.max(1);
+        let blocks = cap.div_ceil(cr);
+        let mut resized = false;
+        if self.qsa_scores_scratch.bytes < blocks * 4 {
+            self.rt.sync_stream_fast()?;
+            self.qsa_scores_scratch = HipDevBuf::alloc(self.rt.api.clone(), blocks * 4)?;
+            resized = true;
+        }
+        if let Some(ref mut sp) = self.spec {
+            let need_spec = crate::qwen4_spec::VERIFY_MAX_M * blocks * 4;
+            if sp.qsa_scores_scratch.bytes < need_spec {
+                self.rt.sync_stream_fast()?;
+                sp.qsa_scores_scratch = HipDevBuf::alloc(self.rt.api.clone(), need_spec)?;
+                resized = true;
+            }
+        }
+        if resized {
+            self.invalidate_spec_graphs();
+            if let Ok(mut cache) = self.rt.graphs.lock() {
+                cache.invalidate(self.dense_graph_key);
+            }
+        }
+        Ok(())
+    }
+
     pub fn reset_state(&mut self) -> Result<(), String> {
         let stream = self.rt.stream;
         self.rt.sync_stream_fast()?;
@@ -792,6 +937,41 @@ impl Qwen4Session {
         reset_attn_states_on(&self.attn_states, stream)?;
         if let Some(ref mut sp) = self.spec {
             sp.reset_caches_on(stream)?;
+        }
+        let target_cap = self.kv_init_cap;
+        let cfg = &self.model.cfg;
+        let mut shrank = false;
+        for st in &mut self.attn_states {
+            if let AttnState::Qsa(q) = st
+                && q.shrink_to(&self.rt, cfg, target_cap)?
+            {
+                shrank = true;
+            }
+        }
+        if let Some(ref mut sp) = self.spec
+            && let Some(ref mut mq) = sp.mtp_qsa_state
+            && mq.shrink_to(&self.rt, cfg, target_cap)?
+        {
+            shrank = true;
+        }
+        if shrank {
+            let cr = cfg.indexer_compress_ratio.max(1);
+            let blocks = target_cap.div_ceil(cr);
+            if self.qsa_scores_scratch.bytes > blocks.max(65536) * 4 {
+                self.qsa_scores_scratch = HipDevBuf::alloc(self.rt.api.clone(), blocks * 4)?;
+            }
+            if let Some(ref mut sp) = self.spec
+                && sp.qsa_scores_scratch.bytes > crate::qwen4_spec::VERIFY_MAX_M * blocks.max(65536) * 4
+            {
+                sp.qsa_scores_scratch = HipDevBuf::alloc(
+                    self.rt.api.clone(),
+                    crate::qwen4_spec::VERIFY_MAX_M * blocks * 4,
+                )?;
+            }
+            self.invalidate_spec_graphs();
+            if let Ok(mut cache) = self.rt.graphs.lock() {
+                cache.invalidate(self.dense_graph_key);
+            }
         }
         Ok(())
     }
@@ -2331,7 +2511,7 @@ impl Qwen4Session {
         let mut meta_ptr = self.step_meta_uma.dev_ptr();
         let cr = cfg.indexer_compress_ratio.max(1);
         let max_blocks = cfg.indexer_budget / cr;
-        let max_blocks_stride = self.max_seq.div_ceil(cr);
+        let max_blocks_stride = st.capacity.div_ceil(cr);
         let sel_stride = cfg.indexer_budget + cr + 8;
         let mut sel_lens_ptr = st.sel_lens.ptr;
         if full_attn != 0 && sel_len == 0 {
@@ -2599,6 +2779,7 @@ impl Qwen4Session {
         if pos >= self.max_seq {
             return Err(format!("pos {pos} >= max_seq {}", self.max_seq));
         }
+        self.ensure_kv_capacity(pos + 1)?;
         self.sync_spec_bank0_if_needed()?;
         self.token_history.push(token);
         self.resident_tokens.truncate(pos);

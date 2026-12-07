@@ -1038,28 +1038,13 @@ impl BatchedVerifyState {
             mtp_h_proj,
             mtp_front8_part,
         ) = if let Some(ref mtp) = model.mtp {
-            let max_seq = session.max_seq;
-            let max_blocks = max_seq.div_ceil(cfg.indexer_compress_ratio.max(1));
-            let qsa_elem_bytes = if session.qsa_kv_f16 { 2 } else { 4 };
-            let qst = QsaLayerState {
-                k_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
-                v_cache: HipDevBuf::alloc(rt.api.clone(), max_seq * kv_out_dim * qsa_elem_bytes)?,
-                idx_k_raw: HipDevBuf::alloc(rt.api.clone(), max_seq * cfg.indexer_head_dim * 4)?,
-                idx_k_pool: HipDevBuf::alloc(
-                    rt.api.clone(),
-                    max_blocks * cfg.indexer_head_dim * 4,
-                )?,
-                idx_scores: HipDevBuf::alloc(rt.api.clone(), max_blocks * 4)?,
-                sel_positions: HipDevBuf::alloc(
-                    rt.api.clone(),
-                    m * (cfg.indexer_budget + cfg.indexer_compress_ratio + 8) * 4,
-                )?,
-                sel_lens: {
-                    let b = HipDevBuf::alloc(rt.api.clone(), m * 4)?;
-                    b.zero()?;
-                    b
-                },
-            };
+            let qst = QsaLayerState::alloc(
+                rt,
+                cfg,
+                session.kv_init_cap,
+                session.qsa_kv_f16,
+                m,
+            )?;
             let (rin, rout) = match &mtp.layer.attn {
                 Qwen4AttnWeights::Qsa {
                     q_proj,
@@ -1346,7 +1331,7 @@ impl BatchedVerifyState {
             acc_len_uma,
             qsa_scores_scratch: HipDevBuf::alloc(
                 rt.api.clone(),
-                m * session.max_seq.div_ceil(cfg.indexer_compress_ratio.max(1)) * 4,
+                m * session.kv_init_cap.div_ceil(cfg.indexer_compress_ratio.max(1)) * 4,
             )?,
             qsa_split_scratch: HipDevBuf::alloc(
                 rt.api.clone(),
@@ -2091,7 +2076,7 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
     let mut slens_ptr = qsa_state.sel_lens.ptr;
     let mut gs_ptr = sp.qsa_scores_scratch.ptr;
     let mut max_b_budget = (cfg.indexer_budget / cr) as i32;
-    let mut max_b_stride = session.max_seq.div_ceil(cr.max(1)) as i32;
+    let mut max_b_stride = qsa_state.capacity.div_ceil(cr.max(1)) as i32;
     let mut sel_stride_i = (cfg.indexer_budget + cr + 8) as i32;
     let mut ao = sp.attn_out_m.ptr + (slot_row * n_q * hd * 4) as u64;
     let mut sl = 0i32;
@@ -3022,14 +3007,16 @@ impl Qwen4Session {
         let bucket = sp.h_m.ptr as usize;
         for m_toks in 1..=VERIFY_MAX_M {
             for flags in 0u8..32 {
-                cache.invalidate(GraphKey {
-                    batch_tokens: m_toks,
-                    proposal_kind: 0xB0 | flags,
-                    kv_seq_bucket: bucket,
-                });
+                for base_kind in [0xB0u8, 0xD0u8] {
+                    cache.invalidate(GraphKey {
+                        batch_tokens: m_toks,
+                        proposal_kind: base_kind | flags,
+                        kv_seq_bucket: bucket,
+                    });
+                }
             }
         }
-        for flags in 0u8..4 {
+        for flags in 0u8..16 {
             cache.invalidate(GraphKey {
                 batch_tokens: 1,
                 proposal_kind: 0xC0 | flags,
@@ -3155,6 +3142,7 @@ impl Qwen4Session {
                 self.max_seq
             ));
         }
+        self.ensure_kv_capacity(pos0 + m_toks)?;
 
         self.rt.sync_stream_fast()?;
         let will_use_fused_gdn = m_toks <= 8
@@ -5185,12 +5173,29 @@ impl Qwen4Session {
         tokens: &[u32],
         base_pos: usize,
     ) -> Result<(), String> {
-        let Some(ref mtp) = self.model.mtp else {
-            return Err("MTP weights not loaded".into());
-        };
         if tokens.is_empty() {
             return Ok(());
         }
+        if self.model.mtp.is_none() {
+            return Err("MTP weights not loaded".into());
+        }
+        if qsa_override.is_none() {
+            self.ensure_kv_capacity((base_pos + tokens.len()).min(self.max_seq))?;
+        }
+        let synced_prefix = if std::env::var_os("BAREKRNL_NO_MTP_PREFILL_SYNC").is_none() {
+            self.sync_mtp_prefill_chunk(qsa_override, h_src_ptr, tokens, base_pos)?
+        } else {
+            0
+        };
+        if synced_prefix >= tokens.len() {
+            return Ok(());
+        }
+        let h_src_ptr = h_src_ptr + (synced_prefix * self.model.cfg.hc_count * self.model.cfg.hidden_size * 4) as u64;
+        let tokens = &tokens[synced_prefix..];
+        let base_pos = base_pos + synced_prefix;
+        let Some(ref mtp) = self.model.mtp else {
+            return Err("MTP weights not loaded".into());
+        };
         let cfg = &self.model.cfg;
         let d = cfg.hidden_size;
         let s = cfg.hc_count;
@@ -5393,6 +5398,7 @@ impl Qwen4Session {
         if self.model.mtp.is_none() {
             return Err("MTP weights not loaded".into());
         }
+        self.ensure_kv_capacity((mtp_pos + 1).min(self.max_seq))?;
         let sp = self.spec.as_ref().unwrap();
         let cfg = &self.model.cfg;
         let stream = self.rt.stream;
@@ -5691,6 +5697,7 @@ impl Qwen4Session {
         eval_vocab: usize,
         eval_items: i32,
     ) -> Result<(u32, f32, u32), String> {
+        self.ensure_kv_capacity((self.pos + 1).min(self.max_seq))?;
         let Some(ref mtp) = self.model.mtp else {
             return Err("MTP weights not loaded".into());
         };
@@ -6111,6 +6118,8 @@ impl Qwen4Session {
                 margin_buckets: Vec::new(),
             });
         }
+        let need_seq = (self.pos + k_steps).min(self.max_seq);
+        self.ensure_kv_capacity(need_seq)?;
         let d = self.model.cfg.hidden_size;
         let s = self.model.cfg.hc_count;
         let vocab_size = self.model.cfg.vocab_size;
@@ -6540,6 +6549,8 @@ impl Qwen4Session {
         if self.model.mtp.is_none() || k_steps == 0 || self.pos == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
+        let need_seq = (self.pos + k_steps).min(self.max_seq);
+        self.ensure_kv_capacity(need_seq)?;
         if sampling.temperature <= 0.0 {
             let plan = self.mtp_draft_chain_tree(next_tok, k_steps, draft_cal)?;
             return Ok((plan.tokens, Vec::new()));

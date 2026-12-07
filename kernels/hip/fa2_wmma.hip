@@ -520,9 +520,9 @@ void qsa_indexer_topk_chunk_f32(
     }
 
     // Build group-representative unit query per idx head (`idx_heads <= 4, idx_hd <= 128`).
-    if (tid < idx_heads * idx_hd) {
-        const int h = tid / idx_hd;
-        const int d = tid % idx_hd;
+    for (int idx = tid; idx < idx_heads * idx_hd; idx += 256) {
+        const int h = idx / idx_hd;
+        const int d = idx % idx_hd;
         float acc = 0.0f;
         for (int r = 0; r < m_len; ++r) {
             acc += idx_q_m[(static_cast<size_t>(m0 + r) * idx_heads + h) * idx_hd + d];

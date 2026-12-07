@@ -47,12 +47,12 @@ impl SessionSlot {
         let ple_hist = HipDevBuf::alloc(sess.rt.api.clone(), ple_bytes)?;
         ple_hist.zero()?;
         let attn_states =
-            alloc_attn_states(&sess.rt, &sess.model, sess.max_seq, sess.qsa_kv_f16)?;
+            alloc_attn_states(&sess.rt, &sess.model, sess.kv_init_cap, sess.qsa_kv_f16)?;
         let (mtp_qsa_state, mtp_h_trunk_last) = if sess.model.mtp.is_some() {
             let qst = QsaLayerState::alloc(
                 &sess.rt,
                 cfg,
-                sess.max_seq,
+                sess.kv_init_cap,
                 sess.qsa_kv_f16,
                 VERIFY_MAX_M,
             )?;
@@ -93,6 +93,46 @@ impl SessionSlot {
         Ok(())
     }
 
+    pub(crate) fn ensure_kv_capacity(
+        &mut self,
+        rt: &barekrnl_amd::HipRuntime,
+        cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig,
+        max_seq: usize,
+        needed_seq: usize,
+    ) -> Result<usize, String> {
+        if needed_seq > max_seq {
+            return Err(format!(
+                "slot requested seq {needed_seq} exceeds max_seq {max_seq}"
+            ));
+        }
+        let mut max_cap = 0usize;
+        for st in &mut self.attn_states {
+            if let AttnState::Qsa(q) = st {
+                q.grow_to(rt, cfg, needed_seq, max_seq, self.pos, rt.stream)?;
+                max_cap = max_cap.max(q.capacity);
+            }
+        }
+        if let Some(ref mut mq) = self.mtp_qsa_state {
+            mq.grow_to(rt, cfg, needed_seq, max_seq, self.mtp_pos, rt.stream)?;
+            max_cap = max_cap.max(mq.capacity);
+        }
+        Ok(max_cap)
+    }
+
+    pub(crate) fn shrink_to_init(&mut self, sess: &Qwen4Session) -> Result<(), String> {
+        let target_cap = sess.kv_init_cap;
+        let cfg = &sess.model.cfg;
+        for st in &mut self.attn_states {
+            if let AttnState::Qsa(q) = st {
+                let _ = q.shrink_to(&sess.rt, cfg, target_cap)?;
+            }
+        }
+        if let Some(ref mut mq) = self.mtp_qsa_state {
+            let _ = mq.shrink_to(&sess.rt, cfg, target_cap)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn swap_with_session(&mut self, sess: &mut Qwen4Session) {
         std::mem::swap(&mut self.attn_states, &mut sess.attn_states);
         std::mem::swap(&mut self.ple_hist, &mut sess.ple_hist);
@@ -114,6 +154,21 @@ impl SessionSlot {
             sp.pending_gdn_n = 0;
             sp.mtp_pending_tokens.clear();
         }
+        let max_cap = sess
+            .attn_states
+            .iter()
+            .filter_map(|st| match st {
+                AttnState::Qsa(q) => Some(q.capacity),
+                _ => None,
+            })
+            .chain(
+                sess.spec
+                    .as_ref()
+                    .and_then(|sp| sp.mtp_qsa_state.as_ref().map(|q| q.capacity)),
+            )
+            .max()
+            .unwrap_or(sess.kv_init_cap);
+        let _ = sess.ensure_scores_scratch_for_cap(max_cap);
     }
 }
 
@@ -173,6 +228,24 @@ impl Qwen4Session {
             self.flush_pending_mtp_sync()?;
         }
         self.ensure_spec_state()?;
+        let mut max_cap = self.kv_init_cap;
+        for (slot, _tok) in slots.iter_mut().zip(last_tokens.iter()) {
+            let need = match slot.as_deref() {
+                Some(sl) => sl.pos + k_steps + 1,
+                None => self.pos + k_steps + 1,
+            }
+            .min(self.max_seq);
+            match slot {
+                Some(sl) => {
+                    let cap = sl.ensure_kv_capacity(&self.rt, &self.model.cfg, self.max_seq, need)?;
+                    max_cap = max_cap.max(cap);
+                }
+                None => {
+                    self.ensure_kv_capacity(need)?;
+                }
+            }
+        }
+        self.ensure_scores_scratch_for_cap(max_cap)?;
         let mtp = self.model.mtp.as_ref().unwrap();
         let sp = self.spec.as_ref().unwrap();
         let cfg = &self.model.cfg;
@@ -532,6 +605,23 @@ impl Qwen4Session {
         }
         self.model.wait_all_experts_ready()?;
         self.ensure_spec_state()?;
+        let mut max_cap = self.kv_init_cap;
+        for (slot, stoks) in slots.iter_mut().zip(slot_tokens.iter()) {
+            let need = match slot.as_deref() {
+                Some(sl) => sl.pos + stoks.len(),
+                None => self.pos + stoks.len(),
+            };
+            match slot {
+                Some(sl) => {
+                    let cap = sl.ensure_kv_capacity(&self.rt, &self.model.cfg, self.max_seq, need)?;
+                    max_cap = max_cap.max(cap);
+                }
+                None => {
+                    self.ensure_kv_capacity(need)?;
+                }
+            }
+        }
+        self.ensure_scores_scratch_for_cap(max_cap)?;
         let sp = self.spec.as_ref().unwrap();
         let cfg = &self.model.cfg;
         let d = cfg.hidden_size;
@@ -1492,6 +1582,7 @@ fn release_job_slot(
         reset_session = true;
     } else if let Some(mut s) = job.slot.take() {
         let _ = s.reset(session.rt.stream);
+        let _ = s.shrink_to_init(session);
         pool.push(s);
     }
     reset_session
@@ -1574,6 +1665,7 @@ fn ensure_idx_in_session(
         active[prev_idx].slot_in_session = false;
     } else {
         let _ = s.reset(session.rt.stream);
+        let _ = s.shrink_to_init(session);
         pool.push(s);
     }
     Ok(())
