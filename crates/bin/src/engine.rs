@@ -416,8 +416,14 @@ impl InferenceEngine {
         let fp8_uz = hip.as_ref().map(|h| h.isa.fp8_is_uz).unwrap_or(false);
         let loaded = load_model(model_path, &book, fp8_uz)?;
 
+        let mut gguf_chat_tmpl: Option<String> = None;
         let tokenizer = if model_path.is_file() {
             let gguf = barekrnl_core::formats::gguf::GgufFile::open(model_path)?;
+            gguf_chat_tmpl = gguf
+                .metadata
+                .get("tokenizer.chat_template")
+                .and_then(|v| v.as_str())
+                .map(String::from);
             Tokenizer::from_gguf(&gguf)?
         } else if model_path.join("tokenizer.json").exists() {
             Tokenizer::from_hf_tokenizer_json(&model_path.join("tokenizer.json"))?
@@ -428,7 +434,11 @@ impl InferenceEngine {
         let templates = if model_path.is_dir() {
             ChatTemplateEngine::from_model_dir(model_path)?
         } else {
-            ChatTemplateEngine::from_raw(None, String::new(), "<|im_end|>".into())?
+            ChatTemplateEngine::from_raw(
+                gguf_chat_tmpl.as_deref(),
+                "<|endoftext|>".into(),
+                "<|im_end|>".into(),
+            )?
         };
 
         let grammar_engine = if enable_grammar {
@@ -698,6 +708,328 @@ impl InferenceEngine {
         Ok((logits, taps))
     }
 
+    /// Batched forward over `tokens.len()` tokens sharing weight reads via `matvec_batch`.
+    /// When `prefill_single` is true, all tokens belong sequentially to `sessions[0]` (`pos .. pos + m`)
+    /// and only the final token's logits are computed when `need_last_logits_only` is true.
+    pub fn forward_batch_tokens(
+        &self,
+        m: &LoadedRuntimeModel,
+        tokens: &[u32],
+        sessions: &mut [&mut ModelKvSession],
+        prefill_single: bool,
+        need_last_logits_only: bool,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let m_toks = tokens.len();
+        if m_toks == 0 {
+            return Ok(Vec::new());
+        }
+        if !prefill_single && sessions.len() != m_toks {
+            return Err(format!(
+                "forward_batch_tokens cohort count {} != tokens {}",
+                sessions.len(),
+                m_toks
+            ));
+        }
+        if prefill_single && sessions.is_empty() {
+            return Err("forward_batch_tokens prefill requires 1 session".into());
+        }
+
+        let cfg = &m.loaded.plan.config;
+        let h = cfg.hidden_size;
+        let emb_w = m
+            .find_global("token_embd.weight", "model.embed_tokens.weight")
+            .ok_or("missing token embedding matrix")?;
+        let mut x_batch = vec![0.0f32; m_toks * h];
+        for (b, &tok) in tokens.iter().enumerate() {
+            let tok_idx = (tok as usize).min(emb_w.shape().0.saturating_sub(1));
+            emb_w.dequant_row(tok_idx, &mut x_batch[b * h..(b + 1) * h])?;
+        }
+
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let group_size = (cfg.num_attention_heads / cfg.num_key_value_heads.max(1)).max(1);
+        let base_pos = sessions[0].pos;
+
+        for (l_idx, lplan) in m.loaded.plan.layers.iter().enumerate() {
+            let norm1_w = m
+                .find_weight(l_idx, "attn_norm.weight", "input_layernorm.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} attn_norm"))?;
+            let mut w1 = vec![0.0f32; h];
+            norm1_w.dequant_row(0, &mut w1)?;
+            let mut xn_batch = vec![0.0f32; m_toks * h];
+            for b in 0..m_toks {
+                rms_norm_f32(
+                    &x_batch[b * h..(b + 1) * h],
+                    &w1,
+                    cfg.rms_norm_eps,
+                    lplan.norm_kind,
+                    &mut xn_batch[b * h..(b + 1) * h],
+                );
+            }
+
+            let wq = m
+                .find_weight(l_idx, "attn_q.weight", "self_attn.q_proj.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} wq"))?;
+            let wk = m
+                .find_weight(l_idx, "attn_k.weight", "self_attn.k_proj.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} wk"))?;
+            let wv = m
+                .find_weight(l_idx, "attn_v.weight", "self_attn.v_proj.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} wv"))?;
+            let wo = m
+                .find_weight(l_idx, "attn_output.weight", "self_attn.o_proj.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} wo"))?;
+
+            let q_rows = wq.shape().0;
+            let k_rows = wk.shape().0;
+            let v_rows = wv.shape().0;
+            let mut q_batch = vec![0.0f32; m_toks * q_rows];
+            let mut k_batch = vec![0.0f32; m_toks * k_rows];
+            let mut v_batch = vec![0.0f32; m_toks * v_rows];
+            m.matvec_batch(wq, &xn_batch, &mut q_batch, m_toks)?;
+            m.matvec_batch(wk, &xn_batch, &mut k_batch, m_toks)?;
+            m.matvec_batch(wv, &xn_batch, &mut v_batch, m_toks)?;
+
+            let q_norm_w = if lplan.qk_norm {
+                if let Some(qn_w) = m.find_weight(l_idx, "attn_q_norm.weight", "self_attn.q_norm.weight") {
+                    let mut nw = vec![0.0f32; cfg.head_dim];
+                    qn_w.dequant_row(0, &mut nw)?;
+                    Some(nw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let k_norm_w = if lplan.qk_norm {
+                if let Some(kn_w) = m.find_weight(l_idx, "attn_k_norm.weight", "self_attn.k_norm.weight") {
+                    let mut nw = vec![0.0f32; cfg.head_dim];
+                    kn_w.dequant_row(0, &mut nw)?;
+                    Some(nw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let o_in_cols = wo.shape().1;
+            let mut attn_batch = vec![0.0f32; m_toks * o_in_cols];
+            for b in 0..m_toks {
+                let q = &mut q_batch[b * q_rows..(b + 1) * q_rows];
+                let k = &mut k_batch[b * k_rows..(b + 1) * k_rows];
+                let v = &v_batch[b * v_rows..(b + 1) * v_rows];
+
+                if let Some(ref nw) = q_norm_w {
+                    for head in 0..cfg.num_attention_heads {
+                        let hs = &mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                        let tmp = hs.to_vec();
+                        rms_norm_f32(&tmp, nw, cfg.rms_norm_eps, lplan.norm_kind, hs);
+                    }
+                }
+                if let Some(ref nw) = k_norm_w {
+                    for head in 0..cfg.num_key_value_heads {
+                        let hs = &mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                        let tmp = hs.to_vec();
+                        rms_norm_f32(&tmp, nw, cfg.rms_norm_eps, lplan.norm_kind, hs);
+                    }
+                }
+
+                let sess = if prefill_single { &mut *sessions[0] } else { &mut *sessions[b] };
+                let pos_b = if prefill_single { base_pos + b } else { sess.pos };
+                for head in 0..cfg.num_attention_heads {
+                    apply_rope_f32(&mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim], pos_b, &lplan.rope);
+                }
+                for head in 0..cfg.num_key_value_heads {
+                    apply_rope_f32(&mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim], pos_b, &lplan.rope);
+                }
+
+                sess.kv_layers[l_idx].0.push(k.to_vec());
+                sess.kv_layers[l_idx].1.push(v.to_vec());
+
+                let total_len = sess.kv_layers[l_idx].0.len();
+                let min_t = match lplan.mixer {
+                    LayerMixerKind::SlidingGqa { window } => total_len.saturating_sub(window),
+                    _ => 0,
+                };
+                let mask: Vec<bool> = (0..total_len).map(|t| t >= min_t).collect();
+                let a_slice = &mut attn_batch[b * o_in_cols..b * o_in_cols + q_dim.min(q_rows).min(o_in_cols)];
+                for head in 0..cfg.num_attention_heads {
+                    let kvh = head / group_size;
+                    let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                    let ks: Vec<&[f32]> = sess.kv_layers[l_idx]
+                        .0
+                        .iter()
+                        .map(|row| &row[kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim])
+                        .collect();
+                    let vs: Vec<&[f32]> = sess.kv_layers[l_idx]
+                        .1
+                        .iter()
+                        .map(|row| &row[kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim])
+                        .collect();
+                    attention_query_f32(
+                        qh,
+                        &ks,
+                        &vs,
+                        &mask,
+                        lplan.attn_softcap,
+                        None,
+                        &mut a_slice[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                    );
+                }
+            }
+
+            let mut o_batch = vec![0.0f32; m_toks * h];
+            m.matvec_batch(wo, &attn_batch, &mut o_batch, m_toks)?;
+            for i in 0..(m_toks * h) {
+                x_batch[i] += o_batch[i];
+            }
+
+            let norm2_w = m
+                .find_weight(l_idx, "ffn_norm.weight", "post_attention_layernorm.weight")
+                .ok_or_else(|| format!("missing layer {l_idx} ffn_norm"))?;
+            let mut w2 = vec![0.0f32; h];
+            norm2_w.dequant_row(0, &mut w2)?;
+            let mut xn2_batch = vec![0.0f32; m_toks * h];
+            for b in 0..m_toks {
+                rms_norm_f32(
+                    &x_batch[b * h..(b + 1) * h],
+                    &w2,
+                    cfg.rms_norm_eps,
+                    lplan.norm_kind,
+                    &mut xn2_batch[b * h..(b + 1) * h],
+                );
+            }
+
+            let act = match &lplan.ffn {
+                FfnKind::Dense { act, .. } => *act,
+                FfnKind::Moe { .. } => FfnActivation::SwiGlu,
+            };
+            if let (Some(wg), Some(wu), Some(wd)) = (
+                m.find_weight(l_idx, "ffn_gate.weight", "mlp.gate_proj.weight"),
+                m.find_weight(l_idx, "ffn_up.weight", "mlp.up_proj.weight"),
+                m.find_weight(l_idx, "ffn_down.weight", "mlp.down_proj.weight"),
+            ) {
+                let inter = wg.shape().0;
+                let mut g_batch = vec![0.0f32; m_toks * inter];
+                let mut u_batch = vec![0.0f32; m_toks * inter];
+                let mut mid_batch = vec![0.0f32; m_toks * inter];
+                let mut ffn_batch = vec![0.0f32; m_toks * h];
+                m.matvec_batch(wg, &xn2_batch, &mut g_batch, m_toks)?;
+                m.matvec_batch(wu, &xn2_batch, &mut u_batch, m_toks)?;
+                for b in 0..m_toks {
+                    ffn_act_mul_f32(
+                        &g_batch[b * inter..(b + 1) * inter],
+                        &u_batch[b * inter..(b + 1) * inter],
+                        act,
+                        &mut mid_batch[b * inter..(b + 1) * inter],
+                    );
+                }
+                m.matvec_batch(wd, &mid_batch, &mut ffn_batch, m_toks)?;
+                for i in 0..(m_toks * h) {
+                    x_batch[i] += ffn_batch[i];
+                }
+            }
+        }
+
+        if prefill_single {
+            sessions[0].pos += m_toks;
+        } else {
+            for sess in sessions.iter_mut() {
+                sess.pos += 1;
+            }
+        }
+
+        let out_norm = m
+            .find_global("output_norm.weight", "model.norm.weight")
+            .ok_or("missing output_norm.weight")?;
+        let mut ow = vec![0.0f32; h];
+        out_norm.dequant_row(0, &mut ow)?;
+        let lm_head = m
+            .find_global("output.weight", "lm_head.weight")
+            .unwrap_or(emb_w);
+        let vocab = lm_head.shape().0;
+
+        if need_last_logits_only {
+            let mut x_final = vec![0.0f32; h];
+            let last_b = m_toks - 1;
+            rms_norm_f32(
+                &x_batch[last_b * h..(last_b + 1) * h],
+                &ow,
+                cfg.rms_norm_eps,
+                barekrnl_core::ir::NormKind::RmsNorm,
+                &mut x_final,
+            );
+            let mut logits = vec![0.0f32; vocab];
+            m.matvec_linear(lm_head, &x_final, &mut logits)?;
+            if let Some(cap) = m.loaded.plan.final_softcap {
+                for l in &mut logits {
+                    *l = cap * (*l / cap).tanh();
+                }
+            }
+            return Ok(vec![logits]);
+        }
+
+        let mut x_final_batch = vec![0.0f32; m_toks * h];
+        for b in 0..m_toks {
+            rms_norm_f32(
+                &x_batch[b * h..(b + 1) * h],
+                &ow,
+                cfg.rms_norm_eps,
+                barekrnl_core::ir::NormKind::RmsNorm,
+                &mut x_final_batch[b * h..(b + 1) * h],
+            );
+        }
+        let mut logits_flat = vec![0.0f32; m_toks * vocab];
+        m.matvec_batch(lm_head, &x_final_batch, &mut logits_flat, m_toks)?;
+        let mut out = Vec::with_capacity(m_toks);
+        for b in 0..m_toks {
+            let mut row = logits_flat[b * vocab..(b + 1) * vocab].to_vec();
+            if let Some(cap) = m.loaded.plan.final_softcap {
+                for l in &mut row {
+                    *l = cap * (*l / cap).tanh();
+                }
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Batched prompt prefill chunk (`<= 8` tokens/step) for GGUF/SafeTensors models.
+    pub fn forward_prefill_chunk(
+        &self,
+        m: &LoadedRuntimeModel,
+        sess: &mut ModelKvSession,
+        chunk: &[u32],
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let mut sref = [sess];
+        let mut out = Vec::new();
+        for (ci, sub) in chunk.chunks(8).enumerate() {
+            let is_last = (ci + 1) * 8 >= chunk.len();
+            let mut res = self.forward_batch_tokens(
+                m,
+                sub,
+                &mut sref,
+                true,
+                true,
+            )?;
+            if is_last && need_last_logits {
+                out = res.pop().unwrap_or_default();
+            }
+        }
+        Ok(if need_last_logits { Some(out) } else { None })
+    }
+
+    /// True multi-session batched decode across up to 8 concurrent `ModelKvSession`s.
+    pub fn forward_batch_decode(
+        &self,
+        m: &LoadedRuntimeModel,
+        sessions: &mut [&mut ModelKvSession],
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.forward_batch_tokens(m, tokens, sessions, false, false)
+    }
+
     pub fn generate(
         &self,
         req: &GenerationRequest,
@@ -733,17 +1065,23 @@ impl InferenceEngine {
         let mut last_logits = Vec::new();
         let mut last_taps = Vec::new();
 
-        // Prefill prompt tokens
-        for (pos, &tok) in req.prompt_tokens.iter().enumerate() {
-            let stats_opt = if req.dump_layer_stats && pos + 1 == req.prompt_tokens.len() {
-                Some(&mut layer_stats)
-            } else {
-                None
-            };
-            let (l, t) = self.forward_token_loaded(&m, tok, pos, &mut sess, stats_opt)?;
-            last_logits = l;
-            last_taps = t;
-            sess.pos = pos + 1;
+        // Prefill prompt tokens (batched `<= 8` per pass when layer telemetry is off)
+        if !req.dump_layer_stats && req.prompt_tokens.len() >= 2 {
+            last_logits = self
+                .forward_prefill_chunk(&m, &mut sess, &req.prompt_tokens, true)?
+                .unwrap_or_default();
+        } else {
+            for (pos, &tok) in req.prompt_tokens.iter().enumerate() {
+                let stats_opt = if req.dump_layer_stats && pos + 1 == req.prompt_tokens.len() {
+                    Some(&mut layer_stats)
+                } else {
+                    None
+                };
+                let (l, t) = self.forward_token_loaded(&m, tok, pos, &mut sess, stats_opt)?;
+                last_logits = l;
+                last_taps = t;
+                sess.pos = pos + 1;
+            }
         }
         let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -836,6 +1174,11 @@ impl InferenceEngine {
                         if generated.len() >= max_new {
                             break;
                         }
+                        if cfg.eos_token_ids.contains(&tok) || m.tokenizer.eos_ids.contains(&tok) {
+                            finish_reason = "stop".into();
+                            cancelled = true;
+                            break;
+                        }
                         if let Some(ref mut gs) = grammar_sess {
                             let _ = gs.commit_token(tok);
                         }
@@ -848,11 +1191,6 @@ impl InferenceEngine {
                         history.push(tok);
                         let keep_going = on_token(&gt);
                         generated.push(gt);
-                        if cfg.eos_token_ids.contains(&tok) {
-                            finish_reason = "stop".into();
-                            cancelled = true;
-                            break;
-                        }
                         if !keep_going {
                             finish_reason = "cancelled".into();
                             cancelled = true;
@@ -861,6 +1199,10 @@ impl InferenceEngine {
                     }
                     if !cancelled && generated.len() < max_new {
                         let b = acc.bonus_token;
+                        if cfg.eos_token_ids.contains(&b) || m.tokenizer.eos_ids.contains(&b) {
+                            finish_reason = "stop".into();
+                            break;
+                        }
                         if let Some(ref mut gs) = grammar_sess {
                             let _ = gs.commit_token(b);
                         }
@@ -873,10 +1215,6 @@ impl InferenceEngine {
                         history.push(b);
                         let keep_going = on_token(&gt);
                         generated.push(gt);
-                        if cfg.eos_token_ids.contains(&b) {
-                            finish_reason = "stop".into();
-                            break;
-                        }
                         if !keep_going {
                             finish_reason = "cancelled".into();
                             break;
@@ -903,6 +1241,10 @@ impl InferenceEngine {
                 top_lp_n,
             );
             let tok = samp.token_id;
+            if cfg.eos_token_ids.contains(&tok) || m.tokenizer.eos_ids.contains(&tok) {
+                finish_reason = "stop".into();
+                break;
+            }
             if let Some(ref mut gs) = grammar_sess {
                 let _ = gs.commit_token(tok);
             }
@@ -915,10 +1257,6 @@ impl InferenceEngine {
             history.push(tok);
             let keep_going = on_token(&gt);
             generated.push(gt);
-            if cfg.eos_token_ids.contains(&tok) {
-                finish_reason = "stop".into();
-                break;
-            }
             if !keep_going {
                 finish_reason = "cancelled".into();
                 break;

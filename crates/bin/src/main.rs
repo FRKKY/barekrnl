@@ -567,16 +567,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_batched_tokens,
             adaptive,
         } => {
+            let is_strata = !no_hip && barekrnl_core::formats::strata::is_strata_pack(&model);
             let is_qwen4 = !no_hip
+                && !is_strata
                 && model.is_dir()
                 && model.join("config.json").exists()
                 && std::fs::read_to_string(model.join("config.json"))
                     .map(|s| s.contains("qwen4") || s.contains("Qwen4"))
                     .unwrap_or(false);
-            let app = if is_qwen4 {
+            let app = if is_strata {
+                let rt = HipRuntime::init(None)?;
+                let gpu_arch = rt.isa.gcn_arch_name.clone();
+                let e0 = std::sync::Arc::new(barekrnl::edge0_runner::Edge0Model::load(rt, &model)?);
+                let tok_dir = e0.pack.tokenizer_dir.clone();
+                let tok = std::sync::Arc::new(if tok_dir.join("vocab.json").exists() {
+                    barekrnl_decode::Tokenizer::from_gpt2_dir(&tok_dir)?
+                } else {
+                    barekrnl_decode::Tokenizer::from_hf_tokenizer_json(&tok_dir.join("tokenizer.json"))?
+                });
+                let templates = std::sync::Arc::new(barekrnl_decode::ChatTemplateEngine::from_model_dir(&tok_dir)?);
+                let max_ctx = std::env::var("BAREKRNL_MAX_CONTEXT")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(if max_num_seqs <= 1 { 8192 } else { 4096 })
+                    .min(e0.cfg.max_position_embeddings);
+                let sess = barekrnl::edge0_runner::Edge0Session::new(e0.clone(), max_ctx)?;
+                let mid = model_id.unwrap_or_else(|| {
+                    if !e0.pack.meta.model_name.is_empty() {
+                        e0.pack.meta.model_name.clone()
+                    } else {
+                        model.file_name().and_then(|n| n.to_str()).unwrap_or("edge0").to_string()
+                    }
+                });
+                let cohort = CohortScheduler::spawn_edge0(sess, tok.clone(), max_num_seqs.clamp(1, 8));
+                build_qwen4_router(Qwen4AppState {
+                    model_id: mid,
+                    tokenizer: tok,
+                    templates,
+                    cohort,
+                    api_key,
+                    max_context: max_ctx,
+                    gpu_arch,
+                })
+            } else if is_qwen4 {
                 let rt = HipRuntime::init(None)?;
                 let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive || !strict);
-                let load_mtp = spec.as_deref().is_some_and(|s| s == "auto" || s == "mtp");
+                let load_mtp = spec.as_deref().is_none_or(|s| s == "auto" || s == "mtp");
                 let q4 = std::sync::Arc::new(barekrnl_amd::qwen4_model::Qwen4GpuModel::load_with_options(
                     &model,
                     rt.clone(),

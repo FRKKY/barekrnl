@@ -277,3 +277,123 @@ impl PleNgramTable {
         self.gather_token_no_advise_impl(u0, u1, u2, None, out_f16)
     }
 }
+
+#[inline]
+pub fn decode_fp8_e4m3fn(b: u8) -> f32 {
+    if (b & 0x7F) == 0 || (b & 0x7F) == 0x7F {
+        return 0.0;
+    }
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0xF) as i32;
+    let man = (b & 0x7) as f32;
+    if exp == 0 {
+        sign * (man / 8.0) * 2.0f32.powi(-6)
+    } else {
+        sign * (1.0 + man / 8.0) * 2.0f32.powi(exp - 7)
+    }
+}
+
+/// Zero-copy mmap reader for FP8 E4M3FN GGUF PLE table (`ple-fp8.gguf` in Edge0 Strata v3 packs).
+pub struct PleFp8GgufTable {
+    mmap: Mmap,
+    data_offset: usize,
+    rows: usize,
+    head_dim: usize,
+    num_heads: usize,
+    scale: f32,
+    head_offsets: Vec<u64>,
+    head_vocab_sizes: Vec<u64>,
+    multipliers: [u64; 3],
+}
+
+impl PleFp8GgufTable {
+    pub fn open(ple_gguf_path: &Path, skeleton: &crate::formats::gguf::GgufFile) -> Result<Self, String> {
+        let ple_gguf = crate::formats::gguf::GgufFile::open(ple_gguf_path)?;
+        let scale = ple_gguf
+            .metadata
+            .get("strata.ple.scale")
+            .and_then(|v| v.as_f32())
+            .unwrap_or(1.0);
+        let tensor = ple_gguf
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .ok_or("missing per_layer_token_embd.weight in ple-fp8.gguf")?;
+        let head_dim = *tensor.dims.first().ok_or("PLE missing head_dim")?;
+        let rows = tensor.dims.get(1).copied().unwrap_or(1);
+        let read_u64_arr = |k: &str| -> Result<Vec<u64>, String> {
+            match skeleton.metadata.get(k) {
+                Some(crate::formats::gguf::GgufValue::Array(arr)) => arr
+                    .iter()
+                    .map(|v| v.as_usize().map(|u| u as u64).ok_or_else(|| format!("non-int in {k}")))
+                    .collect(),
+                _ => Err(format!("missing array metadata {k}")),
+            }
+        };
+        let head_offsets = read_u64_arr("qwen4exp.ple.head_offsets")?;
+        let head_vocab_sizes = read_u64_arr("qwen4exp.ple.head_vocab_sizes")?;
+        let mult_v = read_u64_arr("qwen4exp.ple.layer_multipliers")?;
+        if mult_v.len() < 3 {
+            return Err("qwen4exp.ple.layer_multipliers len < 3".into());
+        }
+        let num_heads = head_offsets.len().min(head_vocab_sizes.len());
+        let f = File::open(ple_gguf_path).map_err(|e| format!("open {}: {e}", ple_gguf_path.display()))?;
+        let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", ple_gguf_path.display()))?;
+        let needed = (tensor.data_offset as usize) + rows.saturating_mul(head_dim);
+        if mmap.len() < needed {
+            return Err(format!("ple-fp8.gguf truncated: {} < {needed}", mmap.len()));
+        }
+        Ok(Self {
+            mmap,
+            data_offset: tensor.data_offset as usize,
+            rows,
+            head_dim,
+            num_heads,
+            scale,
+            head_offsets,
+            head_vocab_sizes,
+            multipliers: [mult_v[0], mult_v[1], mult_v[2]],
+        })
+    }
+
+    pub fn embed_dim(&self) -> usize {
+        self.num_heads * self.head_dim
+    }
+
+    pub fn gather_token(&self, u0: u32, u1: u32, u2: u32, out: &mut [f32]) -> Result<(), String> {
+        let expected = self.embed_dim();
+        if out.len() < expected {
+            return Err(format!("PLE FP8 out len {} < {expected}", out.len()));
+        }
+        let m = self.multipliers;
+        let hash2 = (u0 as u64).wrapping_mul(m[0]) ^ (u1 as u64).wrapping_mul(m[1]);
+        let hash3 = hash2 ^ (u2 as u64).wrapping_mul(m[2]);
+        for h in 0..self.num_heads {
+            let vocab = self.head_vocab_sizes[h];
+            let offset = self.head_offsets[h];
+            let hash = if h < self.num_heads / 2 { hash2 } else { hash3 };
+            let row = ((hash % vocab) + offset) as usize;
+            if row >= self.rows {
+                return Err(format!("PLE FP8 row {row} >= {}", self.rows));
+            }
+            let src = &self.mmap[self.data_offset + row * self.head_dim..self.data_offset + (row + 1) * self.head_dim];
+            let dst = &mut out[h * self.head_dim..(h + 1) * self.head_dim];
+            for (d, &b) in src.iter().enumerate() {
+                dst[d] = decode_fp8_e4m3fn(b) * self.scale;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_fp8_e4m3fn() {
+        assert_eq!(decode_fp8_e4m3fn(0x00), 0.0);
+        assert_eq!(decode_fp8_e4m3fn(0x7F), 0.0);
+        assert!((decode_fp8_e4m3fn(0x38) - 1.0).abs() < 1e-6);
+        assert!((decode_fp8_e4m3fn(0xC0) - (-2.0)).abs() < 1e-6);
+    }
+}

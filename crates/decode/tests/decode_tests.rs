@@ -257,3 +257,31 @@ fn test_stream_parser_start_in_thinking_and_qwen_xml_tool_calls() {
     assert!(deltas.contains(&StreamDelta::ToolCallEnd { index: 0 }));
     assert!(deltas.contains(&StreamDelta::ToolCallEnd { index: 1 }));
 }
+
+#[test]
+fn test_gpt2_dir_tokenizer_roundtrip() {
+    let dir = std::env::temp_dir().join(format!("barekrnl_gpt2_tok_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("vocab.json"),
+        r#"{"a":0,"b":1,"c":2,"ab":3,"Ġ":4,"<|im_start|>":5,"<|im_end|>":6}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("merges.txt"), "#version: 0.2\na b\n").unwrap();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        r#"{"model":"gpt2","vocab_size":7,"special_ids":{"tokenizer.ggml.eos_token_id":6,"tokenizer.ggml.bos_token_id":5}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("token_type.json"), r#"[1,1,1,1,1,3,3]"#).unwrap();
+
+    let tok = Tokenizer::from_gpt2_dir(&dir).expect("from_gpt2_dir");
+    assert_eq!(tok.vocab_size(), 7);
+    assert_eq!(tok.bos_id, Some(5));
+    assert!(tok.eos_ids.contains(&6));
+    let ids = tok.encode("<|im_start|>abc<|im_end|>", false);
+    assert_eq!(ids, vec![5, 3, 2, 6]);
+    assert_eq!(tok.decode(&ids), "<|im_start|>abc<|im_end|>");
+    let _ = std::fs::remove_dir_all(&dir);
+}

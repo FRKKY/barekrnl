@@ -3,6 +3,7 @@ pub mod gguf;
 pub mod ple;
 pub mod repack;
 pub mod safetensors;
+pub mod strata;
 
 use crate::formats::exl3::load_exl3_metadata;
 use crate::formats::gguf::GgufFile;
@@ -21,6 +22,7 @@ pub enum ModelFormatKind {
     Gguf,
     SafeTensors,
     Exl3,
+    Nvfp4,
 }
 
 pub struct LoadedModel {

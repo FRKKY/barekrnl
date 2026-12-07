@@ -6736,6 +6736,7 @@ void exl3_wmma_moe_down_192_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -10253,6 +10254,7 @@ void exl3_wmma_moe_gate_192_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -10493,6 +10495,7 @@ void exl3_wmma_moe_up_swiglu_192_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -11410,6 +11413,7 @@ void exl3_wmma_moe_pair_192_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -11771,6 +11775,7 @@ void exl3_wmma_moe_gate_192_nb_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -11866,6 +11871,7 @@ void exl3_wmma_moe_up_swiglu_192_nb_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;
@@ -11978,6 +11984,7 @@ void exl3_wmma_moe_down_192_nb_k4_k(
     const int tile_idx = tile_start + static_cast<int>(blockIdx.y);
     if (tile_idx >= num_work_tiles[0]) return;
     const MoeWorkTile wt = work_tiles[tile_idx];
+    if (wt.expert_id < 0) return;
     const int io_start = local_io ? (static_cast<int>(blockIdx.y) * 192) : wt.start;
     const int n_blk0 = static_cast<int>(blockIdx.x) * 8;
     const int n_col0 = n_blk0 * 16;

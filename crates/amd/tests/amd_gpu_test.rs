@@ -1539,6 +1539,99 @@ fn test_phase3_nvfp4_bpsp_router_q8_and_hc_q4_parity() {
     assert!(nv_err < 1e-4, "NVFP4 BPSP exact mismatch: {nv_err}");
     assert!(gpu_ph.iter().all(|v| v.is_finite()));
 
+    // 1b. Batched NVFP4 BPSP GEMM parity (`M=4` and `M=8`)
+    for m_batch in [4usize, 8usize] {
+        let mut x_batch = Vec::with_capacity(m_batch * cols);
+        let mut cpu_batch = vec![0.0f32; m_batch * rows];
+        for m in 0..m_batch {
+            for c in 0..cols {
+                x_batch.push((((c + m * 7) % 23) as f32 - 11.0) * 0.03);
+            }
+            for r in 0..rows {
+                let mut acc = 0.0f32;
+                for c in 0..cols {
+                    let b = src_u4[r * (cols / 2) + (c / 2)];
+                    let nib = if c % 2 == 0 { b & 0xF } else { b >> 4 };
+                    let sc = fp8_e4m3_to_f32(scales_e4m3[r * (cols / 16) + (c / 16)]);
+                    acc += lut_e2m1[nib as usize] * sc * x_batch[m * cols + c];
+                }
+                cpu_batch[m * rows + r] = acc;
+            }
+        }
+        let xb_d = HipDevBuf::alloc(rt.api.clone(), x_batch.len() * 4).unwrap();
+        let yb_d = HipDevBuf::alloc(rt.api.clone(), m_batch * rows * 4).unwrap();
+        xb_d.upload(to_bytes(&x_batch)).unwrap();
+        rt.launch_nvfp4_bpsp_gemm_m(
+            ph_d.ptr,
+            pl_d.ptr,
+            sc_d.ptr,
+            xb_d.ptr,
+            yb_d.ptr,
+            rows as i32,
+            cols as i32,
+            true,
+            m_batch as i32,
+            st,
+        )
+        .unwrap();
+        rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+        let mut gpu_batch = vec![0.0f32; m_batch * rows];
+        yb_d.download(to_bytes_mut(&mut gpu_batch)).unwrap();
+        let m_err = gpu_batch
+            .iter()
+            .zip(&cpu_batch)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("NVFP4 BPSP gemm_m M={m_batch} max_abs_err={m_err:.6e}");
+        assert!(m_err < 1e-4, "NVFP4 gemm_m M={m_batch} mismatch: {m_err}");
+    }
+
+    // 1c. GGML block_nvfp4 (`type=40`, 36B / 64 weights) parity vs CPU reference
+    {
+        let g_rows = 64usize;
+        let g_cols = 256usize;
+        let nb = g_cols / 64;
+        let mut raw_ggml = vec![0u8; g_rows * nb * 36];
+        for (i, b) in raw_ggml.iter_mut().enumerate() {
+            let blk_off = i % 36;
+            *b = if blk_off < 4 {
+                0x30u8 + ((i * 3) % 16) as u8
+            } else {
+                ((i * 29 + 7) & 0xFF) as u8
+            };
+        }
+        let tensor_scale = 0.75f32;
+        let x_g: Vec<f32> = (0..2 * g_cols).map(|i| (((i % 19) as f32) - 9.0) * 0.05).collect();
+        let mut cpu_g = vec![0.0f32; 2 * g_rows];
+        for m in 0..2 {
+            for r in 0..g_rows {
+                let mut acc = 0.0f32;
+                let mut deq = [0.0f32; 64];
+                for b in 0..nb {
+                    let off = (r * nb + b) * 36;
+                    let blk: &[u8; 36] = raw_ggml[off..off + 36].try_into().unwrap();
+                    barekrnl_core::formats::strata::dequantize_ggml_nvfp4_block(blk, &mut deq, tensor_scale);
+                    for j in 0..64 {
+                        acc += deq[j] * x_g[m * g_cols + b * 64 + j];
+                    }
+                }
+                cpu_g[m * g_rows + r] = acc;
+            }
+        }
+        let wg_d = HipDevBuf::alloc(rt.api.clone(), raw_ggml.len()).unwrap();
+        let xg_d = HipDevBuf::alloc(rt.api.clone(), x_g.len() * 4).unwrap();
+        let yg_d = HipDevBuf::alloc(rt.api.clone(), cpu_g.len() * 4).unwrap();
+        wg_d.upload(&raw_ggml).unwrap();
+        xg_d.upload(to_bytes(&x_g)).unwrap();
+        rt.launch_ggml_nvfp4_gemv_m(wg_d.ptr, xg_d.ptr, yg_d.ptr, tensor_scale, g_rows as i32, g_cols as i32, 2, st).unwrap();
+        rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+        let mut gpu_g = vec![0.0f32; cpu_g.len()];
+        yg_d.download(to_bytes_mut(&mut gpu_g)).unwrap();
+        let err_g = gpu_g.iter().zip(&cpu_g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("GGML NVFP4 gemv_m M=2 max_abs_err={err_g:.6e}");
+        assert!(err_g < 1e-4, "GGML NVFP4 gemv_m mismatch: {err_g}");
+    }
+
     // 2. Q8_64 signed router parity (`quantize_f16_to_q8_64_i8_k` + `gemv_q8_64_part_f32`)
     let r_rows = 513usize;
     let r_f16: Vec<u16> = (0..r_rows * cols).map(|i| f16::from_f32((((i * 41) % 37) as f32 - 18.0) * 0.02).to_bits()).collect();
@@ -5199,4 +5292,474 @@ fn test_phase2_tile_loaders_parity() {
         println!("test_phase2_tile_loaders_parity: OK (qsa_split_err={max_qsa_err:.2e})");
     }
 }
+
+#[test]
+fn test_exl3_ring_flow_m_multi_item_and_hc_mid_up_parity() {
+    if !Path::new("/dev/kfd").exists() {
+        return;
+    }
+    let hsaco_dir = if Path::new("build/hsaco").exists() {
+        Path::new("build/hsaco")
+    } else {
+        Path::new("../../build/hsaco")
+    };
+    let rt = HipRuntime::init(Some(hsaco_dir)).expect("init");
+    let st = rt.stream;
+    let to_bytes = |s: &[f32]| unsafe {
+        std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s))
+    };
+    let to_bytes_mut = |s: &mut [f32]| unsafe {
+        std::slice::from_raw_parts_mut(s.as_mut_ptr() as *mut u8, std::mem::size_of_val(s))
+    };
+
+    // 1. Multi-item batched EXL3 ring_flow_m (M=4 and M=8 with grid_x < n_items)
+    let shapes = [(2560usize, 4096usize, 8usize), (2560usize, 2048usize, 6usize)];
+    let splits = front_group_splits(&[(2560, 4096), (2560, 2048)]);
+    for m_toks in [4usize, 8usize] {
+        let x_in: Vec<f32> = (0..m_toks * 2560)
+            .map(|i| (((i * 17) % 41) as f32 - 20.0) * 0.025)
+            .collect();
+        let x_dev = HipDevBuf::alloc(rt.api.clone(), x_in.len() * 4).unwrap();
+        x_dev.upload(to_bytes(&x_in)).unwrap();
+
+        let mut jobs = Vec::new();
+        let mut items = Vec::new();
+        let mut bufs = Vec::new();
+        let mut y_bufs = Vec::new();
+        let mut cpu_refs = Vec::new();
+        for (j, &(in_d, out_d, k2)) in shapes.iter().enumerate() {
+            let sk = splits[j];
+            let mut raw_tr = vec![0u8; (in_d / 16) * (out_d / 16) * 16 * k2];
+            for (i, b) in raw_tr.iter_mut().enumerate() {
+                *b = ((i * 61 + j * 37 + 5) & 0xFF) as u8;
+            }
+            let suh_b: Vec<u8> = (0..in_d)
+                .flat_map(|i| f16::from_f32(if i % 2 == 0 { 1.0 } else { -1.0 }).to_le_bytes())
+                .collect();
+            let svh_b: Vec<u8> = (0..out_d)
+                .flat_map(|i| f16::from_f32(0.8 + (i % 9) as f32 * 0.03).to_le_bytes())
+                .collect();
+            let mut cpu_rows = vec![0.0f32; m_toks * out_d];
+            for r in 0..m_toks {
+                let mut row_out = vec![0.0f32; out_d];
+                exl3_matvec_cpu(
+                    &raw_tr,
+                    Some(&suh_b),
+                    Some(&svh_b),
+                    in_d,
+                    out_d,
+                    k2,
+                    Exl3Codebook::Mul1,
+                    &x_in[r * in_d..(r + 1) * in_d],
+                    &mut row_out,
+                )
+                .unwrap();
+                cpu_rows[r * out_d..(r + 1) * out_d].copy_from_slice(&row_out);
+            }
+            let packed = repack_exl3_front4x8(&raw_tr, in_d, out_d, k2, sk).unwrap();
+            let tr_d = HipDevBuf::alloc(rt.api.clone(), packed.len()).unwrap();
+            let suh_d = HipDevBuf::alloc(rt.api.clone(), suh_b.len()).unwrap();
+            let svh_d = HipDevBuf::alloc(rt.api.clone(), svh_b.len()).unwrap();
+            let y_d = HipDevBuf::alloc(rt.api.clone(), m_toks * out_d * 4).unwrap();
+            let part_d = HipDevBuf::alloc(rt.api.clone(), m_toks * sk * out_d * 4).unwrap();
+            let done_d = HipDevBuf::alloc(rt.api.clone(), ((out_d / 16) / 8 + 1) * 4).unwrap();
+            let xh_d = HipDevBuf::alloc(rt.api.clone(), m_toks * in_d * 2).unwrap();
+            tr_d.upload(&packed).unwrap();
+            suh_d.upload(&suh_b).unwrap();
+            svh_d.upload(&svh_b).unwrap();
+            done_d.zero().unwrap();
+
+            rt.launch_hadamard128_in_m(x_dev.ptr, 0, &[(suh_d.ptr, xh_d.ptr)], in_d as i32, m_toks, st)
+                .unwrap();
+
+            jobs.push(Exl3LinJob {
+                tiles: tr_d.ptr,
+                x: x_dev.ptr,
+                suh: suh_d.ptr,
+                svh: svh_d.ptr,
+                y: y_d.ptr,
+                part: part_d.ptr,
+                done: done_d.ptr,
+                hc_h: 0,
+                hc_inj: 0,
+                z_gate: xh_d.ptr,
+                in_dim: in_d as i32,
+                out_dim: out_d as i32,
+                k2: k2 as i32,
+                cb_id: 0,
+                split_k: sk as i32,
+                hc_streams: 0,
+            });
+            for s in 0..sk {
+                for g in 0..((out_d / 16) / 8) {
+                    items.push(Exl3GemvItem {
+                        job: j as u32,
+                        s: s as u32,
+                        b0: (g * 8) as u32,
+                        nb: 8,
+                    });
+                }
+            }
+            bufs.extend([tr_d, suh_d, svh_d, part_d, done_d, xh_d]);
+            y_bufs.push((out_d, y_d));
+            cpu_refs.push(cpu_rows);
+        }
+        let jobs_d = HipDevBuf::alloc(rt.api.clone(), std::mem::size_of_val(jobs.as_slice())).unwrap();
+        let items_d = HipDevBuf::alloc(rt.api.clone(), std::mem::size_of_val(items.as_slice())).unwrap();
+        jobs_d
+            .upload(unsafe {
+                std::slice::from_raw_parts(jobs.as_ptr() as *const u8, std::mem::size_of_val(jobs.as_slice()))
+            })
+            .unwrap();
+        items_d
+            .upload(unsafe {
+                std::slice::from_raw_parts(items.as_ptr() as *const u8, std::mem::size_of_val(items.as_slice()))
+            })
+            .unwrap();
+
+        let n_items = items.len() as i32;
+        let grid_x = ((items.len() / 2).max(1)) as u32;
+        rt.launch_exl3_ring_flow_m(jobs_d.ptr, items_d.ptr, n_items, m_toks as i32, grid_x, st)
+            .unwrap();
+        rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+
+        for (j, (out_d, y_d)) in y_bufs.iter().enumerate() {
+            let mut gpu = vec![0.0f32; m_toks * *out_d];
+            y_d.download(to_bytes_mut(&mut gpu)).unwrap();
+            let err = gpu
+                .iter()
+                .zip(&cpu_refs[j])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(err < 1e-3, "RingFlow M={m_toks} job {j} multi-item err={err}");
+        }
+        println!("test_exl3_ring_flow_m_multi_item M={m_toks}: OK");
+    }
+
+    // 2. hc_mid_up_frag_wmma_m8_f32 vs hc_mid_frag_m8_f32 + hc_up_frag_wmma_m8_f32 (M=4)
+    {
+        let (m_toks, d, s, l, num_rows, eps) = (4usize, 2560usize, 4usize, 320usize, 324usize, 1e-6f32);
+        let u_frag_len = 4 * (d / 16) * 20 * 16 * 16;
+        let u_frag_h: Vec<u8> = (0..u_frag_len).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let u_sc_h: Vec<u16> = (0..4 * 10 * d)
+            .map(|i| f16::from_f32(0.02 + (i % 13) as f32 * 0.005).to_bits())
+            .collect();
+        let norm_h: Vec<u16> = (0..s * d)
+            .map(|i| f16::from_f32(((i % 19) as f32 - 9.0) * 0.02).to_bits())
+            .collect();
+        let h_in: Vec<f32> = (0..8 * s * d)
+            .map(|i| (((i * 23) % 71) as f32 - 35.0) * 0.03)
+            .collect();
+        let sc_part_h: Vec<f32> = (0..16 * 8 * 336)
+            .map(|i| (((i * 19) % 53) as f32 - 26.0) * 0.04)
+            .collect();
+        let sc_pss_h: Vec<f32> = (0..16 * 8).map(|i| 10.0 + (i % 17) as f32).collect();
+
+        let u_frag_d = HipDevBuf::alloc(rt.api.clone(), u_frag_h.len()).unwrap();
+        let u_sc_d = HipDevBuf::alloc(rt.api.clone(), u_sc_h.len() * 2).unwrap();
+        let norm_d = HipDevBuf::alloc(rt.api.clone(), norm_h.len() * 2).unwrap();
+        let h_d = HipDevBuf::alloc(rt.api.clone(), h_in.len() * 4).unwrap();
+        let part_d = HipDevBuf::alloc(rt.api.clone(), sc_part_h.len() * 4).unwrap();
+        let pss_d = HipDevBuf::alloc(rt.api.clone(), sc_pss_h.len() * 4).unwrap();
+        let inv_d = HipDevBuf::alloc(rt.api.clone(), 8 * s * 4).unwrap();
+        let thi_d = HipDevBuf::alloc(rt.api.clone(), 8 * l * 2).unwrap();
+        let tlo_d = HipDevBuf::alloc(rt.api.clone(), 8 * l * 2).unwrap();
+        let inj_ref_d = HipDevBuf::alloc(rt.api.clone(), 8 * s * 4).unwrap();
+        let inj_fus_d = HipDevBuf::alloc(rt.api.clone(), 8 * s * 4).unwrap();
+        let xo_ref_d = HipDevBuf::alloc(rt.api.clone(), m_toks * d * 4).unwrap();
+        let xo_fus_d = HipDevBuf::alloc(rt.api.clone(), m_toks * d * 4).unwrap();
+
+        u_frag_d.upload(&u_frag_h).unwrap();
+        u_sc_d
+            .upload(unsafe { std::slice::from_raw_parts(u_sc_h.as_ptr() as *const u8, u_sc_h.len() * 2) })
+            .unwrap();
+        norm_d
+            .upload(unsafe { std::slice::from_raw_parts(norm_h.as_ptr() as *const u8, norm_h.len() * 2) })
+            .unwrap();
+        h_d.upload(to_bytes(&h_in)).unwrap();
+        part_d.upload(to_bytes(&sc_part_h)).unwrap();
+        pss_d.upload(to_bytes(&sc_pss_h)).unwrap();
+
+        let (mut uf, mut us, mut nf, mut hp) = (u_frag_d.ptr, u_sc_d.ptr, norm_d.ptr, h_d.ptr);
+        let (mut pp, mut ps, mut iv, mut th, mut tl) = (part_d.ptr, pss_d.ptr, inv_d.ptr, thi_d.ptr, tlo_d.ptr);
+        let (mut ir, mut ifu, mut xr, mut xf) = (inj_ref_d.ptr, inj_fus_d.ptr, xo_ref_d.ptr, xo_fus_d.ptr);
+        let (mut nr, mut hi, mut ep, mut mi) = (num_rows as i32, 1i32, eps, m_toks as i32);
+
+        let mut mid_args = [
+            &mut pp as *mut _ as *mut c_void, &mut ps as *mut _ as *mut c_void,
+            &mut iv as *mut _ as *mut c_void, &mut th as *mut _ as *mut c_void,
+            &mut tl as *mut _ as *mut c_void, &mut ir as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void, &mut mi as *mut _ as *mut c_void,
+        ];
+        rt.launch_kernel("hc_mid_frag_m8_f32", (4, 1, 1), (256, 1, 1), 0, st, &mut mid_args)
+            .unwrap();
+
+        let mut up_args = [
+            &mut uf as *mut _ as *mut c_void, &mut us as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
+            &mut iv as *mut _ as *mut c_void, &mut th as *mut _ as *mut c_void,
+            &mut tl as *mut _ as *mut c_void, &mut xr as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        rt.launch_kernel(
+            "hc_up_frag_wmma_m8_f32",
+            (160, 1, 1),
+            (256, 1, 1),
+            (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
+            st,
+            &mut up_args,
+        )
+        .unwrap();
+
+        let mut fus_args = [
+            &mut uf as *mut _ as *mut c_void, &mut us as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void, &mut hp as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void, &mut ps as *mut _ as *mut c_void,
+            &mut ifu as *mut _ as *mut c_void, &mut xf as *mut _ as *mut c_void,
+            &mut nr as *mut _ as *mut c_void, &mut hi as *mut _ as *mut c_void,
+            &mut ep as *mut _ as *mut c_void, &mut mi as *mut _ as *mut c_void,
+        ];
+        rt.launch_kernel(
+            "hc_mid_up_frag_wmma_m8_f32",
+            (160, 1, 1),
+            (256, 1, 1),
+            (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
+            st,
+            &mut fus_args,
+        )
+        .unwrap();
+        rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+
+        let mut x_ref = vec![0.0f32; m_toks * d];
+        let mut x_fus = vec![0.0f32; m_toks * d];
+        let mut i_ref = vec![0.0f32; m_toks * s];
+        let mut i_fus = vec![0.0f32; m_toks * s];
+        xo_ref_d.download(to_bytes_mut(&mut x_ref)).unwrap();
+        xo_fus_d.download(to_bytes_mut(&mut x_fus)).unwrap();
+        inj_ref_d.download(to_bytes_mut(&mut i_ref)).unwrap();
+        inj_fus_d.download(to_bytes_mut(&mut i_fus)).unwrap();
+        let x_err = x_ref.iter().zip(&x_fus).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let i_err = i_ref.iter().zip(&i_fus).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(x_err < 1e-4 && i_err < 1e-4, "hc_mid_up_frag parity failed: x_err={x_err} i_err={i_err}");
+        println!("test_hc_mid_up_fused_parity: OK (x_err={x_err:.2e}, i_err={i_err:.2e})");
+    }
+}
+
+#[test]
+fn test_moe_pair_192_td_iu4_parity() {
+    if !Path::new("/dev/kfd").exists() {
+        return;
+    }
+    let hsaco_dir = if Path::new("build/hsaco").exists() {
+        Path::new("build/hsaco")
+    } else {
+        Path::new("../../build/hsaco")
+    };
+    let rt = HipRuntime::init(Some(hsaco_dir)).expect("init");
+    let st = rt.stream;
+
+    // 2 experts, synthetic work tiles up to count=128 (exercises 2 row-tiles)
+    let (hidden, inter, total_routed) = (256usize, 256usize, 160usize);
+    let tr_stride_u32 = (hidden / 16) * (inter / 16) * 8; // k2=4 -> 8 u32/tile
+    let svh_stride_u16 = inter;
+
+    let mut eg_raw = vec![0u32; 2 * tr_stride_u32];
+    let mut eu_raw = vec![0u32; 2 * tr_stride_u32];
+    for (i, w) in eg_raw.iter_mut().enumerate() {
+        *w = ((i as u32).wrapping_mul(0x9E37_79B1)) ^ 0xA5A5_5A5A;
+    }
+    for (i, w) in eu_raw.iter_mut().enumerate() {
+        *w = ((i as u32).wrapping_mul(0x85EB_CA6B)) ^ 0x3C3C_C3C3;
+    }
+    let eg_tr = repack_exl3_front4x8(
+        unsafe { std::slice::from_raw_parts(eg_raw.as_ptr() as *const u8, eg_raw.len() * 4) },
+        hidden,
+        inter,
+        4,
+        1,
+    )
+    .unwrap();
+    let eu_tr = repack_exl3_front4x8(
+        unsafe { std::slice::from_raw_parts(eu_raw.as_ptr() as *const u8, eu_raw.len() * 4) },
+        hidden,
+        inter,
+        4,
+        1,
+    )
+    .unwrap();
+    let mut eg_tr_2 = eg_tr.clone();
+    eg_tr_2.extend_from_slice(&eg_tr);
+    let mut eu_tr_2 = eu_tr.clone();
+    eu_tr_2.extend_from_slice(&eu_tr);
+
+    let eg_svh: Vec<u16> = (0..2 * svh_stride_u16)
+        .map(|i| f16::from_f32(0.05 + (i % 11) as f32 * 0.01).to_bits())
+        .collect();
+    let eu_svh: Vec<u16> = (0..2 * svh_stride_u16)
+        .map(|i| f16::from_f32(0.06 + (i % 7) as f32 * 0.01).to_bits())
+        .collect();
+    let ed_suh: Vec<u16> = (0..2 * svh_stride_u16)
+        .map(|i| f16::from_f32(if i % 2 == 0 { 1.0 } else { -1.0 }).to_bits())
+        .collect();
+
+    let xh_g_h: Vec<u32> = (0..total_routed * (hidden / 8))
+        .map(|i| ((i as u32).wrapping_mul(0x27D4_EB2D)) & 0xFFFF_FFFF)
+        .collect();
+    let xh_u_h: Vec<u32> = (0..total_routed * (hidden / 8))
+        .map(|i| ((i as u32).wrapping_mul(0x1656_67B1)) & 0xFFFF_FFFF)
+        .collect();
+    let sx_g_h: Vec<f32> = (0..(hidden / 64) * total_routed)
+        .map(|i| 0.03 + (i % 9) as f32 * 0.005)
+        .collect();
+    let sx_u_h: Vec<f32> = (0..(hidden / 64) * total_routed)
+        .map(|i| 0.025 + (i % 13) as f32 * 0.004)
+        .collect();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WorkTile {
+        expert_id: i32,
+        start: i32,
+        count: i32,
+    }
+    let tiles = [
+        WorkTile { expert_id: 0, start: 0, count: 120 },
+        WorkTile { expert_id: 1, start: 120, count: 40 },
+    ];
+    let nwt_h = [2i32];
+
+    let alloc_upload_bytes = |b: &[u8]| {
+        let buf = HipDevBuf::alloc(rt.api.clone(), b.len()).unwrap();
+        buf.upload(b).unwrap();
+        buf
+    };
+    let eg_tr_d = alloc_upload_bytes(&eg_tr_2);
+    let eu_tr_d = alloc_upload_bytes(&eu_tr_2);
+    let eg_sv_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(eg_svh.as_ptr() as *const u8, eg_svh.len() * 2)
+    });
+    let eu_sv_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(eu_svh.as_ptr() as *const u8, eu_svh.len() * 2)
+    });
+    let ed_su_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(ed_suh.as_ptr() as *const u8, ed_suh.len() * 2)
+    });
+    let xhg_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(xh_g_h.as_ptr() as *const u8, xh_g_h.len() * 4)
+    });
+    let xhu_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(xh_u_h.as_ptr() as *const u8, xh_u_h.len() * 4)
+    });
+    let sxg_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(sx_g_h.as_ptr() as *const u8, sx_g_h.len() * 4)
+    });
+    let sxu_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(sx_u_h.as_ptr() as *const u8, sx_u_h.len() * 4)
+    });
+    let wt_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(tiles.as_ptr() as *const u8, std::mem::size_of_val(&tiles))
+    });
+    let nwt_d = alloc_upload_bytes(unsafe {
+        std::slice::from_raw_parts(nwt_h.as_ptr() as *const u8, 4)
+    });
+
+    let gate_f16_d = HipDevBuf::alloc(rt.api.clone(), total_routed * inter * 2).unwrap();
+    let mid_ref_d = HipDevBuf::alloc(rt.api.clone(), total_routed * (inter / 8) * 4).unwrap();
+    let sxm_ref_d = HipDevBuf::alloc(rt.api.clone(), (inter / 64) * total_routed * 4).unwrap();
+    let mid_pair_d = HipDevBuf::alloc(rt.api.clone(), total_routed * (inter / 8) * 4).unwrap();
+    let sxm_pair_d = HipDevBuf::alloc(rt.api.clone(), (inter / 64) * total_routed * 4).unwrap();
+    gate_f16_d.zero().unwrap();
+    mid_ref_d.zero().unwrap();
+    sxm_ref_d.zero().unwrap();
+    mid_pair_d.zero().unwrap();
+    sxm_pair_d.zero().unwrap();
+
+    let (mut egt, mut egsv, mut eut, mut eusv, mut edsu) =
+        (eg_tr_d.ptr, eg_sv_d.ptr, eu_tr_d.ptr, eu_sv_d.ptr, ed_su_d.ptr);
+    let (mut xhg, mut sxg, mut xhu, mut sxu) = (xhg_d.ptr, sxg_d.ptr, xhu_d.ptr, sxu_d.ptr);
+    let (mut wtp, mut nwtp, mut gatep) = (wt_d.ptr, nwt_d.ptr, gate_f16_d.ptr);
+    let (mut mref, mut sxref, mut mpair, mut sxpair) =
+        (mid_ref_d.ptr, sxm_ref_d.ptr, mid_pair_d.ptr, sxm_pair_d.ptr);
+    let (mut hidi, mut inti, mut toti, mut emod) = (hidden as i32, inter as i32, total_routed as i32, 1i32);
+    let (mut trs, mut svhs, mut ts0, mut loc0) = (tr_stride_u32 / 2, svh_stride_u16, 0i32, 0i32);
+    let _ = &mut trs;
+    let mut tr_unit = eg_tr.len() / 4;
+
+    let mut ga = [
+        &mut egt as *mut _ as *mut c_void, &mut egsv as *mut _ as *mut c_void,
+        &mut xhg as *mut _ as *mut c_void, &mut sxg as *mut _ as *mut c_void,
+        &mut wtp as *mut _ as *mut c_void, &mut nwtp as *mut _ as *mut c_void,
+        &mut gatep as *mut _ as *mut c_void, &mut hidi as *mut _ as *mut c_void,
+        &mut inti as *mut _ as *mut c_void, &mut toti as *mut _ as *mut c_void,
+        &mut emod as *mut _ as *mut c_void, &mut tr_unit as *mut _ as *mut c_void,
+        &mut svhs as *mut _ as *mut c_void, &mut ts0 as *mut _ as *mut c_void,
+        &mut loc0 as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_gate_192_td_iu4_k", ((inter / 128) as u32, 2, 1), (256, 1, 1), 0, st, &mut ga)
+        .unwrap();
+
+    let mut ua = [
+        &mut eut as *mut _ as *mut c_void, &mut eusv as *mut _ as *mut c_void,
+        &mut edsu as *mut _ as *mut c_void, &mut xhu as *mut _ as *mut c_void,
+        &mut sxu as *mut _ as *mut c_void, &mut gatep as *mut _ as *mut c_void,
+        &mut wtp as *mut _ as *mut c_void, &mut nwtp as *mut _ as *mut c_void,
+        &mut mref as *mut _ as *mut c_void, &mut sxref as *mut _ as *mut c_void,
+        &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut toti as *mut _ as *mut c_void, &mut emod as *mut _ as *mut c_void,
+        &mut tr_unit as *mut _ as *mut c_void, &mut svhs as *mut _ as *mut c_void,
+        &mut ts0 as *mut _ as *mut c_void, &mut loc0 as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_up_swiglu_192_td_iu4_k", ((inter / 128) as u32, 2, 1), (256, 1, 1), 0, st, &mut ua)
+        .unwrap();
+
+    let mut pa = [
+        &mut egt as *mut _ as *mut c_void, &mut egsv as *mut _ as *mut c_void,
+        &mut eut as *mut _ as *mut c_void, &mut eusv as *mut _ as *mut c_void,
+        &mut edsu as *mut _ as *mut c_void, &mut xhg as *mut _ as *mut c_void,
+        &mut sxg as *mut _ as *mut c_void, &mut xhu as *mut _ as *mut c_void,
+        &mut sxu as *mut _ as *mut c_void, &mut wtp as *mut _ as *mut c_void,
+        &mut nwtp as *mut _ as *mut c_void, &mut mpair as *mut _ as *mut c_void,
+        &mut sxpair as *mut _ as *mut c_void, &mut hidi as *mut _ as *mut c_void,
+        &mut inti as *mut _ as *mut c_void, &mut toti as *mut _ as *mut c_void,
+        &mut emod as *mut _ as *mut c_void, &mut tr_unit as *mut _ as *mut c_void,
+        &mut svhs as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_pair_192_td_iu4_k", ((inter / 128) as u32, 2, 1), (512, 1, 1), 0, st, &mut pa)
+        .unwrap();
+    rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+
+    let mut q_ref = vec![0u32; total_routed * (inter / 8)];
+    let mut q_pair = vec![0u32; total_routed * (inter / 8)];
+    let mut s_ref = vec![0.0f32; (inter / 64) * total_routed];
+    let mut s_pair = vec![0.0f32; (inter / 64) * total_routed];
+    mid_ref_d.download(unsafe { std::slice::from_raw_parts_mut(q_ref.as_mut_ptr() as *mut u8, q_ref.len() * 4) }).unwrap();
+    mid_pair_d.download(unsafe { std::slice::from_raw_parts_mut(q_pair.as_mut_ptr() as *mut u8, q_pair.len() * 4) }).unwrap();
+    sxm_ref_d.download(unsafe { std::slice::from_raw_parts_mut(s_ref.as_mut_ptr() as *mut u8, s_ref.len() * 4) }).unwrap();
+    sxm_pair_d.download(unsafe { std::slice::from_raw_parts_mut(s_pair.as_mut_ptr() as *mut u8, s_pair.len() * 4) }).unwrap();
+
+    let max_s_err = s_ref.iter().zip(&s_pair).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let mut max_nibble_diff = 0i32;
+    let mut nibble_diffs = 0usize;
+    for (&a, &b) in q_ref.iter().zip(&q_pair) {
+        for nib in 0..8 {
+            let qa = ((a >> (nib * 4)) as i32) << 28 >> 28;
+            let qb = ((b >> (nib * 4)) as i32) << 28 >> 28;
+            let d = (qa - qb).abs();
+            if d > 0 {
+                nibble_diffs += 1;
+                max_nibble_diff = max_nibble_diff.max(d);
+            }
+        }
+    }
+    println!(
+        "test_moe_pair_192_td_iu4_parity: max_s_err={max_s_err:.6e} max_nibble_diff={max_nibble_diff} nibble_diffs={nibble_diffs}/{}",
+        q_ref.len() * 8
+    );
+    assert!(
+        max_s_err < 1e-4 && max_nibble_diff <= 1,
+        "moe_pair_192_td_iu4 mismatch: max_s_err={max_s_err} max_nibble_diff={max_nibble_diff} nibble_diffs={nibble_diffs}"
+    );
+}
+
 

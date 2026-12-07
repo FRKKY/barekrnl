@@ -42,6 +42,7 @@ pub enum GgmlType {
     IQ1_M = 29,
     BF16 = 30,
     MXFP4 = 39,
+    NVFP4 = 40,
 }
 
 impl GgmlType {
@@ -70,6 +71,7 @@ impl GgmlType {
             28 => Ok(Self::F64),
             30 => Ok(Self::BF16),
             39 => Ok(Self::MXFP4),
+            40 => Ok(Self::NVFP4),
             other => Err(format!("unsupported ggml_type id {other}")),
         }
     }
@@ -79,6 +81,7 @@ impl GgmlType {
             Self::F32 | Self::F16 | Self::BF16 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::F64 => 1,
             Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Q8_0 | Self::Q8_1 | Self::IQ4_NL | Self::MXFP4 => 32,
             Self::Q2_K | Self::Q3_K | Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::Q8_K | Self::IQ4_XS => 256,
+            Self::NVFP4 => 64,
             _ => 256,
         }
     }
@@ -104,6 +107,7 @@ impl GgmlType {
             Self::IQ4_NL => 18,
             Self::IQ4_XS => 136,
             Self::MXFP4 => 17, // 1 byte E8M0 shared exponent + 16 bytes packed E2M1 nibbles
+            Self::NVFP4 => 36, // 4 bytes UE4M3 scales + 32 bytes split-half E2M1 nibbles (64 weights)
             _ => 0,
         }
     }
@@ -118,6 +122,7 @@ impl GgmlType {
             Self::Q4_K | Self::Q4_0 | Self::Q4_1 | Self::Q5_K => QuantFormat::Q4_K,
             Self::IQ4_XS | Self::IQ4_NL => QuantFormat::IQ4_XS,
             Self::MXFP4 => QuantFormat::MXFP4,
+            Self::NVFP4 => QuantFormat::NVFP4,
             _ => QuantFormat::Q4_K,
         }
     }

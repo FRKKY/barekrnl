@@ -869,7 +869,7 @@ impl Qwen4Session {
             && s == 4
             && l == 320
             && m <= 336
-            && std::env::var_os("BAREKRNL_HC_W2").is_some()
+            && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
         {
             let mut f_frag = frag.ptr;
             let mut f_sc = hc.fn_q8.scales_f16.ptr;
