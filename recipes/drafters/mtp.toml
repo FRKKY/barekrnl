@@ -1,0 +1,6 @@
+[drafter]
+kind = "mtp"
+tap_layers = [-1]
+causal = true
+default_block_len = 4
+preferred_device = "gpu_or_npu"

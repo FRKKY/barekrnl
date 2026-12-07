@@ -1,0 +1,7 @@
+[drafter]
+kind = "dflash"
+tap_layers = [1, 9, 17, 25, 33]
+kv_injection = true
+causal = false
+default_block_len = 8
+preferred_device = "gpu_wave32"

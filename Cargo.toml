@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/core",
+  "crates/amd",
+  "crates/decode",
+  "crates/bin",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+barekrnl-core = { path = "crates/core" }
+barekrnl-amd = { path = "crates/amd" }
+barekrnl-decode = { path = "crates/decode" }
+
+# Direct permissive workspace dependencies (capped <= 25 total)
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+bytes = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
+half = { version = "2", default-features = false, features = ["std"] }
+libc = "0.2"
+libloading = "0.8"
+llguidance = { version = "1.9", default-features = false, features = ["lark", "ahash"] }
+memmap2 = "0.9"
+minijinja = { version = "2.12", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "std_collections", "serde"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
+toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

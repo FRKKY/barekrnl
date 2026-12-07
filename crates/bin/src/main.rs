@@ -1,0 +1,642 @@
+use barekrnl::engine::{GenerationRequest, InferenceEngine};
+use barekrnl::qwen4_cohort::CohortScheduler;
+use barekrnl::scheduler::BatchScheduler;
+use barekrnl::server::{AppState, Qwen4AppState, build_qwen4_router, build_router, default_kv_policy};
+use barekrnl_amd::{HipDevBuf, HipRuntime, probe_xdna};
+use barekrnl_core::cpu_oracle::kl_divergence;
+use barekrnl_core::formats::exl3::{
+    Exl3Codebook, exl3_matvec_cpu, load_exl3_group_fast, read_safetensor_bytes, repack_exl3_col_major,
+};
+use barekrnl_core::traits::{KvDTypePolicy, QuantFormat};
+use barekrnl_decode::SamplingParams;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "barekrnl", version, about = "Barebone model-, decoder-, and harness-agnostic AMD Rust inference engine")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) HTTP/SSE server
+    Serve {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        model_id: Option<String>,
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        allow_hotswap: bool,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        no_hip: bool,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long, default_value_t = 16)]
+        max_num_seqs: usize,
+        #[arg(long, default_value_t = 4096)]
+        max_batched_tokens: usize,
+        #[arg(long)]
+        adaptive: bool,
+    },
+    /// Run live GPU roofline bandwidth & end-to-end tok/s benchmark
+    Bench {
+        #[arg(long)]
+        model: Option<PathBuf>,
+        #[arg(long, default_value_t = 8192)]
+        rows: usize,
+        #[arg(long, default_value_t = 4096)]
+        cols: usize,
+        #[arg(long, default_value_t = 40)]
+        iters: usize,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long)]
+        spec: Option<String>,
+        #[arg(long)]
+        adaptive: bool,
+    },
+    /// Verify GPU vs FP32 CPU oracle KLD, RAM ratio, and speculative parity
+    Verify {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        dump_layer_stats: bool,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        spec: Option<String>,
+    },
+    /// Non-destructive /dev/accel/accel0 (XDNA 2) probe
+    ProbeXdna,
+    /// Verify & benchmark EXL3 CPU oracle + gfx1151 Wave32 kernel against real EXL3 checkpoint tensors
+    VerifyExl3 {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prefix: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        iters: usize,
+    },
+    /// Load full Qwen4Exp EXL3 checkpoint on GPU and verify greedy token generation
+    VerifyQwen4 {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "Write a fast Rust quicksort:")]
+        prompt: String,
+        #[arg(long, default_value_t = 16)]
+        max_tokens: usize,
+        #[arg(long)]
+        ids: Option<String>,
+        #[arg(long)]
+        adaptive: bool,
+        #[arg(long)]
+        speculative: bool,
+        #[arg(long, default_value = "auto")]
+        spec_mode: String,
+        #[arg(long, default_value_t = 8)]
+        draft_k: usize,
+        #[arg(long)]
+        check_batch_parity: bool,
+        #[arg(long)]
+        prefill_len: Option<usize>,
+        #[arg(long)]
+        check_prefill_parity: bool,
+        #[arg(long)]
+        radix_warm: bool,
+        #[arg(long)]
+        gate_all: bool,
+    },
+    /// Sweep per-layer adaptive routing thresholds (tau / k_min / gdn_f16 / hc_q4) for KLD < 5e-4
+    Calibrate {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "The capital of France is")]
+        prompt: String,
+        #[arg(long)]
+        hc_q4: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::ProbeXdna => {
+            let report = probe_xdna();
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Cmd::VerifyExl3 { model, prefix, iters } => {
+            let grp = load_exl3_group_fast(&model, prefix.as_deref())?;
+            let sh = &grp.trellis_packed.shape;
+            if sh.len() != 3 || sh[2] % 8 != 0 {
+                return Err(format!("unexpected EXL3 trellis shape {sh:?}").into());
+            }
+            let in_dim = sh[0] * 16;
+            let out_dim = sh[1] * 16;
+            let k2 = sh[2] / 8;
+            let tr_bytes = read_safetensor_bytes(&grp.trellis_packed)?;
+            let suh_bytes = grp.suh.as_ref().map(read_safetensor_bytes).transpose()?;
+            let svh_bytes = grp.svh.as_ref().map(read_safetensor_bytes).transpose()?;
+            let mul1_bytes = grp.mul1.as_ref().map(read_safetensor_bytes).transpose()?;
+            let mcg_bytes = grp.mcg.as_ref().map(read_safetensor_bytes).transpose()?;
+            let cb = Exl3Codebook::from_markers(mul1_bytes.as_deref(), mcg_bytes.as_deref())?;
+
+            let x: Vec<f32> = (0..in_dim).map(|i| (((i % 97) as f32) - 48.0) * 0.015625).collect();
+            let mut cpu_out = vec![0.0f32; out_dim];
+            exl3_matvec_cpu(
+                &tr_bytes,
+                suh_bytes.as_deref(),
+                svh_bytes.as_deref(),
+                in_dim,
+                out_dim,
+                k2,
+                cb,
+                &x,
+                &mut cpu_out,
+            )?;
+
+            let rt = HipRuntime::init(None)?;
+            let tr_col = repack_exl3_col_major(&tr_bytes, in_dim, out_dim, k2)?;
+            let tr_dev = HipDevBuf::alloc(rt.api.clone(), tr_col.len())?;
+            tr_dev.upload(&tr_col)?;
+            let suh_dev = if let Some(ref b) = suh_bytes {
+                let d = HipDevBuf::alloc(rt.api.clone(), b.len())?;
+                d.upload(b)?;
+                Some(d)
+            } else {
+                None
+            };
+            let svh_dev = if let Some(ref b) = svh_bytes {
+                let d = HipDevBuf::alloc(rt.api.clone(), b.len())?;
+                d.upload(b)?;
+                Some(d)
+            } else {
+                None
+            };
+
+            let split_k = rt.choose_exl3_split_k(in_dim, out_dim);
+            let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let x_dev = HipDevBuf::alloc(rt.api.clone(), x_bytes.len())?;
+            x_dev.upload(&x_bytes)?;
+            let xh_dev = HipDevBuf::alloc(rt.api.clone(), in_dim * 2)?;
+            let part_dev = HipDevBuf::alloc(rt.api.clone(), split_k * out_dim * 4)?;
+            let out_dev = HipDevBuf::alloc(rt.api.clone(), out_dim * 4)?;
+
+            rt.launch_exl3_matvec(
+                tr_dev.ptr,
+                suh_dev.as_ref().map(|d| d.ptr).unwrap_or(0),
+                svh_dev.as_ref().map(|d| d.ptr).unwrap_or(0),
+                x_dev.ptr,
+                xh_dev.ptr,
+                part_dev.ptr,
+                out_dev.ptr,
+                in_dim as i32,
+                out_dim as i32,
+                k2 as i32,
+                cb as i32,
+                split_k as i32,
+                rt.stream,
+            )?;
+            rt.sync_stream_fast()?;
+            let mut gpu_raw = vec![0u8; out_dim * 4];
+            out_dev.download(&mut gpu_raw)?;
+            let gpu_out: Vec<f32> = gpu_raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            let max_abs_err = cpu_out
+                .iter()
+                .zip(&gpu_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "EXL3 tensor={} shape=({in_dim}x{out_dim}, K={:.1}, cb={cb:?}, split_k={split_k}): max_abs_err={max_abs_err:.6e}",
+                grp.prefix,
+                (k2 as f32) * 0.5
+            );
+            if max_abs_err >= 1e-3 {
+                return Err(format!("EXL3 GPU vs CPU oracle max_abs_err {max_abs_err} >= 1e-3").into());
+            }
+
+            let (gbs, eff, graph_us, sk_used) = rt.benchmark_exl3_m1(
+                tr_dev.ptr,
+                suh_dev.as_ref().map(|d| d.ptr).unwrap_or(0),
+                svh_dev.as_ref().map(|d| d.ptr).unwrap_or(0),
+                in_dim,
+                out_dim,
+                k2,
+                cb as i32,
+                iters,
+            )?;
+            println!(
+                "Roofline M=1 EXL3 ({in_dim}x{out_dim}, K={:.1}, split_k={sk_used}): {gbs:.2} GB/s ({eff:.1}% of 215 GB/s), HIP Graph launch={graph_us:.2} us",
+                (k2 as f32) * 0.5
+            );
+        }
+        Cmd::VerifyQwen4 {
+            model,
+            prompt,
+            max_tokens,
+            ids,
+            adaptive,
+            speculative,
+            spec_mode,
+            draft_k,
+            check_batch_parity,
+            prefill_len,
+            check_prefill_parity,
+            radix_warm,
+            gate_all,
+        } => {
+            let rt = HipRuntime::init(None)?;
+            let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive);
+            let hc_q4 = std::env::var_os("BAREKRNL_NO_HC_Q4").is_none()
+                && (std::env::var_os("BAREKRNL_HC_Q4").is_some()
+                    || (acfg.enabled && std::env::var_os("BAREKRNL_ADAPTIVE_HC_Q4").is_some()));
+            let load_mtp = speculative && spec_mode != "ssd";
+            let q4 = std::sync::Arc::new(barekrnl_amd::qwen4_model::Qwen4GpuModel::load_with_options(
+                &model,
+                rt.clone(),
+                barekrnl_amd::qwen4_model::Qwen4LoadOptions { hc_q4, load_mtp },
+            )?);
+            let tok = barekrnl_decode::Tokenizer::from_hf_tokenizer_json(&model.join("tokenizer.json"))?;
+            let prompt_ids: Vec<u32> = if let Some(raw) = ids {
+                raw.split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().parse::<u32>())
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                tok.encode(&prompt, true)
+            };
+            let expand_len = prefill_len
+                .unwrap_or(if check_prefill_parity { 512 } else if radix_warm { 16384 } else { prompt_ids.len() })
+                .max(prompt_ids.len());
+            let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(
+                rt,
+                q4,
+                expand_len + max_tokens + 64,
+                acfg,
+            )?;
+            let make_tokens = |n: usize| -> Vec<u32> {
+                if prompt_ids.len() >= n {
+                    prompt_ids[..n].to_vec()
+                } else {
+                    prompt_ids.iter().copied().cycle().take(n).collect()
+                }
+            };
+            if check_batch_parity {
+                sess.verify_batch_vs_serial_parity(&prompt_ids)?;
+                sess.reset_state()?;
+            }
+            if check_prefill_parity {
+                let pf_toks = make_tokens(prefill_len.unwrap_or(512));
+                sess.verify_prefill_vs_serial_parity(&pf_toks)?;
+                sess.reset_state()?;
+            }
+            if gate_all {
+                let (out_short, ttft_short, dec_short) = if speculative {
+                    sess.benchmark_speculative(&prompt_ids, max_tokens, &spec_mode, draft_k)?
+                } else {
+                    sess.benchmark_greedy(&prompt_ids, max_tokens)?
+                };
+                println!(
+                    "GATE_SHORT_SPEC tokens={} ttft={ttft_short:.2} dec_tok_s={dec_short:.2} preview={:?}",
+                    out_short.len(),
+                    tok.decode(&out_short)
+                );
+                sess.reset_state()?;
+                let n_pf = prefill_len.unwrap_or(4096);
+                let pf_toks = make_tokens(n_pf);
+                if std::env::var_os("BAREKRNL_NO_PF_WARMUP").is_none() {
+                    sess.warmup_prefill_workspace(n_pf.min(16384))?;
+                }
+                let (out_pf, _, pf_ms, dec_pf) = sess.generate_with_prefill(
+                    &pf_toks,
+                    max_tokens,
+                    None,
+                    if speculative { Some(spec_mode.as_str()) } else { None },
+                    |_| true,
+                )?;
+                let pf_tps = (n_pf as f64) * 1e3 / pf_ms.max(1e-6);
+                println!(
+                    "GATE_PF_{n_pf} pf_ms={pf_ms:.2} pf_tok_s={pf_tps:.2} dec_tok_s={dec_pf:.2} tokens={} preview={:?}",
+                    out_pf.len(),
+                    tok.decode(&out_pf)
+                );
+            } else if radix_warm {
+                let n_pf = prefill_len.unwrap_or(16384);
+                let pf_toks = make_tokens(n_pf);
+                if std::env::var_os("BAREKRNL_NO_PF_WARMUP").is_none() {
+                    sess.warmup_prefill_workspace(n_pf.min(16384))?;
+                }
+                let mut cache = barekrnl::qwen4_prefill::HybridRadixCache::new(8);
+                let (cold_top, cold_cached, cold_ms) = sess.prefill_chunked(&pf_toks, Some(&mut cache))?;
+                let cold_tps = (n_pf as f64) * 1e3 / cold_ms.max(1e-6);
+                let (warm_top, warm_cached, warm_ms) = sess.prefill_chunked(&pf_toks, Some(&mut cache))?;
+                let warm_tps = (n_pf as f64) * 1e3 / warm_ms.max(1e-6);
+                println!(
+                    "PREFILL_RADIX_WARM len={n_pf} adaptive={}: cold_ms={cold_ms:.2} cold_tps={cold_tps:.2} cold_cached={cold_cached} cold_top={cold_top} warm_ms={warm_ms:.2} warm_tps={warm_tps:.2} warm_cached={warm_cached} warm_top={warm_top}",
+                    adaptive
+                );
+                if cold_top != warm_top {
+                    return Err(format!("Radix warm top-1 mismatch: cold={cold_top} warm={warm_top}").into());
+                }
+                if std::env::var_os("BAREKRNL_RADIX_COLD2").is_some() {
+                    sess.reset_state()?;
+                    let (cold2_top, _, cold2_ms) = sess.prefill_chunked(&pf_toks, None)?;
+                    println!("PREFILL_COLD2 len={n_pf}: cold2_ms={cold2_ms:.2} cold2_top={cold2_top}");
+                }
+            } else if let Some(n_pf) = prefill_len {
+                let pf_toks = make_tokens(n_pf);
+                if std::env::var_os("BAREKRNL_NO_PF_WARMUP").is_none() {
+                    sess.warmup_prefill_workspace(n_pf.min(16384))?;
+                }
+                let (out_tokens, _, pf_ms, dec_tok_s) = sess.generate_with_prefill(
+                    &pf_toks,
+                    max_tokens,
+                    None,
+                    if speculative { Some(spec_mode.as_str()) } else { None },
+                    |_| true,
+                )?;
+                let pf_tps = (n_pf as f64) * 1e3 / pf_ms.max(1e-6);
+                let decoded = tok.decode(&out_tokens);
+                println!("PREFILL len={n_pf} adaptive={adaptive}: pf_ms={pf_ms:.2} pf_tok_s={pf_tps:.2} dec_tok_s={dec_tok_s:.2}");
+                println!("GEN_IDS={out_tokens:?}");
+                println!("GEN_TEXT={decoded:?}");
+            } else {
+                let (out_tokens, ttft_ms, dec_tok_s) = if speculative {
+                    sess.benchmark_speculative(&prompt_ids, max_tokens, &spec_mode, draft_k)?
+                } else {
+                    sess.benchmark_greedy(&prompt_ids, max_tokens)?
+                };
+                let decoded = tok.decode(&out_tokens);
+                println!("PROMPT_IDS={prompt_ids:?}");
+                println!("GEN_IDS={out_tokens:?}");
+                println!("GEN_TEXT={decoded:?}");
+                if speculative {
+                    println!("TTFT_MS={ttft_ms:.2} SPEC_DECODE_TOK_S={dec_tok_s:.2}");
+                } else {
+                    println!("TTFT_MS={ttft_ms:.2} SERIAL_DECODE_TOK_S={dec_tok_s:.2}");
+                }
+            }
+        }
+        Cmd::Calibrate {
+            model,
+            prompt,
+            hc_q4,
+        } => {
+            barekrnl::calibrate::run_calibrate(&model, &prompt, hc_q4)?;
+        }
+        Cmd::Bench {
+            model,
+            rows,
+            cols,
+            iters,
+            max_tokens,
+            spec,
+            adaptive: _,
+        } => {
+            if let Ok(rt) = HipRuntime::init(None) {
+                println!(
+                    "GPU: {} (CUs={}, wave={}, hipblaslt={})",
+                    rt.isa.gcn_arch_name,
+                    rt.isa.cu_count,
+                    rt.isa.wave_size,
+                    rt.api.has_hipblaslt()
+                );
+                for (label, fmt) in [
+                    ("Q4_K", QuantFormat::Q4_K),
+                    ("Q8_0", QuantFormat::Q8_0),
+                    ("BF16", QuantFormat::BF16),
+                ] {
+                    match rt.benchmark_m1_roofline(fmt, rows, cols, iters) {
+                        Ok((gbs, eff, graph_us)) => {
+                            println!(
+                                "Roofline M=1 {label} ({rows}x{cols}): {gbs:.2} GB/s ({eff:.1}% of 215 GB/s), HIP Graph launch={graph_us:.2} us"
+                            );
+                        }
+                        Err(e) => eprintln!("Bench {label} error: {e}"),
+                    }
+                }
+            } else {
+                println!("HIP GPU unavailable; running CPU benchmark");
+            }
+            if let Some(mp) = model {
+                let eng = InferenceEngine::load(&mp, None, true, KvDTypePolicy::AutoQ8Above16K, false)?;
+                let m = eng.model.current();
+                println!(
+                    "Loaded {} ({:?}) RAM/file ratio = {:.3}x",
+                    m.model_id,
+                    m.loaded.format_kind,
+                    m.loaded.ram_to_file_ratio()
+                );
+                let prompt_tokens = m.tokenizer.encode("Write a fast Rust quicksort:", true);
+                let req = GenerationRequest {
+                    prompt_tokens,
+                    max_tokens,
+                    sampling: SamplingParams::default(),
+                    stop_sequences: Vec::new(),
+                    enable_thinking: false,
+                    json_schema: None,
+                    logprobs: false,
+                    top_logprobs: 0,
+                    dump_layer_stats: false,
+                    spec_kind: spec,
+                };
+                let out = eng.generate(&req, |_| true)?;
+                println!(
+                    "E2E: prompt={} gen={} ttft={:.2} ms total={:.2} ms decode={:.2} tok/s spec={}/{}",
+                    out.prompt_tokens,
+                    out.completion_tokens,
+                    out.ttft_ms,
+                    out.total_ms,
+                    out.decode_tok_s,
+                    out.spec_accepted,
+                    out.spec_proposed
+                );
+            }
+        }
+        Cmd::Verify {
+            model,
+            dump_layer_stats,
+            strict,
+            spec,
+        } => {
+            let kv_pol = if strict {
+                KvDTypePolicy::StrictBF16
+            } else {
+                KvDTypePolicy::AutoQ8Above16K
+            };
+            let eng_cpu = InferenceEngine::load(&model, None, false, KvDTypePolicy::StrictBF16, true)?;
+            let eng_gpu = InferenceEngine::load(&model, None, true, kv_pol, true)?;
+
+            let m_cpu = eng_cpu.model.current();
+            let m_gpu = eng_gpu.model.current();
+            println!(
+                "Loaded {}: arch={} layers={} hidden={} RAM/file={:.3}x gpu={}",
+                m_gpu.model_id,
+                m_gpu.loaded.plan.config.architecture,
+                m_gpu.loaded.plan.layers.len(),
+                m_gpu.loaded.plan.config.hidden_size,
+                m_gpu.loaded.ram_to_file_ratio(),
+                m_gpu.hip.as_ref().map(|h| h.isa.gcn_arch_name.as_str()).unwrap_or("none")
+            );
+
+            let prompt = m_cpu.tokenizer.encode("Hello", true);
+            let mut s_cpu = barekrnl::engine::ModelKvSession::new(m_cpu.loaded.plan.layers.len());
+            let mut s_gpu = barekrnl::engine::ModelKvSession::new(m_gpu.loaded.plan.layers.len());
+            let mut stats_cpu = Vec::new();
+            let mut stats_gpu = Vec::new();
+            let (l_cpu, _) = eng_cpu.forward_token_loaded(
+                &m_cpu,
+                prompt[0],
+                0,
+                &mut s_cpu,
+                if dump_layer_stats { Some(&mut stats_cpu) } else { None },
+            )?;
+            let (l_gpu, _) = eng_gpu.forward_token_loaded(
+                &m_gpu,
+                prompt[0],
+                0,
+                &mut s_gpu,
+                if dump_layer_stats { Some(&mut stats_gpu) } else { None },
+            )?;
+            let kld = kl_divergence(&l_cpu, &l_gpu);
+            println!("Oracle KLD(CPU_FP32 || GPU) = {kld:.6e}");
+            if dump_layer_stats {
+                for (c, g) in stats_cpu.iter().zip(&stats_gpu) {
+                    println!(
+                        "  layer {:02} [{}]: cpu_l2={:.5} gpu_l2={:.5} diff={:.3e}",
+                        c.layer_idx,
+                        c.op,
+                        c.l2,
+                        g.l2,
+                        (c.l2 - g.l2).abs()
+                    );
+                }
+            }
+            if kld >= 1e-4 {
+                return Err(format!("KLD {kld} >= 1e-4 threshold").into());
+            }
+
+            if let Some(sk) = spec {
+                let base_req = GenerationRequest {
+                    prompt_tokens: prompt.clone(),
+                    max_tokens: 8,
+                    sampling: SamplingParams::default(),
+                    stop_sequences: Vec::new(),
+                    enable_thinking: false,
+                    json_schema: None,
+                    logprobs: false,
+                    top_logprobs: 0,
+                    dump_layer_stats: false,
+                    spec_kind: None,
+                };
+                let mut spec_req = base_req.clone();
+                spec_req.spec_kind = Some(sk.clone());
+                let out_base = eng_gpu.generate(&base_req, |_| true)?;
+                let out_spec = eng_gpu.generate(&spec_req, |_| true)?;
+                let ids_base: Vec<u32> = out_base.tokens.iter().map(|t| t.token_id).collect();
+                let ids_spec: Vec<u32> = out_spec.tokens.iter().map(|t| t.token_id).collect();
+                println!("Greedy parity ({sk}): base={ids_base:?} spec={ids_spec:?}");
+                if ids_base != ids_spec {
+                    return Err("Speculative greedy parity mismatch!".into());
+                }
+            }
+        }
+        Cmd::Serve {
+            model,
+            model_id,
+            bind,
+            api_key,
+            allow_hotswap,
+            strict,
+            no_hip,
+            spec,
+            max_num_seqs,
+            max_batched_tokens,
+            adaptive,
+        } => {
+            let is_qwen4 = !no_hip
+                && model.is_dir()
+                && model.join("config.json").exists()
+                && std::fs::read_to_string(model.join("config.json"))
+                    .map(|s| s.contains("qwen4") || s.contains("Qwen4"))
+                    .unwrap_or(false);
+            let app = if is_qwen4 {
+                let rt = HipRuntime::init(None)?;
+                let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive || !strict);
+                let load_mtp = spec.as_deref().is_some_and(|s| s == "auto" || s == "mtp");
+                let q4 = std::sync::Arc::new(barekrnl_amd::qwen4_model::Qwen4GpuModel::load_with_options(
+                    &model,
+                    rt.clone(),
+                    barekrnl_amd::qwen4_model::Qwen4LoadOptions { hc_q4: false, load_mtp },
+                )?);
+                let tok = std::sync::Arc::new(barekrnl_decode::Tokenizer::from_hf_tokenizer_json(&model.join("tokenizer.json"))?);
+                let templates = std::sync::Arc::new(barekrnl_decode::ChatTemplateEngine::from_model_dir(&model)?);
+                let default_ctx = if max_num_seqs <= 1 {
+                    32768
+                } else if max_num_seqs <= 4 {
+                    16384
+                } else {
+                    8192
+                };
+                let max_ctx = std::env::var("BAREKRNL_MAX_CONTEXT")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(default_ctx)
+                    .min(q4.cfg.max_position_embeddings);
+                let gpu_arch = rt.isa.gcn_arch_name.clone();
+                let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4, max_ctx, acfg)?;
+                sess.ensure_spec_state()?;
+                sess.ensure_prefill_workspace(512)?;
+                let mid = model_id.unwrap_or_else(|| {
+                    model.file_name().and_then(|n| n.to_str()).unwrap_or("qwen4").to_string()
+                });
+                let cohort = CohortScheduler::spawn(
+                    sess,
+                    tok.clone(),
+                    spec.or_else(|| Some("auto".into())),
+                    max_num_seqs.clamp(1, 8),
+                );
+                build_qwen4_router(Qwen4AppState {
+                    model_id: mid,
+                    tokenizer: tok,
+                    templates,
+                    cohort,
+                    api_key,
+                    max_context: max_ctx,
+                    gpu_arch,
+                })
+            } else {
+                let eng = InferenceEngine::load(&model, model_id, !no_hip, default_kv_policy(strict), true)?;
+                let sched = BatchScheduler::new(eng, max_num_seqs, max_batched_tokens);
+                build_router(AppState {
+                    sched,
+                    api_key,
+                    allow_hotswap,
+                    spec_kind: spec,
+                })
+            };
+            let listener = tokio::net::TcpListener::bind(&bind).await?;
+            eprintln!("barekrnl listening on http://{bind}");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                    eprintln!("barekrnl draining active requests...");
+                })
+                .await?;
+        }
+    }
+    Ok(())
+}

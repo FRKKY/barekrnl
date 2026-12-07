@@ -1,0 +1,10 @@
+[model]
+family = "gemma"
+match_architectures = ["Gemma2ForCausalLM", "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration"]
+norm = { kind = "rms_norm_unit_offset", sandwich = true, fp32_accum = true }
+rope = { kind = "neox", fp32_trig = true }
+final_logit_softcapping = 30.0
+
+[layers]
+pattern = ["sliding_gqa", "sliding_gqa", "sliding_gqa", "sliding_gqa", "sliding_gqa", "full_gqa"]
+ffn = { kind = "geglu" }
