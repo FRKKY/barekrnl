@@ -74,7 +74,7 @@ impl SessionSlot {
 }
 
 pub(crate) enum CohortStepOut {
-    GreedyIds(Vec<u32>),
+    GreedyAccepted(Vec<Vec<u32>>),
     Logits(Vec<Vec<f32>>),
 }
 
@@ -88,13 +88,50 @@ impl Qwen4Session {
         tokens: &[u32],
         greedy_only: bool,
     ) -> Result<CohortStepOut, String> {
-        let m_toks = tokens.len();
-        if m_toks == 0 || m_toks != slots.len() || m_toks > MAX_COHORT_SESSIONS.min(VERIFY_MAX_M)
-        {
+        let singles: Vec<[u32; 1]> = tokens.iter().map(|&t| [t]).collect();
+        let slices: Vec<&[u32]> = singles.iter().map(|a| &a[..]).collect();
+        self.forward_cohort_core(slots, &slices, greedy_only)
+    }
+
+    /// Execute one batched multi-session speculative verify+commit step (`sum(slot_tokens[i].len()) <= 8`).
+    /// Each slot `i` passes `[anchor_tok, draft_0, ...]`; verified tokens commit into each slot's
+    /// private QSA/GDN/PLE state without cross-slot interference.
+    pub(crate) fn forward_cohort_spec_step(
+        &mut self,
+        slots: &mut [Option<&mut SessionSlot>],
+        slot_tokens: &[&[u32]],
+    ) -> Result<Vec<Vec<u32>>, String> {
+        match self.forward_cohort_core(slots, slot_tokens, true)? {
+            CohortStepOut::GreedyAccepted(acc) => Ok(acc),
+            CohortStepOut::Logits(_) => Err("unreachable logits in greedy spec cohort".into()),
+        }
+    }
+
+    fn forward_cohort_core(
+        &mut self,
+        slots: &mut [Option<&mut SessionSlot>],
+        slot_tokens: &[&[u32]],
+        greedy_only: bool,
+    ) -> Result<CohortStepOut, String> {
+        if slots.is_empty() || slots.len() != slot_tokens.len() || slots.len() > MAX_COHORT_SESSIONS {
             return Err(format!(
-                "invalid cohort step batch size m={m_toks} slots={}",
-                slots.len()
+                "invalid cohort slot count slots={} token_slices={}",
+                slots.len(),
+                slot_tokens.len()
             ));
+        }
+        let mut slot_offsets = Vec::with_capacity(slots.len());
+        let mut flat_tokens = Vec::with_capacity(VERIFY_MAX_M);
+        for &stoks in slot_tokens {
+            if stoks.is_empty() {
+                return Err("cohort slot_tokens slice cannot be empty".into());
+            }
+            slot_offsets.push(flat_tokens.len());
+            flat_tokens.extend_from_slice(stoks);
+        }
+        let m_toks = flat_tokens.len();
+        if m_toks == 0 || m_toks > VERIFY_MAX_M {
+            return Err(format!("invalid cohort step total tokens m={m_toks}"));
         }
         if slots.iter().any(|s| s.is_none()) {
             self.flush_pending_gdn_commit()?;
@@ -115,7 +152,7 @@ impl Qwen4Session {
 
         let tok_slice =
             unsafe { std::slice::from_raw_parts_mut(sp.tokens_m_uma.host_ptr() as *mut i32, m_toks) };
-        for (dst, &src) in tok_slice.iter_mut().zip(tokens.iter()) {
+        for (dst, &src) in tok_slice.iter_mut().zip(flat_tokens.iter()) {
             *dst = src as i32;
         }
         if let Some(ref ptbl) = self.model.ple_table {
@@ -123,23 +160,67 @@ impl Qwen4Session {
             let ple_host = unsafe {
                 std::slice::from_raw_parts_mut(sp.ple_e_m_uma.host_ptr() as *mut f32, m_toks * d)
             };
-            for (m, (&u0, sl)) in tokens.iter().zip(slots.iter()).enumerate() {
-                let (s_pos, s_hist) = match sl.as_deref() {
+            let gather_slot = |stoks: &[u32], s_pos: usize, s_hist: &[u32], dst: &mut [f32]| -> Result<(), String> {
+                let hlen = s_hist.len();
+                for (lm, &u0) in stoks.iter().enumerate() {
+                    let u1 = if lm >= 1 {
+                        stoks[lm - 1]
+                    } else if s_pos == 0 || hlen == 0 {
+                        eos
+                    } else {
+                        s_hist[hlen - 1]
+                    };
+                    let u2 = if u1 == eos {
+                        eos
+                    } else if lm >= 2 {
+                        stoks[lm - 2]
+                    } else if lm == 1 {
+                        if s_pos == 0 || hlen == 0 { eos } else { s_hist[hlen - 1] }
+                    } else if s_pos < 2 || hlen < 2 {
+                        eos
+                    } else {
+                        s_hist[hlen - 2]
+                    };
+                    ptbl.gather_token(u0, u1, u2, &mut dst[lm * d..(lm + 1) * d])?;
+                }
+                Ok(())
+            };
+
+            if slots.len() >= 2 {
+                let mut rem = ple_host;
+                let mut chunks: Vec<&mut [f32]> = Vec::with_capacity(slots.len());
+                for stoks in slot_tokens {
+                    let (head, tail) = rem.split_at_mut(stoks.len() * d);
+                    chunks.push(head);
+                    rem = tail;
+                }
+                let meta: Vec<(usize, &[u32], &[u32])> = slots
+                    .iter()
+                    .zip(slot_tokens.iter())
+                    .map(|(sl, &stoks)| {
+                        let (s_pos, s_hist) = match sl.as_deref() {
+                            Some(slot) => (slot.pos, slot.token_history.as_slice()),
+                            None => (self.pos, self.token_history.as_slice()),
+                        };
+                        (s_pos, s_hist, stoks)
+                    })
+                    .collect();
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(meta.len());
+                    for ((s_pos, s_hist, stoks), dst) in meta.into_iter().zip(chunks.into_iter()) {
+                        handles.push(scope.spawn(move || gather_slot(stoks, s_pos, s_hist, dst)));
+                    }
+                    for h in handles {
+                        h.join().map_err(|_| "PLE gather thread panicked".to_string())??;
+                    }
+                    Ok::<(), String>(())
+                })?;
+            } else {
+                let (s_pos, s_hist) = match slots[0].as_deref() {
                     Some(slot) => (slot.pos, slot.token_history.as_slice()),
                     None => (self.pos, self.token_history.as_slice()),
                 };
-                let len = s_hist.len();
-                let u1 = if s_pos == 0 || len == 0 {
-                    eos
-                } else {
-                    s_hist[len - 1]
-                };
-                let u2 = if s_pos < 2 || len < 2 || u1 == eos {
-                    eos
-                } else {
-                    s_hist[len - 2]
-                };
-                ptbl.gather_token(u0, u1, u2, &mut ple_host[m * d..(m + 1) * d])?;
+                gather_slot(slot_tokens[0], s_pos, s_hist, ple_host)?;
             }
         }
 
@@ -167,6 +248,11 @@ impl Qwen4Session {
         let ple_target_layer = cfg.ple_layer_ids.first().map(|id| id.saturating_sub(1));
         let mut gdn_idx = 0usize;
         let use_f16_state = self.adaptive.enabled && self.adaptive.gdn_f16;
+        let gdn_fused_k = if use_f16_state {
+            "gdn_verify_fused_m_f16state_f32"
+        } else {
+            "gdn_verify_fused_m_f32"
+        };
 
         for l in 0..self.model.layers.len() {
             let layer = &self.model.layers[l];
@@ -246,14 +332,16 @@ impl Qwen4Session {
                         Some(sl) => (sl.ple_hist.ptr, sl.pos),
                         None => (self.ple_hist.ptr, self.pos),
                     };
-                    let mut h_slot = sp.h_m.ptr + (slot_idx as u64) * w_row_bytes;
-                    let mut u_slot = sp.ple_u_m.ptr + (slot_idx as u64) * w_row_bytes;
-                    let mut n_slot = sp.ple_n_m.ptr + (slot_idx as u64) * w_row_bytes;
+                    let off = slot_offsets[slot_idx];
+                    let m_i = slot_tokens[slot_idx].len();
+                    let mut h_slot = sp.h_m.ptr + (off as u64) * w_row_bytes;
+                    let mut u_slot = sp.ple_u_m.ptr + (off as u64) * w_row_bytes;
+                    let mut n_slot = sp.ple_n_m.ptr + (off as u64) * w_row_bytes;
                     let mut ph_act = ple_ptr;
-                    let mut ph_tr = ple_ptr;
+                    let mut ph_tr = if m_i > 1 { sp.ple_hist_trial.ptr } else { ple_ptr };
                     let mut cw_arg = cw;
                     let mut p0i = s_pos as i32;
-                    let mut one_m = 1i32;
+                    let mut mi_slot = m_i as i32;
                     let mut pc_args = [
                         &mut h_slot as *mut _ as *mut c_void,
                         &mut u_slot as *mut _ as *mut c_void,
@@ -263,7 +351,7 @@ impl Qwen4Session {
                         &mut cw_arg as *mut _ as *mut c_void,
                         &mut w_dim_i as *mut _ as *mut c_void,
                         &mut p0i as *mut _ as *mut c_void,
-                        &mut one_m as *mut _ as *mut c_void,
+                        &mut mi_slot as *mut _ as *mut c_void,
                     ];
                     self.rt.launch_kernel(
                         "ple_conv_apply_m_f32",
@@ -311,11 +399,6 @@ impl Qwen4Session {
                         stream,
                     )?;
 
-                    let gdn_fused_k = if use_f16_state {
-                        "gdn_verify_fused_m_f16state_f32"
-                    } else {
-                        "gdn_verify_fused_m_f32"
-                    };
                     for (slot_idx, slot) in slots.iter().enumerate() {
                         let (ast, s_pos) = match slot.as_deref() {
                             Some(sl) => (&sl.attn_states[l], sl.pos),
@@ -324,27 +407,37 @@ impl Qwen4Session {
                         let AttnState::Gdn(gst) = ast else {
                             return Err("cohort GDN state mismatch".into());
                         };
-                        let mut rq = sp.qkv_raw_m_layers[gdn_idx].ptr
-                            + (slot_idx * qkv_dim * 4) as u64;
-                        let mut x_slot = sp.x_m.ptr + (slot_idx * d * 4) as u64;
+                        let off = slot_offsets[slot_idx];
+                        let m_i = slot_tokens[slot_idx].len();
+                        let mut rq = sp.qkv_raw_m_layers[gdn_idx].ptr + (off * qkv_dim * 4) as u64;
+                        let mut x_slot = sp.x_m.ptr + (off * d * 4) as u64;
                         let mut wa = in_proj_ab_f16.ptr;
                         let mut ch = gst.conv_hist.ptr;
                         let mut cw = conv1d_bf16.ptr;
-                        let mut zp = sp.z_m.ptr + (slot_idx * v_dim * 4) as u64;
+                        let mut zp = sp.z_m.ptr + (off * v_dim * 4) as u64;
                         let mut out_suh = out_proj.suh.as_ref().map_or(0u64, |b| b.ptr);
                         let mut al = a_log_bf16.ptr;
                         let mut dtb = dt_bias_bf16.ptr;
                         let mut nw = norm_bf16.ptr;
                         let mut s_act = gst.state.ptr;
-                        let mut s_fork = gst.state.ptr;
-                        let mut pbank = 0u64;
-                        let mut aout = sp.xh_out_m.ptr + (slot_idx * v_dim * 2) as u64;
+                        let mut s_fork = if m_i > 1 {
+                            sp.gdn_states_trial[gdn_idx].ptr
+                        } else {
+                            gst.state.ptr
+                        };
+                        let mut pbank = if m_i > 1 {
+                            sp.gdn_pending_fused_layers[gdn_idx].ptr
+                                + (off * v_heads * 260 * 4) as u64
+                        } else {
+                            0u64
+                        };
+                        let mut aout = sp.xh_out_m.ptr + (off * v_dim * 2) as u64;
                         let mut step_meta = 0u64;
                         let mut khi = k_heads as i32;
                         let mut vhi = v_heads as i32;
                         let mut p0i = s_pos as i32;
                         let mut zero_i = 0i32;
-                        let mut one_m = 1i32;
+                        let mut mi_slot = m_i as i32;
                         let mut eps = cfg.rms_norm_eps;
                         let mut gf_args = [
                             &mut rq as *mut _ as *mut c_void,
@@ -370,7 +463,7 @@ impl Qwen4Session {
                             &mut zero_i as *mut _ as *mut c_void,
                             &mut zero_i as *mut _ as *mut c_void,
                             &mut zero_i as *mut _ as *mut c_void,
-                            &mut one_m as *mut _ as *mut c_void,
+                            &mut mi_slot as *mut _ as *mut c_void,
                             &mut eps as *mut _ as *mut c_void,
                         ];
                         self.rt.launch_kernel(
@@ -381,22 +474,24 @@ impl Qwen4Session {
                             stream,
                             &mut gf_args,
                         )?;
-                        let mut cdim = qkv_dim as i32;
-                        let mut cc_args = [
-                            &mut ch as *mut _ as *mut c_void,
-                            &mut rq as *mut _ as *mut c_void,
-                            &mut cdim as *mut _ as *mut c_void,
-                            &mut p0i as *mut _ as *mut c_void,
-                            &mut one_m as *mut _ as *mut c_void,
-                        ];
-                        self.rt.launch_kernel(
-                            "gdn_conv_commit_k_f32",
-                            ((qkv_dim as u32).div_ceil(256), 1, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            &mut cc_args,
-                        )?;
+                        if m_i == 1 {
+                            let mut cdim = qkv_dim as i32;
+                            let mut cc_args = [
+                                &mut ch as *mut _ as *mut c_void,
+                                &mut rq as *mut _ as *mut c_void,
+                                &mut cdim as *mut _ as *mut c_void,
+                                &mut p0i as *mut _ as *mut c_void,
+                                &mut mi_slot as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "gdn_conv_commit_k_f32",
+                                ((qkv_dim as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut cc_args,
+                            )?;
+                        }
                     }
 
                     let rg_out = sp.layer_ring_out_m[l]
@@ -452,8 +547,8 @@ impl Qwen4Session {
                             qst,
                             s_pos,
                             None,
-                            slot_idx,
-                            1,
+                            slot_offsets[slot_idx],
+                            slot_tokens[slot_idx].len(),
                             false,
                             stream,
                         )?;
@@ -530,33 +625,194 @@ impl Qwen4Session {
                 std::slice::from_raw_parts(sp.acc_tokens_uma.host_ptr() as *const u32, m_toks)
             };
             self.rt.sync_stream_fast()?;
-            let out_ids = ids.to_vec();
-            for (slot, &tok) in slots.iter_mut().zip(tokens.iter()) {
-                match slot {
-                    Some(s) => {
-                        s.pos += 1;
-                        s.token_history.push(tok);
+            let mut out_accepted: Vec<Vec<u32>> = Vec::with_capacity(slots.len());
+            let mut n_acc_per_slot: Vec<usize> = Vec::with_capacity(slots.len());
+            for (i, &stoks) in slot_tokens.iter().enumerate() {
+                let off = slot_offsets[i];
+                let m_i = stoks.len();
+                let mut acc = Vec::with_capacity(m_i);
+                acc.push(ids[off]);
+                for k in 0..(m_i - 1) {
+                    if ids[off + k] == stoks[k + 1] {
+                        acc.push(ids[off + k + 1]);
+                    } else {
+                        break;
                     }
-                    None => {
-                        self.pos += 1;
-                        self.token_history.push(tok);
+                }
+                n_acc_per_slot.push(acc.len());
+                out_accepted.push(acc);
+            }
+
+            let mut need_commit_sync = false;
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                let m_i = slot_tokens[slot_idx].len();
+                if m_i <= 1 {
+                    continue;
+                }
+                need_commit_sync = true;
+                let off = slot_offsets[slot_idx];
+                let n_acc = n_acc_per_slot[slot_idx];
+                let (ple_ptr, s_pos) = match slot.as_deref() {
+                    Some(sl) => (sl.ple_hist.ptr, sl.pos),
+                    None => (self.ple_hist.ptr, self.pos),
+                };
+                if !cfg.ple_layer_ids.is_empty() && self.model.ple_weights.is_some() {
+                    let mut ph = ple_ptr;
+                    let mut nm = sp.ple_n_m.ptr + (off * s * d * 4) as u64;
+                    let mut wi = (s * d) as i32;
+                    let mut p0i = s_pos as i32;
+                    let mut nai = n_acc as i32;
+                    let mut args = [
+                        &mut ph as *mut _ as *mut c_void,
+                        &mut nm as *mut _ as *mut c_void,
+                        &mut wi as *mut _ as *mut c_void,
+                        &mut p0i as *mut _ as *mut c_void,
+                        &mut nai as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        "ple_hist_commit_k_f32",
+                        ((wi as u32).div_ceil(256), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut args,
+                    )?;
+                }
+                let mut cg_idx = 0usize;
+                for l in 0..self.model.layers.len() {
+                    if let Qwen4AttnWeights::Gdn {
+                        in_proj_qkv,
+                        in_proj_ab_f16,
+                        conv1d_bf16,
+                        a_log_bf16,
+                        dt_bias_bf16,
+                        norm_bf16,
+                        ..
+                    } = &self.model.layers[l].attn
+                    {
+                        let ast = match slot.as_deref() {
+                            Some(sl) => &sl.attn_states[l],
+                            None => &self.attn_states[l],
+                        };
+                        let AttnState::Gdn(gst) = ast else {
+                            return Err("cohort GDN commit state mismatch".into());
+                        };
+                        let k_heads = cfg.linear_num_key_heads;
+                        let v_heads = cfg.linear_num_value_heads;
+                        let qkv_dim = in_proj_qkv.out_dim;
+                        let mut rq = sp.qkv_raw_m_layers[cg_idx].ptr + (off * qkv_dim * 4) as u64;
+                        let mut ch = gst.conv_hist.ptr;
+                        let mut cdim = qkv_dim as i32;
+                        let mut p0i = s_pos as i32;
+                        let mut nai = n_acc as i32;
+                        let mut cc_args = [
+                            &mut ch as *mut _ as *mut c_void,
+                            &mut rq as *mut _ as *mut c_void,
+                            &mut cdim as *mut _ as *mut c_void,
+                            &mut p0i as *mut _ as *mut c_void,
+                            &mut nai as *mut _ as *mut c_void,
+                        ];
+                        self.rt.launch_kernel(
+                            "gdn_conv_commit_k_f32",
+                            ((qkv_dim as u32).div_ceil(256), 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut cc_args,
+                        )?;
+                        let mut rq0 = 0u64;
+                        let mut xm0 = 0u64;
+                        let mut wa = in_proj_ab_f16.ptr;
+                        let mut cw = conv1d_bf16.ptr;
+                        let mut zp0 = 0u64;
+                        let mut osuh0 = 0u64;
+                        let mut al = a_log_bf16.ptr;
+                        let mut dtb = dt_bias_bf16.ptr;
+                        let mut nw = norm_bf16.ptr;
+                        let mut s_act = gst.state.ptr;
+                        let mut s_fork0 = 0u64;
+                        let mut pbank = sp.gdn_pending_fused_layers[cg_idx].ptr
+                            + (off * v_heads * 260 * 4) as u64;
+                        let mut aout0 = 0u64;
+                        let mut step_meta0 = 0u64;
+                        let mut khi = k_heads as i32;
+                        let mut vhi = v_heads as i32;
+                        let mut zero_i = 0i32;
+                        let mut one_i = 1i32;
+                        let mut eps = cfg.rms_norm_eps;
+                        let mut cf_args = [
+                            &mut rq0 as *mut _ as *mut c_void,
+                            &mut xm0 as *mut _ as *mut c_void,
+                            &mut wa as *mut _ as *mut c_void,
+                            &mut ch as *mut _ as *mut c_void,
+                            &mut cw as *mut _ as *mut c_void,
+                            &mut zp0 as *mut _ as *mut c_void,
+                            &mut osuh0 as *mut _ as *mut c_void,
+                            &mut al as *mut _ as *mut c_void,
+                            &mut dtb as *mut _ as *mut c_void,
+                            &mut nw as *mut _ as *mut c_void,
+                            &mut s_act as *mut _ as *mut c_void,
+                            &mut s_fork0 as *mut _ as *mut c_void,
+                            &mut pbank as *mut _ as *mut c_void,
+                            &mut aout0 as *mut _ as *mut c_void,
+                            &mut step_meta0 as *mut _ as *mut c_void,
+                            &mut di as *mut _ as *mut c_void,
+                            &mut khi as *mut _ as *mut c_void,
+                            &mut vhi as *mut _ as *mut c_void,
+                            &mut zero_i as *mut _ as *mut c_void,
+                            &mut nai as *mut _ as *mut c_void,
+                            &mut zero_i as *mut _ as *mut c_void,
+                            &mut one_i as *mut _ as *mut c_void,
+                            &mut zero_i as *mut _ as *mut c_void,
+                            &mut zero_i as *mut _ as *mut c_void,
+                            &mut eps as *mut _ as *mut c_void,
+                        ];
+                        self.rt.launch_kernel(
+                            gdn_fused_k,
+                            (v_heads as u32, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            &mut cf_args,
+                        )?;
+                        cg_idx += 1;
                     }
                 }
             }
-            return Ok(CohortStepOut::GreedyIds(out_ids));
+            if need_commit_sync {
+                self.rt.sync_stream_fast()?;
+            }
+
+            for ((slot, &stoks), &n_acc) in slots
+                .iter_mut()
+                .zip(slot_tokens.iter())
+                .zip(n_acc_per_slot.iter())
+            {
+                match slot {
+                    Some(s) => {
+                        s.pos += n_acc;
+                        s.token_history.extend_from_slice(&stoks[..n_acc]);
+                    }
+                    None => {
+                        self.pos += n_acc;
+                        self.token_history.extend_from_slice(&stoks[..n_acc]);
+                    }
+                }
+            }
+            return Ok(CohortStepOut::GreedyAccepted(out_accepted));
         }
 
         self.rt.sync_stream_fast()?;
 
-        for (slot, &tok) in slots.iter_mut().zip(tokens.iter()) {
+        for (slot, &stoks) in slots.iter_mut().zip(slot_tokens.iter()) {
             match slot {
                 Some(s) => {
                     s.pos += 1;
-                    s.token_history.push(tok);
+                    s.token_history.push(stoks[0]);
                 }
                 None => {
                     self.pos += 1;
-                    self.token_history.push(tok);
+                    self.token_history.push(stoks[0]);
                 }
             }
         }
@@ -748,8 +1004,21 @@ fn finish_job(
     } else {
         0.0
     };
-    total_reqs.fetch_add(1, Ordering::Relaxed);
+    let req_idx = total_reqs.fetch_add(1, Ordering::Relaxed) + 1;
     total_toks.fetch_add(n_gen as u64, Ordering::Relaxed);
+    if req_idx <= 3 && std::env::var_os("BAREKRNL_COHORT_TIMING").is_some() {
+        eprintln!(
+            "[cohort-timing] req={} plen={} cached={} gen={} ttft_ms={:.2} decode_ms={:.2} tok_s={:.2} mtp_loaded={}",
+            req_idx,
+            job.req.prompt_tokens.len(),
+            job.cached_prefix,
+            n_gen,
+            job.ttft_ms,
+            dec_s * 1e3,
+            tps,
+            session.model.mtp.is_some(),
+        );
+    }
     let _ = job.tx.blocking_send(CohortEvent::Done {
         prompt_tokens: job.req.prompt_tokens.len(),
         completion_tokens: n_gen,
@@ -830,11 +1099,26 @@ impl CohortScheduler {
             }
         }
         let send_session = SendSession(session);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         std::thread::Builder::new()
             .name("qwen4-cohort-gpu".into())
             .spawn(move || {
                 let mut sess = send_session.into_inner();
+                let warm_res = if std::env::var_os("BAREKRNL_SKIP_WARMUP").is_none() {
+                    let tw0 = Instant::now();
+                    let r = sess.warmup_graphs();
+                    if r.is_ok() {
+                        eprintln!("[barekrnl] warmed HIP graphs on worker thread in {:.2}s", tw0.elapsed().as_secs_f64());
+                    }
+                    r
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = &warm_res {
+                    eprintln!("[barekrnl] worker warmup failed: {e}");
+                }
+                let _ = ready_tx.send(warm_res);
                 Self::worker_loop(
                     &mut sess,
                     &tokenizer,
@@ -848,6 +1132,268 @@ impl CohortScheduler {
                 );
             })
             .expect("spawn qwen4 cohort worker thread");
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("[barekrnl] continuing after worker warmup warning: {e}"),
+            Err(e) => eprintln!("[barekrnl] worker warmup channel closed: {e}"),
+        }
+
+        Arc::new(Self {
+            submit_tx,
+            max_sessions: max_s,
+            active_sessions,
+            queued_sessions,
+            total_requests,
+            total_tokens,
+        })
+    }
+
+    /// Spawn a continuous-batching cohort scheduler backed by a Strata v3 `Edge0Session`.
+    pub fn spawn_edge0(
+        mut session: crate::edge0_runner::Edge0Session,
+        tokenizer: Arc<Tokenizer>,
+        max_sessions: usize,
+    ) -> Arc<Self> {
+        let max_s = max_sessions.clamp(1, MAX_COHORT_SESSIONS);
+        let (submit_tx, submit_rx) = mpsc::sync_channel::<CohortSubmit>(64);
+        let active_sessions = Arc::new(AtomicU64::new(0));
+        let queued_sessions = Arc::new(AtomicU64::new(0));
+        let total_requests = Arc::new(AtomicU64::new(0));
+        let total_tokens = Arc::new(AtomicU64::new(0));
+
+        let a_cnt = active_sessions.clone();
+        let q_cnt = queued_sessions.clone();
+        let tr_cnt = total_requests.clone();
+        let tt_cnt = total_tokens.clone();
+
+        std::thread::Builder::new()
+            .name("edge0-cohort-gpu".into())
+            .spawn(move || {
+                struct Edge0Job {
+                    req: CohortRequest,
+                    tx: tokio_mpsc::Sender<CohortEvent>,
+                    cancel: Arc<AtomicBool>,
+                    slot: crate::edge0_runner::Edge0Slot,
+                    prefill_cursor: usize,
+                    prefill_done: bool,
+                    ttft_ms: f64,
+                    t_start: Instant,
+                    t_decode0: Option<Instant>,
+                    generated: Vec<u32>,
+                    sent_bytes: usize,
+                    last_tok: u32,
+                    finish_reason: Option<&'static str>,
+                }
+
+                let mut slot_pool: Vec<crate::edge0_runner::Edge0Slot> = Vec::new();
+                let mut active: Vec<Edge0Job> = Vec::new();
+                let mut pending: VecDeque<CohortSubmit> = VecDeque::new();
+                let eos = session.model.cfg.eos_token_id;
+                let mut eos_ids = tokenizer.eos_ids.clone();
+                if !eos_ids.contains(&eos) {
+                    eos_ids.push(eos);
+                }
+
+                loop {
+                    while let Ok(sub) = submit_rx.try_recv() {
+                        q_cnt.fetch_sub(1, Ordering::Relaxed);
+                        pending.push_back(sub);
+                    }
+                    if active.is_empty() && pending.is_empty() {
+                        match submit_rx.recv() {
+                            Ok(sub) => {
+                                q_cnt.fetch_sub(1, Ordering::Relaxed);
+                                pending.push_back(sub);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    while active.len() < max_s {
+                        let Some(sub) = pending.pop_front() else {
+                            break;
+                        };
+                        if sub.cancel.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let mut slot = match slot_pool.pop() {
+                            Some(s) => s,
+                            None => match crate::edge0_runner::Edge0Slot::alloc(&session.model, session.max_seq) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let _ = sub.tx.blocking_send(CohortEvent::Error(e));
+                                    continue;
+                                }
+                            },
+                        };
+                        if let Err(e) = slot.reset() {
+                            let _ = sub.tx.blocking_send(CohortEvent::Error(e));
+                            slot_pool.push(slot);
+                            continue;
+                        }
+                        active.push(Edge0Job {
+                            req: sub.req,
+                            tx: sub.tx,
+                            cancel: sub.cancel,
+                            slot,
+                            prefill_cursor: 0,
+                            prefill_done: false,
+                            ttft_ms: 0.0,
+                            t_start: Instant::now(),
+                            t_decode0: None,
+                            generated: Vec::new(),
+                            sent_bytes: 0,
+                            last_tok: eos,
+                            finish_reason: None,
+                        });
+                    }
+                    a_cnt.store(active.len() as u64, Ordering::Relaxed);
+
+                    let mut idx = 0;
+                    while idx < active.len() {
+                        if active[idx].cancel.load(Ordering::Acquire) || active[idx].finish_reason.is_some() {
+                            let mut job = active.swap_remove(idx);
+                            let _ = job.slot.reset();
+                            slot_pool.push(job.slot);
+                            let decoded = tokenizer.decode(&job.generated);
+                            if decoded.len() > job.sent_bytes {
+                                let _ = job.tx.blocking_send(CohortEvent::Delta(
+                                    decoded.as_bytes()[job.sent_bytes..].to_vec(),
+                                ));
+                            }
+                            let dec_s = job.t_decode0.map_or(0.0, |t| t.elapsed().as_secs_f64()).max(1e-6);
+                            let n_gen = job.generated.len();
+                            let tps = if n_gen > 1 { ((n_gen - 1) as f64) / dec_s } else { 0.0 };
+                            tr_cnt.fetch_add(1, Ordering::Relaxed);
+                            tt_cnt.fetch_add(n_gen as u64, Ordering::Relaxed);
+                            let _ = job.tx.blocking_send(CohortEvent::Done {
+                                prompt_tokens: job.req.prompt_tokens.len(),
+                                completion_tokens: n_gen,
+                                cached_prefix_tokens: 0,
+                                finish_reason: job.finish_reason.unwrap_or("stop"),
+                                ttft_ms: job.ttft_ms,
+                                decode_tok_s: tps,
+                            });
+                        } else {
+                            idx += 1;
+                        }
+                    }
+                    a_cnt.store(active.len() as u64, Ordering::Relaxed);
+                    if active.is_empty() {
+                        continue;
+                    }
+
+                    // Interleave 16-token prefill slices and 1-token decode steps across all active slots.
+                    for job in &mut active {
+                        if job.cancel.load(Ordering::Acquire) || job.finish_reason.is_some() {
+                            continue;
+                        }
+                        if !job.prefill_done {
+                            let end = (job.prefill_cursor + 16).min(job.req.prompt_tokens.len());
+                            let mut last_pred = eos;
+                            let mut failed = None;
+                            for i in job.prefill_cursor..end {
+                                match session.forward_token(&mut job.slot, job.req.prompt_tokens[i]) {
+                                    Ok(pred) => last_pred = pred,
+                                    Err(e) => {
+                                        failed = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = failed {
+                                let _ = job.tx.blocking_send(CohortEvent::Error(e));
+                                job.finish_reason = Some("stop");
+                                continue;
+                            }
+                            job.prefill_cursor = end;
+                            if end == job.req.prompt_tokens.len() {
+                                job.ttft_ms = job.t_start.elapsed().as_secs_f64() * 1e3;
+                                job.prefill_done = true;
+                                job.t_decode0 = Some(Instant::now());
+                                if job.req.max_tokens == 0 {
+                                    job.finish_reason = Some("stop");
+                                    continue;
+                                }
+                                let next_tok = if job.req.sampling.temperature > 0.0 {
+                                    session
+                                        .download_logits()
+                                        .map(|l| canonical_sample(&l, &job.slot.token_history, &job.req.sampling, None, 0, 0).token_id)
+                                        .unwrap_or(last_pred)
+                                } else {
+                                    last_pred
+                                };
+                                job.last_tok = next_tok;
+                                if eos_ids.contains(&next_tok) {
+                                    job.finish_reason = Some("stop");
+                                } else {
+                                    job.generated.push(next_tok);
+                                    if job.generated.len() >= job.req.max_tokens {
+                                        job.finish_reason = Some("length");
+                                    }
+                                }
+                            }
+                        } else {
+                            match session.forward_token(&mut job.slot, job.last_tok) {
+                                Ok(pred) => {
+                                    let next_tok = if job.req.sampling.temperature > 0.0 {
+                                        session
+                                            .download_logits()
+                                            .map(|l| canonical_sample(&l, &job.slot.token_history, &job.req.sampling, None, 0, 0).token_id)
+                                            .unwrap_or(pred)
+                                    } else {
+                                        pred
+                                    };
+                                    job.last_tok = next_tok;
+                                    if eos_ids.contains(&next_tok) {
+                                        job.finish_reason = Some("stop");
+                                    } else {
+                                        job.generated.push(next_tok);
+                                        if job.generated.len() >= job.req.max_tokens {
+                                            job.finish_reason = Some("length");
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = job.tx.blocking_send(CohortEvent::Error(e));
+                                    job.finish_reason = Some("stop");
+                                }
+                            }
+                        }
+                        if !job.generated.is_empty() {
+                            let decoded = tokenizer.decode(&job.generated);
+                            let clean_end = if job.finish_reason.is_none() && decoded.ends_with('\u{FFFD}') {
+                                decoded.rfind(|c| c != '\u{FFFD}')
+                                    .map_or(0, |i| i + decoded[i..].chars().next().map_or(0, |c| c.len_utf8()))
+                            } else {
+                                decoded.len()
+                            };
+                            if clean_end > job.sent_bytes {
+                                let unsent = &decoded[job.sent_bytes..clean_end];
+                                let mut cut = None;
+                                for s in &job.req.stop_sequences {
+                                    if !s.is_empty()
+                                        && let Some(p) = unsent.find(s)
+                                    {
+                                        cut = Some(cut.map_or(p, |c: usize| c.min(p)));
+                                    }
+                                }
+                                if let Some(rel) = cut {
+                                    if rel > 0 {
+                                        let _ = job.tx.blocking_send(CohortEvent::Delta(unsent.as_bytes()[..rel].to_vec()));
+                                    }
+                                    job.sent_bytes += rel;
+                                    job.finish_reason = Some("stop");
+                                } else {
+                                    let _ = job.tx.blocking_send(CohortEvent::Delta(decoded.as_bytes()[job.sent_bytes..clean_end].to_vec()));
+                                    job.sent_bytes = clean_end;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawn edge0 cohort worker thread");
 
         Arc::new(Self {
             submit_tx,
@@ -928,7 +1474,7 @@ impl CohortScheduler {
         if !eos_ids.contains(&eos) {
             eos_ids.push(eos);
         }
-        let draft_cal = DraftCalibration::new();
+        let mut draft_cal = DraftCalibration::new();
 
         loop {
             while let Ok(sub) = submit_rx.try_recv() {
@@ -1196,6 +1742,8 @@ impl CohortScheduler {
                 };
                 match session.verify_and_commit_greedy_tree(job.last_tok, &plan) {
                     Ok((accepted, _, did_overlap)) => {
+                        let n_acc_drafts = accepted.len().saturating_sub(1);
+                        draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
                         if session.model.mtp.is_some() && accepted.len() >= 2 && !did_overlap {
                             let n_sync = accepted.len() - 1;
                             let base_p = session.pos - accepted.len();
@@ -1239,7 +1787,6 @@ impl CohortScheduler {
             let greedy_only = decode_indices
                 .iter()
                 .all(|&i| active[i].is_greedy_no_grammar());
-            let step_tokens: Vec<u32> = decode_indices.iter().map(|&i| active[i].last_tok).collect();
             let mut raw_slots: Vec<Option<*mut SessionSlot>> = decode_indices
                 .iter()
                 .map(|&i| {
@@ -1255,11 +1802,65 @@ impl CohortScheduler {
                 .map(|p| p.map(|ptr| unsafe { &mut *ptr }))
                 .collect();
 
+            if greedy_only && decode_indices.len() >= 2 {
+                let n_act = decode_indices.len();
+                let base_m = VERIFY_MAX_M / n_act;
+                let rem_m = VERIFY_MAX_M % n_act;
+                let mut draft_vecs: Vec<Vec<u32>> = Vec::with_capacity(n_act);
+                for (bi, &job_idx) in decode_indices.iter().enumerate() {
+                    let job = &active[job_idx];
+                    let target_m = base_m + usize::from(bi < rem_m);
+                    let cap_d = target_m
+                        .saturating_sub(1)
+                        .min(job.req.max_tokens.saturating_sub(job.generated.len() + 1));
+                    let mut toks = vec![job.last_tok];
+                    if cap_d > 0 {
+                        let mut prop = job.ssd.propose(cap_d, 2, true);
+                        if prop.is_empty() {
+                            prop = job.ssd.propose(cap_d, 1, true);
+                        }
+                        toks.extend(prop.into_iter().take(cap_d));
+                    }
+                    draft_vecs.push(toks);
+                }
+                let slot_token_slices: Vec<&[u32]> =
+                    draft_vecs.iter().map(|v| v.as_slice()).collect();
+                match session.forward_cohort_spec_step(&mut slot_refs, &slot_token_slices) {
+                    Ok(acc_batch) => {
+                        for (bi, &job_idx) in decode_indices.iter().enumerate() {
+                            let job = &mut active[job_idx];
+                            for &t in &acc_batch[bi] {
+                                job.last_tok = t;
+                                if eos_ids.contains(&t) {
+                                    job.finish_reason = Some("stop");
+                                    break;
+                                }
+                                job.generated.push(t);
+                                job.ssd.ingest(&[t]);
+                                if job.generated.len() >= job.req.max_tokens {
+                                    job.finish_reason = Some("length");
+                                    break;
+                                }
+                            }
+                            emit_utf8_delta(job, tok, job.finish_reason.is_some());
+                        }
+                    }
+                    Err(e) => {
+                        for &job_idx in &decode_indices {
+                            let _ = active[job_idx].tx.blocking_send(CohortEvent::Error(e.clone()));
+                            active[job_idx].finish_reason = Some("stop");
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let step_tokens: Vec<u32> = decode_indices.iter().map(|&i| active[i].last_tok).collect();
             match session.forward_cohort_step(&mut slot_refs, &step_tokens, greedy_only) {
-                Ok(CohortStepOut::GreedyIds(ids)) => {
+                Ok(CohortStepOut::GreedyAccepted(acc_batch)) => {
                     for (bi, &job_idx) in decode_indices.iter().enumerate() {
                         let job = &mut active[job_idx];
-                        let t = ids[bi];
+                        let t = acc_batch[bi][0];
                         job.last_tok = t;
                         if eos_ids.contains(&t) {
                             job.finish_reason = Some("stop");

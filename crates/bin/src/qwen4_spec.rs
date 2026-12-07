@@ -110,7 +110,7 @@ impl DraftCalibration {
             .clamp(0.02, 0.995)
     }
 
-    fn observe(&mut self, buckets: &[u8], proposed: usize, accepted: usize) {
+    pub(crate) fn observe(&mut self, buckets: &[u8], proposed: usize, accepted: usize) {
         let limit = proposed.min(accepted + 1).min(buckets.len());
         for (k, &b) in buckets.iter().enumerate().take(limit) {
             let idx = (b as usize).min(7);
@@ -330,7 +330,7 @@ fn moe_sg_grid(m_toks: usize) -> u32 {
         return v.clamp(20, 160);
     }
     if m_toks <= 8 {
-        60
+        40
     } else {
         120
     }
@@ -1156,6 +1156,9 @@ impl BatchedVerifyState {
         self.mtp_pending_base_pos = 0;
         self.mtp_pos = 0;
         self.mtp_warmed_pos = usize::MAX;
+        self.mtp_h_trunk_last.zero()?;
+        self.mtp_h_feed_buf.zero()?;
+        self.mtp_pending_h_buf.zero()?;
         self.ple_hist_trial.zero()?;
         for g in &self.gdn_states_trial {
             g.zero()?;
@@ -1272,7 +1275,7 @@ fn run_hc_read_m_from(
         && s == 4
         && l == 320
         && hc.fn_q8.rows <= 336
-        && std::env::var_os("BAREKRNL_HC_W2").is_some()
+        && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
     {
         let mut f_frag = frag.ptr;
         let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -2803,6 +2806,38 @@ impl Qwen4Session {
 
     pub(crate) fn sync_spec_bank0_if_needed(&mut self) -> Result<(), String> {
         self.flush_pending_gdn_commit()
+    }
+
+    /// Pre-capture prefill, M=1..=8 verify, MTP, and greedy tree HIP graphs before HTTP bind.
+    pub fn warmup_graphs(&mut self) -> Result<(), String> {
+        self.model.wait_all_experts_ready()?;
+        self.ensure_spec_state()?;
+        for n in [16usize, 24, 32] {
+            let warm_toks: Vec<u32> = (1u32..=(n as u32)).collect();
+            let _ = self.prefill_chunked(&warm_toks, None)?;
+            self.reset_state()?;
+        }
+        let warm_lg: Vec<u32> = (1u32..=72).collect();
+        let _ = self.prefill_chunked(&warm_lg, None)?;
+        let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+        let _ = self.verify_and_commit_greedy_tree(
+            4,
+            &DraftPlan {
+                tokens: vec![5, 6, 7],
+                branch_b_start: 0,
+                margin_buckets: Vec::new(),
+            },
+        )?;
+        let _ = self.verify_and_commit_greedy_tree(
+            5,
+            &DraftPlan {
+                tokens: Vec::new(),
+                branch_b_start: 0,
+                margin_buckets: Vec::new(),
+            },
+        )?;
+        self.flush_pending_gdn_commit()?;
+        self.reset_state()
     }
 
     pub(crate) fn invalidate_spec_graphs(&self) {
@@ -5946,7 +5981,7 @@ impl Qwen4Session {
                 GRAPH_MTP_CAPTURE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
 
-            let conf_mode = std::env::var_os("BAREKRNL_MTP_NO_CONF").is_none();
+            let conf_mode = std::env::var_os("BAREKRNL_MTP_CONF").is_some();
             if conf_mode {
                 let tau: f32 = std::env::var("BAREKRNL_MTP_TAU")
                     .ok()
@@ -5976,7 +6011,6 @@ impl Qwen4Session {
                 let use_unified_step0 = {
                     let sp_ref = self.spec.as_ref().unwrap();
                     !sp_ref.mtp_pending_tokens.is_empty()
-                        && std::env::var_os("BAREKRNL_MTP_UNIFIED").is_some()
                         && std::env::var_os("BAREKRNL_NO_MTP_UNIFIED").is_none()
                         && sp_ref.mtp_pending_tokens.len() + 1 <= VERIFY_MAX_M
                         && sp_ref.mtp_pending_base_pos + sp_ref.mtp_pending_tokens.len()
@@ -6191,7 +6225,6 @@ impl Qwen4Session {
             let use_unified_step0 = {
                 let sp_ref = self.spec.as_ref().unwrap();
                 !sp_ref.mtp_pending_tokens.is_empty()
-                    && std::env::var_os("BAREKRNL_MTP_UNIFIED").is_some()
                     && std::env::var_os("BAREKRNL_NO_MTP_UNIFIED").is_none()
                     && sp_ref.mtp_pending_tokens.len() + 1 <= VERIFY_MAX_M
                     && sp_ref.mtp_pending_base_pos + sp_ref.mtp_pending_tokens.len()
@@ -6413,6 +6446,11 @@ impl Qwen4Session {
             let _ = self.model.wait_all_experts_ready()?;
         }
         self.ensure_spec_state()?;
+        if std::env::var_os("BAREKRNL_NO_WARMUP").is_none()
+            && std::env::var_os("BAREKRNL_NO_GRAPH_WARMUP").is_none()
+        {
+            self.warmup_graphs()?;
+        }
         let mut ssd = SsdL3Drafter::new();
         ssd.pin_to_ccd0();
         ssd.ingest(prompt_tokens);
@@ -6480,12 +6518,16 @@ impl Qwen4Session {
             }
             // Commit trunk state (copies untouched sp.h_m[chunk - 1] -> mtp_h_trunk_last) BEFORE MTP runs.
             self.commit_verify_batch(sub, chunk)?;
+            self.flush_pending_gdn_commit()?;
             if mtp_has_weights {
                 if p_idx > 0 {
                     self.sync_mtp_batch(h_feed_ptr, sub, p_idx - 1)?;
                 } else if chunk > 1 {
                     self.sync_mtp_batch(h_feed_ptr, &sub[1..], p_idx)?;
                 }
+            }
+            if p_idx + chunk < prompt_tokens.len() {
+                self.rt.sync_stream_fast()?;
             }
             p_idx += chunk;
         }
@@ -6629,8 +6671,7 @@ impl Qwen4Session {
             GRAPH_MTP_CAPTURES.store(0, std::sync::atomic::Ordering::Relaxed);
             GRAPH_MTP_CAPTURE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        let conf_mode = std::env::var_os("BAREKRNL_MTP_NO_CONF").is_none();
-        let max_ssd_k = draft_k.clamp(1, VERIFY_MAX_M - 1);
+        let conf_mode = std::env::var_os("BAREKRNL_MTP_CONF").is_some();
         let max_mtp_env = std::env::var("BAREKRNL_MTP_MAX_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
@@ -6639,7 +6680,12 @@ impl Qwen4Session {
         } else if conf_mode {
             draft_k.clamp(1, (VERIFY_MAX_M - 1).min(12))
         } else {
-            draft_k.clamp(1, (VERIFY_MAX_M - 1).min(12))
+            draft_k.clamp(1, 4)
+        };
+        let max_ssd_k = if conf_mode {
+            draft_k.clamp(1, VERIFY_MAX_M - 1)
+        } else {
+            max_mtp_cap
         };
         let min_mtp_k = 2usize.min(max_mtp_cap);
         let mut cur_mtp_k = if conf_mode {
@@ -6768,8 +6814,7 @@ impl Qwen4Session {
                 let n_sync = accepted.len() - 1;
                 let base_p = self.pos - accepted.len();
                 let hm_ptr = self.spec.as_ref().unwrap().h_m.ptr;
-                if std::env::var_os("BAREKRNL_MTP_UNIFIED").is_some()
-                    && std::env::var_os("BAREKRNL_NO_MTP_UNIFIED").is_none()
+                if std::env::var_os("BAREKRNL_NO_MTP_UNIFIED").is_none()
                     && n_sync + 1 <= VERIFY_MAX_M
                 {
                     let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;

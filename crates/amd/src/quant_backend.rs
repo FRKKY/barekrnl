@@ -287,6 +287,86 @@ impl QuantBackend for GgufBackend {
     }
 }
 
+/// Batched NVFP4 bit-plane dense linear weight backed by `nvfp4_bpsp_gemm_m_k` / `nvfp4_bpsp_gemv_k`.
+pub struct Nvfp4DenseWeight {
+    pub plane_h: Arc<HipDevBuf>,
+    pub plane_l: Arc<HipDevBuf>,
+    pub scales_e4m3: Arc<HipDevBuf>,
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub use_plane_l: bool,
+}
+
+impl DenseLinearWeight for Nvfp4DenseWeight {
+    fn format(&self) -> QuantFormat {
+        QuantFormat::MXFP4
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        (self.in_dim, self.out_dim)
+    }
+
+    fn gemm_m(
+        &self,
+        rt: &HipRuntime,
+        x_m_dev: u64,
+        y_m_dev: u64,
+        m_toks: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        if m_toks == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < m_toks {
+            let chunk = (m_toks - offset).min(8);
+            let xp = x_m_dev + (offset * self.in_dim * 4) as u64;
+            let yp = y_m_dev + (offset * self.out_dim * 4) as u64;
+            if chunk == 1 {
+                rt.launch_nvfp4_bpsp_gemv(
+                    self.plane_h.ptr,
+                    self.plane_l.ptr,
+                    self.scales_e4m3.ptr,
+                    xp,
+                    yp,
+                    self.out_dim as i32,
+                    self.in_dim as i32,
+                    self.use_plane_l,
+                    stream,
+                )?;
+            } else {
+                rt.launch_nvfp4_bpsp_gemm_m(
+                    self.plane_h.ptr,
+                    self.plane_l.ptr,
+                    self.scales_e4m3.ptr,
+                    xp,
+                    yp,
+                    self.out_dim as i32,
+                    self.in_dim as i32,
+                    self.use_plane_l,
+                    chunk as i32,
+                    stream,
+                )?;
+            }
+            offset += chunk;
+        }
+        Ok(())
+    }
+}
+
+pub struct Nvfp4Backend;
+impl QuantBackend for Nvfp4Backend {
+    fn kind(&self) -> ModelFormatKind {
+        ModelFormatKind::Nvfp4
+    }
+    fn name(&self) -> &str {
+        "nvfp4"
+    }
+    fn supports_format(&self, fmt: QuantFormat) -> bool {
+        matches!(fmt, QuantFormat::MXFP4 | QuantFormat::FP8E4M3FN)
+    }
+}
+
 pub struct SafeTensorsBackend;
 impl QuantBackend for SafeTensorsBackend {
     fn kind(&self) -> ModelFormatKind {

@@ -2941,7 +2941,8 @@ fn run_moe_prefill(
                     pf_stage_sync_mark(&session.rt, &PF_PROF_MOE_PREP_NS, &mut t_moe_anchor)?;
 
                     if moe.experts_gate.is_front == moe.experts_up.is_front
-                        && std::env::var_os("BAREKRNL_MOE_192_TD_PAIR").is_some()
+                        && (b_toks > 512 || std::env::var_os("BAREKRNL_MOE_192_TD_PAIR").is_some())
+                        && std::env::var_os("BAREKRNL_NO_MOE_192_TD_PAIR").is_none()
                     {
                         let mut pair_td = [
                             &mut eg_t as *mut _ as *mut c_void,

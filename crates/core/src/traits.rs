@@ -42,6 +42,7 @@ pub enum QuantFormat {
     Q4_K,
     IQ4_XS,
     MXFP4,
+    NVFP4,
     EXL3,
 }
 

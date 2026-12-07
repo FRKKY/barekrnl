@@ -2,6 +2,7 @@
 
 pub mod c_abi;
 pub mod calibrate;
+pub mod edge0_runner;
 pub mod engine;
 pub mod graph_runner;
 pub mod qwen4_prefill;

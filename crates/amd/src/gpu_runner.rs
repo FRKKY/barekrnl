@@ -538,7 +538,7 @@ impl HipblasLtRunner {
             } else {
                 let mut algo = heur[0].algo;
                 let mut ws = heur[0].workspace_size.min(self.workspace.bytes);
-                let skip_tune = key.batch == 1 && (key.n <= 16 || key.m <= 256);
+                let skip_tune = key.m <= 256 || (key.batch == 1 && key.n <= 16);
                 if n_cand > 1 && !skip_tune {
                     let is_big = key.m >= 4096;
                     let use_mtune = key.m > 8192 || (!is_big && key.m > 1024);
@@ -1024,7 +1024,23 @@ impl HipRuntime {
                     "argmax_m_from_partial_f32",
                 ][..],
             ),
-            ("nvfp4_bpsp.hsaco", &["nvfp4_repack_planes_k", "nvfp4_bpsp_gemv_k"][..]),
+            (
+                "nvfp4_bpsp.hsaco",
+                &[
+                    "nvfp4_repack_planes_k",
+                    "nvfp4_bpsp_gemv_k",
+                    "nvfp4_bpsp_gemm_m_k",
+                    "ggml_nvfp4_gemv_m_k",
+                    "ggml_nvfp4_latent_moe_gu_swiglu_k",
+                    "ggml_nvfp4_latent_moe_down_k",
+                    "q8_0_latent_down_f32_k",
+                    "q8_0_latent_up_combine_k",
+                    "edge0_hc_norm_f32_k",
+                    "edge0_hc_act_f32_k",
+                    "edge0_hc_mix_f32_k",
+                    "edge0_gdn_step_full_f32",
+                ][..],
+            ),
             ("gemm_skinny.hsaco", &["gemm_skinny_bf16", "gemm_skinny_wmma16_bf16"][..]),
             ("gemm_prefill.hsaco", &["gemm_prefill_bf16_wmma"][..]),
             ("flash_attn.hsaco", &["flash_attn_decode_bf16", "flash_attn_verify_mask_bf16"][..]),
@@ -2392,6 +2408,237 @@ impl HipRuntime {
         ];
         self.launch_kernel(
             "nvfp4_bpsp_gemv_k",
+            ((rows as u32).div_ceil(8), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ggml_nvfp4_gemv_m(
+        &self,
+        w_nvfp4_dev: u64,
+        x_dev: u64,
+        y_dev: u64,
+        tensor_scale: f32,
+        rows: i32,
+        cols: i32,
+        m_toks: i32,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let mut wp = w_nvfp4_dev;
+        let mut xp = x_dev;
+        let mut yp = y_dev;
+        let mut ts = tensor_scale;
+        let mut r = rows;
+        let mut c = cols;
+        let mut mi = m_toks;
+        let mut args = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut ts as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "ggml_nvfp4_gemv_m_k",
+            ((rows as u32).div_ceil(8), m_toks.max(1) as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ggml_nvfp4_latent_moe_layer(
+        &self,
+        layer_experts_dev: u64,
+        up_off: u64,
+        down_off: u64,
+        blob_bytes: u64,
+        d_q8_dev: u64,
+        u_q8_dev: u64,
+        labels_l_dev: u64,
+        x_f32_dev: u64,
+        expert_ids_dev: u64,
+        expert_wts_dev: u64,
+        y_sh_opt_dev: u64,
+        sh_weight_opt_dev: u64,
+        x_lat_dev: u64,
+        mid_dev: u64,
+        y_lat_dev: u64,
+        y_out_dev: u64,
+        top_k: i32,
+        n_groups: i32,
+        ell: i32,
+        inter: i32,
+        hidden: i32,
+        m_toks: i32,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let d_out_rows = n_groups * ell;
+        let (mut dp, mut xp, mut xl, mut dr, mut hid, mut mi) =
+            (d_q8_dev, x_f32_dev, x_lat_dev, d_out_rows, hidden, m_toks);
+        let mut d_args = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut xl as *mut _ as *mut c_void,
+            &mut dr as *mut _ as *mut c_void,
+            &mut hid as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "q8_0_latent_down_f32_k",
+            ((d_out_rows as u32).div_ceil(8), m_toks.max(1) as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut d_args,
+        )?;
+
+        let routes = (m_toks * top_k).max(1) as u32;
+        let (
+            mut exp_b,
+            mut uo,
+            mut bb,
+            mut eids,
+            mut lbl,
+            mut mp,
+            mut tk,
+            mut ng,
+            mut el,
+            mut ii,
+        ) = (
+            layer_experts_dev,
+            up_off,
+            blob_bytes,
+            expert_ids_dev,
+            labels_l_dev,
+            mid_dev,
+            top_k,
+            n_groups,
+            ell,
+            inter,
+        );
+        let mut gu_args = [
+            &mut exp_b as *mut _ as *mut c_void,
+            &mut uo as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut eids as *mut _ as *mut c_void,
+            &mut lbl as *mut _ as *mut c_void,
+            &mut xl as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut ng as *mut _ as *mut c_void,
+            &mut el as *mut _ as *mut c_void,
+            &mut ii as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "ggml_nvfp4_latent_moe_gu_swiglu_k",
+            ((inter as u32).div_ceil(8), routes, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut gu_args,
+        )?;
+
+        let (mut doff, mut ylp) = (down_off, y_lat_dev);
+        let mut dn_args = [
+            &mut exp_b as *mut _ as *mut c_void,
+            &mut doff as *mut _ as *mut c_void,
+            &mut uo as *mut _ as *mut c_void,
+            &mut bb as *mut _ as *mut c_void,
+            &mut eids as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut ylp as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut el as *mut _ as *mut c_void,
+            &mut ii as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "ggml_nvfp4_latent_moe_down_k",
+            ((ell as u32).div_ceil(8), routes, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut dn_args,
+        )?;
+
+        let (mut up, mut ewts, mut ysh, mut swp, mut yop) = (
+            u_q8_dev,
+            expert_wts_dev,
+            y_sh_opt_dev,
+            sh_weight_opt_dev,
+            y_out_dev,
+        );
+        let mut uc_args = [
+            &mut up as *mut _ as *mut c_void,
+            &mut ylp as *mut _ as *mut c_void,
+            &mut eids as *mut _ as *mut c_void,
+            &mut ewts as *mut _ as *mut c_void,
+            &mut lbl as *mut _ as *mut c_void,
+            &mut ysh as *mut _ as *mut c_void,
+            &mut swp as *mut _ as *mut c_void,
+            &mut yop as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut ng as *mut _ as *mut c_void,
+            &mut el as *mut _ as *mut c_void,
+            &mut hid as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "q8_0_latent_up_combine_k",
+            ((hidden as u32).div_ceil(8), m_toks.max(1) as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut uc_args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_bpsp_gemm_m(
+        &self,
+        plane_h_dev: u64,
+        plane_l_dev: u64,
+        scales_e4m3_dev: u64,
+        x_m_dev: u64,
+        y_m_dev: u64,
+        rows: i32,
+        cols: i32,
+        use_plane_l: bool,
+        m_toks: i32,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let mut ph = plane_h_dev;
+        let mut pl = plane_l_dev;
+        let mut sc = scales_e4m3_dev;
+        let mut xp = x_m_dev;
+        let mut yp = y_m_dev;
+        let mut r = rows;
+        let mut c = cols;
+        let mut upl: i32 = if use_plane_l { 1 } else { 0 };
+        let mut mi = m_toks;
+        let mut args = [
+            &mut ph as *mut _ as *mut c_void,
+            &mut pl as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut upl as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel(
+            "nvfp4_bpsp_gemm_m_k",
             ((rows as u32).div_ceil(8), 1, 1),
             (256, 1, 1),
             0,

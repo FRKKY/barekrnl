@@ -25,10 +25,17 @@ impl Tokenizer {
         let v: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("parse tokenizer.json: {e}"))?;
 
-        let vocab_obj = v
-            .pointer("/model/vocab")
-            .and_then(|x| x.as_object())
-            .ok_or("missing /model/vocab in tokenizer.json")?;
+        let vocab_obj = match v.pointer("/model/vocab").and_then(|x| x.as_object()) {
+            Some(obj) => obj,
+            None => {
+                if let Some(dir) = path.parent()
+                    && dir.join("vocab.json").exists()
+                {
+                    return Self::from_gpt2_dir(dir);
+                }
+                return Err("missing /model/vocab in tokenizer.json".into());
+            }
+        };
 
         let mut max_id = 0usize;
         for val in vocab_obj.values() {
@@ -126,6 +133,138 @@ impl Tokenizer {
         })
     }
 
+    /// Load a standalone GPT2/Qwen35 tokenizer directory containing `vocab.json`, `merges.txt`,
+    /// optional `tokenizer.json` manifest (`special_ids`), and optional `token_type.json`.
+    pub fn from_gpt2_dir(dir: &Path) -> Result<Self, String> {
+        let vocab_path = dir.join("vocab.json");
+        let vocab_raw = std::fs::read_to_string(&vocab_path)
+            .map_err(|e| format!("read {}: {e}", vocab_path.display()))?;
+        let vocab_map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&vocab_raw)
+            .map_err(|e| format!("parse {}: {e}", vocab_path.display()))?;
+
+        let mut max_id = 0usize;
+        for val in vocab_map.values() {
+            if let Some(id) = val.as_u64() {
+                max_id = max_id.max(id as usize);
+            }
+        }
+        let manifest: Option<serde_json::Value> = dir
+            .join("tokenizer.json")
+            .exists()
+            .then(|| std::fs::read_to_string(dir.join("tokenizer.json")).ok())
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok());
+        if let Some(vs) = manifest
+            .as_ref()
+            .and_then(|m| m.get("vocab_size"))
+            .and_then(|u| u.as_u64())
+            && (vs as usize) > 0
+        {
+            max_id = max_id.max(vs as usize - 1);
+        }
+
+        let mut id_to_token = vec![String::new(); max_id + 1];
+        let mut token_to_id = HashMap::with_capacity(max_id + 1);
+        for (tok, id_v) in vocab_map {
+            if let Some(id) = id_v.as_u64() {
+                let idx = id as usize;
+                if idx < id_to_token.len() {
+                    id_to_token[idx] = tok.clone();
+                }
+                token_to_id.insert(tok, id as u32);
+            }
+        }
+
+        let mut merge_ranks = HashMap::new();
+        let merges_path = dir.join("merges.txt");
+        if merges_path.exists() {
+            let merges_raw = std::fs::read_to_string(&merges_path)
+                .map_err(|e| format!("read {}: {e}", merges_path.display()))?;
+            for line in merges_raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                if let Some((a, b)) = trimmed.split_once(' ') {
+                    let rank = merge_ranks.len();
+                    merge_ranks.insert((a.to_string(), b.to_string()), rank);
+                }
+            }
+        }
+
+        let mut added_tokens: Vec<(String, u32)> = Vec::new();
+        let mut seen_added: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if let Some(tt_raw) = dir
+            .join("token_type.json")
+            .exists()
+            .then(|| std::fs::read_to_string(dir.join("token_type.json")).ok())
+            .flatten()
+            && let Ok(types) = serde_json::from_str::<Vec<i64>>(&tt_raw)
+        {
+            for (idx, &t) in types.iter().enumerate() {
+                if t == 3
+                    && idx < id_to_token.len()
+                    && !id_to_token[idx].is_empty()
+                    && seen_added.insert(idx as u32)
+                {
+                    added_tokens.push((id_to_token[idx].clone(), idx as u32));
+                }
+            }
+        }
+        for sym in [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<|eot_id|>",
+            "</s>",
+            "<s>",
+        ] {
+            if let Some(&id) = token_to_id.get(sym)
+                && seen_added.insert(id)
+            {
+                added_tokens.push((sym.to_string(), id));
+            }
+        }
+        added_tokens.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+
+        let bos_id = manifest
+            .as_ref()
+            .and_then(|m| m.pointer("/special_ids/tokenizer.ggml.bos_token_id"))
+            .and_then(|u| u.as_u64())
+            .map(|x| x as u32)
+            .or_else(|| token_to_id.get("<s>").or_else(|| token_to_id.get("<bos>")).copied());
+
+        let mut eos_ids = Vec::new();
+        if let Some(id) = manifest
+            .as_ref()
+            .and_then(|m| m.pointer("/special_ids/tokenizer.ggml.eos_token_id"))
+            .and_then(|u| u.as_u64())
+        {
+            eos_ids.push(id as u32);
+        }
+        for sym in ["<|im_end|>", "<|endoftext|>", "</s>", "<|eot_id|>"] {
+            if let Some(&id) = token_to_id.get(sym)
+                && !eos_ids.contains(&id)
+            {
+                eos_ids.push(id);
+            }
+        }
+
+        Ok(Self {
+            id_to_token,
+            token_to_id,
+            merge_ranks,
+            added_tokens,
+            bos_id,
+            eos_ids,
+            byte_level_bpe: true,
+        })
+    }
+
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, String> {
         let arr = match gguf.metadata.get("tokenizer.ggml.tokens") {
             Some(GgufValue::Array(a)) => a,
@@ -158,6 +297,14 @@ impl Tokenizer {
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.as_usize())
             .map(|x| x as u32);
+        let mut eos_ids: Vec<u32> = eos_id.into_iter().collect();
+        for sym in ["<|im_end|>", "<|endoftext|>", "</s>", "<|eot_id|>"] {
+            if let Some(&id) = token_to_id.get(sym)
+                && !eos_ids.contains(&id)
+            {
+                eos_ids.push(id);
+            }
+        }
 
         let mut added_tokens: Vec<(String, u32)> = id_to_token
             .iter()
@@ -173,7 +320,7 @@ impl Tokenizer {
             merge_ranks,
             added_tokens,
             bos_id,
-            eos_ids: eos_id.into_iter().collect(),
+            eos_ids,
             byte_level_bpe: true,
         })
     }
