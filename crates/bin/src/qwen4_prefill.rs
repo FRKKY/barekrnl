@@ -50,6 +50,7 @@ fn trace_sync(rt: &HipRuntime, trace: bool, label: impl std::fmt::Display) -> Re
 
 pub const PREFILL_CHUNK_CAP: usize = 16384;
 pub const RADIX_CKPT_STRIDE: usize = 128;
+const FAST_PREFILL_MIN_B: usize = 24;
 
 #[inline]
 fn pf_stage_prof_enabled() -> bool {
@@ -306,7 +307,7 @@ pub(crate) struct PrefillWorkspace {
     ple_e_uma: UmaSlab,
     ple_e_f16_uma: UmaSlab,
 
-    h_chunk: HipDevBuf,
+    pub(crate) h_chunk: HipDevBuf,
     x_chunk: HipDevBuf,
     x_chunk_f16: HipDevBuf,
     hc_down: HipDevBuf,
@@ -725,7 +726,7 @@ fn uses_hipblaslt_epilogue(
     b_toks: usize,
 ) -> bool {
     !use_dense_192(rt, w, b_toks)
-        && b_toks > 64
+        && b_toks >= FAST_PREFILL_MIN_B
         && rt.api.has_hipblaslt()
         && w_f16_tmp.is_some_and(|(_, bytes)| w.in_dim * w.out_dim * 2 <= bytes)
         && y_raw_f16_tmp.is_some_and(|(_, bytes)| b_toks * w.out_dim * 2 <= bytes)
@@ -806,7 +807,7 @@ fn launch_exl3_wmma_dense(
             &mut d192_args,
         );
     }
-    if b_toks > 64
+    if b_toks >= FAST_PREFILL_MIN_B
         && let Some((tmp_ptr, tmp_bytes)) = w_f16_tmp
         && w.in_dim * w.out_dim * 2 <= tmp_bytes
     {
@@ -1695,7 +1696,7 @@ fn run_moe_prefill(
     pf_stage_sync_mark(&session.rt, &PF_PROF_HC_MOE_NS, &mut t_moe_anchor)?;
     trace_sync(&session.rt, trace, format!("L{layer_idx} moe_hc"))?;
 
-    let use_f16_router = b_toks > 64 && session.rt.api.has_hipblaslt();
+    let use_f16_router = b_toks >= FAST_PREFILL_MIN_B && session.rt.api.has_hipblaslt();
     let router_n_pad = (cfg.num_experts + 1).next_multiple_of(16);
     if b_toks > 16 && session.rt.api.has_hipblaslt() {
         session.rt.hipblaslt_gemm_f16(
@@ -1825,7 +1826,7 @@ fn run_moe_prefill(
     let mut ak_opt = if session.adaptive.enabled { pf.active_k.ptr } else { 0u64 };
     let mut bi = b_toks as i32;
     let mut hidi = d as i32;
-    let use_packed_moe = b_toks > 64;
+    let use_packed_moe = b_toks >= FAST_PREFILL_MIN_B;
     let use_hipblaslt_shared = use_packed_moe && session.rt.api.has_hipblaslt();
     let include_shared = if use_hipblaslt_shared { 0i32 } else { 1i32 };
     let use_moe_lt = b_toks >= 512
@@ -1837,7 +1838,7 @@ fn run_moe_prefill(
         && moe.experts_up.cb_id == 0
         && moe.experts_down.k2 == 8
         && moe.experts_down.cb_id == 0;
-    let use_moe_192_gen = b_toks > 64
+    let use_moe_192_gen = b_toks >= FAST_PREFILL_MIN_B
         && !use_moe_lt
         && !use_moe_k4_raw
         && matches!(moe.experts_gate.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
@@ -1847,7 +1848,7 @@ fn run_moe_prefill(
         && matches!(moe.experts_down.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
         && moe.experts_down.cb_id == 0
         && std::env::var_os("BAREKRNL_NO_MOE_192_GEN").is_none();
-    let use_moe_96_k4 = b_toks > 64 && !use_moe_lt && use_moe_k4_raw;
+    let use_moe_96_k4 = b_toks >= FAST_PREFILL_MIN_B && !use_moe_lt && use_moe_k4_raw;
     let use_moe_192_trio =
         (use_moe_96_k4 && std::env::var_os("BAREKRNL_MOE_SPLIT96").is_none()) || use_moe_192_gen;
     let use_atomic_down = use_moe_96_k4
@@ -1902,10 +1903,11 @@ fn run_moe_prefill(
         && std::env::var_os("BAREKRNL_MOE_TD_IU4").is_some()
         && d.is_multiple_of(128)
         && inter.is_multiple_of(128);
-    let use_y_moe_i8 = use_moe_192_td_iu4
+    let use_y_moe_i8 = b_toks > 64
+        && use_moe_192_td_iu4
         && h_f16_active
         && std::env::var_os("BAREKRNL_YMOE_F16").is_none();
-    let m_tile = if b_toks <= 64 {
+    let m_tile = if b_toks < FAST_PREFILL_MIN_B {
         16usize
     } else if use_moe_wht_fused {
         96usize
@@ -4870,7 +4872,7 @@ impl Qwen4Session {
                     (u0, u1, u2)
                 })
                 .collect();
-            if b_toks < 32 {
+            if b_toks <= 64 {
                 let ple_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_uma.host_ptr() as *mut f32, b_toks * d) };
                 let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_f16_uma.host_ptr() as *mut u16, b_toks * d) };
                 for (m, &(u0, u1, u2)) in triples.iter().enumerate() {
@@ -5309,7 +5311,7 @@ impl Qwen4Session {
                         && in_proj_z.in_dim.is_multiple_of(128)
                         && in_proj_z.out_dim.is_multiple_of(128);
                     let mut aux_ab_launched = false;
-                    let use_iu4_gdn_proj = use_wht_gdn && prefill_iu4_layer_enabled(l, self.model.layers.len());
+                    let use_iu4_gdn_proj = use_wht_gdn && b_toks > 64 && prefill_iu4_layer_enabled(l, self.model.layers.len());
                     if use_iu4_gdn_proj
                         && b_toks > 16
                         && self.rt.api.has_hipblaslt()
@@ -5462,7 +5464,7 @@ impl Qwen4Session {
                             )?;
                         }
                         let qkv_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_qkv, w_tmp, y_tmp, b_toks);
-                        let z_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
+                        let z_f16 = b_toks > 64 && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
                         let fz = b_toks > 64 && z_f16;
                         launch_exl3_wmma_dense(&self.rt, in_proj_qkv, pf.xh_a.ptr, pf.qkv_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qkv_f16, stream)?;
                         if fz {
@@ -6060,7 +6062,8 @@ impl Qwen4Session {
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (out_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
-                        if prefill_iu4_layer_enabled(l, self.model.layers.len())
+                        if (b_toks > 64 || (l >= 4 && l + 2 < self.model.layers.len()))
+                            && prefill_iu4_layer_enabled(l, self.model.layers.len())
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                         {
                             let hc_opt = if fuse_iu4_hc {
@@ -6246,7 +6249,7 @@ impl Qwen4Session {
                         && indexer_qk_proj.in_dim.is_multiple_of(128)
                         && indexer_qk_proj.out_dim.is_multiple_of(128);
                     let qsa_q_is_f16 =
-                        if use_wht_qsa && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
+                        if use_wht_qsa && b_toks > 64 && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
                         if std::env::var_os("BAREKRNL_IU4_ALL_QSA").is_none() {
                             let max_kv_w_bytes = k_proj
                                 .out_dim
@@ -6960,7 +6963,8 @@ impl Qwen4Session {
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (o_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
-                        if prefill_iu4_layer_enabled(l, self.model.layers.len())
+                        if (b_toks > 64 || (l >= 4 && l + 2 < self.model.layers.len()))
+                            && prefill_iu4_layer_enabled(l, self.model.layers.len())
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                         {
                             let hc_opt = if fuse_iu4_hc {
@@ -7355,12 +7359,22 @@ impl Qwen4Session {
         }
     }
 
-    /// Chunked WMMA + WY-GDN + FA2 prefill (`B <= 8192`) with optional 256-tok HybridRadixCache reuse.
+    /// Chunked WMMA + WY-GDN + FA2 prefill (`B <= 8192`) with optional HybridRadixCache reuse.
     /// Returns `(first_next_token, cached_prefix_tokens, elapsed_ms)`.
     pub fn prefill_chunked(
         &mut self,
         tokens: &[u32],
+        cache: Option<&mut HybridRadixCache>,
+    ) -> Result<(u32, usize, f64), String> {
+        self.prefill_chunked_with_mtp_mode(tokens, cache, true, false)
+    }
+
+    pub fn prefill_chunked_with_mtp_mode(
+        &mut self,
+        tokens: &[u32],
         mut cache: Option<&mut HybridRadixCache>,
+        warm_mtp_now: bool,
+        defer_single_chunk_mtp: bool,
     ) -> Result<(u32, usize, f64), String> {
         if tokens.is_empty() {
             return Err("empty prompt for prefill_chunked".into());
@@ -7389,10 +7403,13 @@ impl Qwen4Session {
             .unwrap_or(PREFILL_CHUNK_CAP);
         let rem = tokens.len() - start;
         self.ensure_prefill_workspace(rem.min(chunk_cap))?;
-        let warm_mtp = start == 0
+        let mtp_enabled = start == 0
             && self.model.mtp.is_some()
             && self.spec.is_some()
             && std::env::var_os("BAREKRNL_NO_PF_MTP_WARM").is_none();
+        let warm_mtp = warm_mtp_now && mtp_enabled;
+        let single_chunk = tokens.len() <= chunk_cap;
+        let keep_all_h = warm_mtp || (defer_single_chunk_mtp && single_chunk && mtp_enabled);
         if let Some(ref mut sp) = self.spec {
             sp.mtp_warmed_pos = usize::MAX;
         }
@@ -7413,7 +7430,7 @@ impl Qwen4Session {
                         &tokens[cur..end],
                         false,
                         None,
-                        warm_mtp,
+                        keep_all_h,
                     )?;
                     if warm_mtp && end > cur {
                         let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
@@ -7425,7 +7442,7 @@ impl Qwen4Session {
                 c.insert_checkpoint(&tokens[..penult], ckpt);
                 let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
                 next_tok = tok_id;
-                if warm_mtp {
+                if warm_mtp || (defer_single_chunk_mtp && single_chunk && mtp_enabled) {
                     let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
                     let stream = self.rt.stream;
                     let h_trunk_last_ptr = self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
@@ -7441,10 +7458,12 @@ impl Qwen4Session {
                         },
                         "copy prefill h_buf -> mtp_h_trunk_last",
                     )?;
-                    self.rt.sync_stream_fast()?;
-                    let sp = self.spec.as_mut().unwrap();
-                    sp.mtp_pos = penult;
-                    sp.mtp_warmed_pos = tokens.len();
+                    if warm_mtp {
+                        self.rt.sync_stream_fast()?;
+                        let sp = self.spec.as_mut().unwrap();
+                        sp.mtp_pos = penult;
+                        sp.mtp_warmed_pos = tokens.len();
+                    }
                 }
             }
         } else {
@@ -7456,7 +7475,7 @@ impl Qwen4Session {
                     &tokens[cur..end],
                     is_last,
                     None,
-                    warm_mtp,
+                    keep_all_h,
                 )?;
                 if is_last {
                     next_tok = tok_id;
@@ -7488,6 +7507,22 @@ impl Qwen4Session {
                         sp.mtp_pos = tokens.len() - 1;
                         sp.mtp_warmed_pos = tokens.len();
                     }
+                } else if defer_single_chunk_mtp && single_chunk && mtp_enabled && is_last {
+                    let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
+                    let stream = self.rt.stream;
+                    let h_trunk_last_ptr = self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
+                    self.rt.api.check(
+                        unsafe {
+                            (self.rt.api.hip_memcpy_async)(
+                                h_trunk_last_ptr as *mut c_void,
+                                self.h_buf.ptr as *const c_void,
+                                w_dim * 4,
+                                HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                stream,
+                            )
+                        },
+                        "copy deferred prefill h_buf -> mtp_h_trunk_last",
+                    )?;
                 }
                 cur = end;
             }
@@ -7498,6 +7533,25 @@ impl Qwen4Session {
 
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok((next_tok, start, ms))
+    }
+
+    pub(crate) fn warm_mtp_from_prefill_h_chunk(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if tokens.len() < 2 || self.model.mtp.is_none() || self.spec.is_none() {
+            return Ok(());
+        }
+        let Some(ref pf) = self.prefill else {
+            return Ok(());
+        };
+        if tokens.len() > pf.chunk_cap {
+            return Ok(());
+        }
+        let pf_h_ptr = pf.h_chunk.ptr;
+        self.sync_mtp_batch(pf_h_ptr, &tokens[1..], 0)?;
+        self.rt.sync_stream_fast()?;
+        let sp = self.spec.as_mut().unwrap();
+        sp.mtp_pos = tokens.len() - 1;
+        sp.mtp_warmed_pos = tokens.len();
+        Ok(())
     }
 
     /// Compare chunked prefill final logits vs token-by-token serial decode (`KLD < 1e-5`).

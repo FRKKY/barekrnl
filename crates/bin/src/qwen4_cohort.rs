@@ -1,10 +1,13 @@
-use crate::qwen4_prefill::{HybridRadixCache, RADIX_CKPT_STRIDE};
-use crate::qwen4_runner::{AttnState, Qwen4Session, alloc_attn_states, reset_attn_states};
+use crate::qwen4_prefill::{HybridRadixCache, PREFILL_CHUNK_CAP, RADIX_CKPT_STRIDE};
+use crate::qwen4_runner::{
+    AttnState, QsaLayerState, Qwen4Session, alloc_attn_states, reset_attn_states_on,
+};
 use crate::qwen4_spec::{
     DraftCalibration, DraftPlan, VERIFY_MAX_M, run_hc_read_m, run_moe_layer_m, run_qsa_out_m,
     run_qsa_proj_m, run_qsa_slot_kv_attend_m,
 };
 use barekrnl_amd::HipDevBuf;
+use barekrnl_amd::hip_ffi::HIP_MEMCPY_DEVICE_TO_DEVICE;
 use barekrnl_amd::qwen4_model::Qwen4AttnWeights;
 use barekrnl_core::traits::UnifiedBuffer;
 use barekrnl_decode::spec::SsdL3Drafter;
@@ -22,13 +25,17 @@ use tokio::sync::mpsc as tokio_mpsc;
 pub const MAX_COHORT_SESSIONS: usize = 8;
 const PREFILL_INTERLEAVE_CHUNK: usize = 256;
 
-/// Isolated per-session KV + GDN + PLE recurrent GPU buffers.
+/// Isolated per-session KV + GDN + PLE + MTP recurrent GPU buffers.
 pub(crate) struct SessionSlot {
     pub(crate) attn_states: Vec<AttnState>,
     pub(crate) ple_hist: HipDevBuf,
     pub(crate) pos: usize,
     pub(crate) token_history: Vec<u32>,
     pub(crate) resident_tokens: Vec<u32>,
+    pub(crate) mtp_qsa_state: Option<QsaLayerState>,
+    pub(crate) mtp_h_trunk_last: Option<HipDevBuf>,
+    pub(crate) mtp_pos: usize,
+    pub(crate) mtp_warmed_pos: usize,
 }
 
 unsafe impl Send for SessionSlot {}
@@ -41,20 +48,49 @@ impl SessionSlot {
         ple_hist.zero()?;
         let attn_states =
             alloc_attn_states(&sess.rt, &sess.model, sess.max_seq, sess.qsa_kv_f16)?;
+        let (mtp_qsa_state, mtp_h_trunk_last) = if sess.model.mtp.is_some() {
+            let qst = QsaLayerState::alloc(
+                &sess.rt,
+                cfg,
+                sess.max_seq,
+                sess.qsa_kv_f16,
+                VERIFY_MAX_M,
+            )?;
+            let w_dim = cfg.hc_count * cfg.hidden_size;
+            let hb = HipDevBuf::alloc(sess.rt.api.clone(), w_dim * 4)?;
+            hb.zero()?;
+            (Some(qst), Some(hb))
+        } else {
+            (None, None)
+        };
         Ok(Self {
             attn_states,
             ple_hist,
             pos: 0,
             token_history: Vec::with_capacity(1024),
             resident_tokens: Vec::new(),
+            mtp_qsa_state,
+            mtp_h_trunk_last,
+            mtp_pos: 0,
+            mtp_warmed_pos: usize::MAX,
         })
     }
 
-    pub(crate) fn reset(&mut self) -> Result<(), String> {
+    pub(crate) fn reset(&mut self, stream: barekrnl_amd::hip_ffi::HipStream) -> Result<(), String> {
         self.pos = 0;
         self.token_history.clear();
-        self.ple_hist.zero()?;
-        reset_attn_states(&self.attn_states)
+        self.ple_hist.zero_async(stream)?;
+        reset_attn_states_on(&self.attn_states, stream)?;
+        self.mtp_pos = 0;
+        self.mtp_warmed_pos = usize::MAX;
+        if let Some(ref q) = self.mtp_qsa_state {
+            // k_cache/v_cache/idx_k_* are written at 0..=pos before read.
+            q.sel_lens.zero_async(stream)?;
+        }
+        if let Some(ref hb) = self.mtp_h_trunk_last {
+            hb.zero_async(stream)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn swap_with_session(&mut self, sess: &mut Qwen4Session) {
@@ -68,7 +104,12 @@ impl SessionSlot {
             cache.invalidate(sess.dense_graph_key);
         }
         if let Some(ref mut sp) = sess.spec {
-            sp.mtp_warmed_pos = usize::MAX;
+            std::mem::swap(&mut self.mtp_qsa_state, &mut sp.mtp_qsa_state);
+            if let Some(ref mut hb) = self.mtp_h_trunk_last {
+                std::mem::swap(hb, &mut sp.mtp_h_trunk_last);
+            }
+            std::mem::swap(&mut self.mtp_pos, &mut sp.mtp_pos);
+            std::mem::swap(&mut self.mtp_warmed_pos, &mut sp.mtp_warmed_pos);
             sp.state_bank = 0;
             sp.pending_gdn_n = 0;
             sp.mtp_pending_tokens.clear();
@@ -93,7 +134,7 @@ impl Qwen4Session {
     ) -> Result<CohortStepOut, String> {
         let singles: Vec<[u32; 1]> = tokens.iter().map(|&t| [t]).collect();
         let slices: Vec<&[u32]> = singles.iter().map(|a| &a[..]).collect();
-        self.forward_cohort_core(slots, &slices, greedy_only)
+        self.forward_cohort_core(slots, &slices, greedy_only, None)
     }
 
     /// Execute one batched multi-session speculative verify+commit step (`sum(slot_tokens[i].len()) <= 8`).
@@ -103,11 +144,359 @@ impl Qwen4Session {
         &mut self,
         slots: &mut [Option<&mut SessionSlot>],
         slot_tokens: &[&[u32]],
+        mtp_drafted: Option<&[bool]>,
     ) -> Result<Vec<Vec<u32>>, String> {
-        match self.forward_cohort_core(slots, slot_tokens, true)? {
+        match self.forward_cohort_core(slots, slot_tokens, true, mtp_drafted)? {
             CohortStepOut::GreedyAccepted(acc) => Ok(acc),
             CohortStepOut::Logits(_) => Err("unreachable logits in greedy spec cohort".into()),
         }
+    }
+
+    /// Batched multi-slot native MTP draft (`B = slots.len() <= 8`) running `k_steps` steps across
+    /// active slots simultaneously with private per-slot `mtp_qsa_state`.
+    pub(crate) fn forward_cohort_mtp_draft(
+        &mut self,
+        slots: &mut [Option<&mut SessionSlot>],
+        last_tokens: &[u32],
+        k_steps: usize,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        let b_cnt = slots.len();
+        if b_cnt == 0 || b_cnt != last_tokens.len() || b_cnt > VERIFY_MAX_M || k_steps == 0 {
+            return Ok(vec![Vec::new(); b_cnt]);
+        }
+        if self.model.mtp.is_none() {
+            return Ok(vec![Vec::new(); b_cnt]);
+        }
+        self.model.wait_all_experts_ready()?;
+        if slots.iter().any(|s| s.is_none()) {
+            self.flush_pending_gdn_commit()?;
+            self.flush_pending_mtp_sync()?;
+        }
+        self.ensure_spec_state()?;
+        let mtp = self.model.mtp.as_ref().unwrap();
+        let sp = self.spec.as_ref().unwrap();
+        let cfg = &self.model.cfg;
+        let d = cfg.hidden_size;
+        let s = cfg.hc_count;
+        let w_dim = s * d;
+        let stream = self.rt.stream;
+        let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
+
+        let mut out_drafts: Vec<Vec<u32>> = vec![Vec::with_capacity(k_steps); b_cnt];
+        let mut cur_toks: Vec<u32> = last_tokens.to_vec();
+
+        for step in 0..k_steps {
+            let tok_slice = unsafe {
+                std::slice::from_raw_parts_mut(sp.tokens_m_uma.host_ptr() as *mut i32, b_cnt)
+            };
+            for (dst, &src) in tok_slice.iter_mut().zip(cur_toks.iter()) {
+                *dst = src as i32;
+            }
+            if step == 0 {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    let h_src = match slot.as_deref() {
+                        Some(sl) => sl
+                            .mtp_h_trunk_last
+                            .as_ref()
+                            .ok_or("slot missing mtp_h_trunk_last")?
+                            .ptr,
+                        None => sp.mtp_h_trunk_last.ptr,
+                    };
+                    let h_dst = sp.mtp_h_feed_buf.ptr + (slot_idx * w_dim * 4) as u64;
+                    self.rt.api.check(
+                        unsafe {
+                            (self.rt.api.hip_memcpy_async)(
+                                h_dst as *mut c_void,
+                                h_src as *const c_void,
+                                w_dim * 4,
+                                HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                stream,
+                            )
+                        },
+                        "gather cohort mtp_h_feed",
+                    )?;
+                }
+            } else {
+                self.rt.api.check(
+                    unsafe {
+                        (self.rt.api.hip_memcpy_async)(
+                            sp.mtp_h_feed_buf.ptr as *mut c_void,
+                            sp.h_m.ptr as *const c_void,
+                            b_cnt * w_dim * 4,
+                            HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    },
+                    "advance cohort mtp_h_feed",
+                )?;
+            }
+
+            let e_norm = sp.mtp_e_norm.as_ref().unwrap().ptr;
+            let h_norm = sp.mtp_h_norm.as_ref().unwrap().ptr;
+            let xh_emb = sp.mtp_xh_emb.as_ref().unwrap().ptr;
+            let xh_hid = sp.mtp_xh_hid.as_ref().unwrap().ptr;
+            let e_proj = sp.mtp_e_proj.as_ref().unwrap().ptr;
+            let h_proj = sp.mtp_h_proj.as_ref().unwrap().ptr;
+
+            let mut emb_p = self.model.embed_tokens_bf16.ptr;
+            let mut t_p = sp.tokens_m_uma.dev_ptr();
+            let mut ne_p = mtp.pre_fc_norm_embedding_bf16.ptr;
+            let mut hin_p = sp.mtp_h_feed_buf.ptr;
+            let mut nh_p = mtp.pre_fc_norm_hidden_f16.ptr;
+            let mut eno = e_norm;
+            let mut hno = h_norm;
+            let mut di = d as i32;
+            let mut wi = w_dim as i32;
+            let mut eps = cfg.rms_norm_eps;
+            let mut fn_args = [
+                &mut emb_p as *mut _ as *mut c_void,
+                &mut t_p as *mut _ as *mut c_void,
+                &mut ne_p as *mut _ as *mut c_void,
+                &mut hin_p as *mut _ as *mut c_void,
+                &mut nh_p as *mut _ as *mut c_void,
+                &mut eno as *mut _ as *mut c_void,
+                &mut hno as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut wi as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "mtp_fuse_norm_m_f32",
+                (2, b_cnt as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut fn_args,
+            )?;
+
+            self.rt.launch_hadamard128_in_m(
+                e_norm,
+                0,
+                &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
+                d as i32,
+                b_cnt,
+                stream,
+            )?;
+            self.rt.launch_hadamard128_in_m(
+                h_norm,
+                0,
+                &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
+                d as i32,
+                b_cnt * s,
+                stream,
+            )?;
+            let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
+            let sk = crate::qwen4_spec::front8_split_k();
+            self.rt.launch_exl3_gemm_front8_splitk(
+                mtp.fc_embedding.trellis.ptr,
+                xh_emb,
+                mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
+                f8_part,
+                e_proj,
+                d as i32,
+                d as i32,
+                mtp.fc_embedding.k2 as i32,
+                b_cnt as i32,
+                sk,
+                stream,
+            )?;
+            self.rt.launch_exl3_gemm_front8_splitk(
+                mtp.fc_hidden.trellis.ptr,
+                xh_hid,
+                mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
+                f8_part,
+                h_proj,
+                d as i32,
+                d as i32,
+                mtp.fc_hidden.k2 as i32,
+                (b_cnt * s) as i32,
+                sk,
+                stream,
+            )?;
+
+            let mut hm = sp.h_m.ptr;
+            let mut hp = h_proj;
+            let mut ep = e_proj;
+            let mut mi = b_cnt as i32;
+            let mut add_args = [
+                &mut hm as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut ep as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut wi as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "mtp_add_stream_embed_m_f32",
+                (((b_cnt * w_dim) as u32).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut add_args,
+            )?;
+
+            run_hc_read_m(self, sp, &mtp.layer.attn_hc, sp.x_m.ptr, b_cnt, stream)?;
+            let Qwen4AttnWeights::Qsa {
+                q_proj,
+                k_proj,
+                v_proj,
+                indexer_qk_proj,
+                o_proj,
+                q_norm_bf16,
+                k_norm_bf16,
+                indexer_q_norm_bf16,
+                indexer_k_norm_bf16,
+            } = &mtp.layer.attn
+            else {
+                return Err("MTP layer must be QSA".into());
+            };
+            run_qsa_proj_m(
+                self,
+                sp,
+                q_proj,
+                k_proj,
+                v_proj,
+                indexer_qk_proj,
+                &sp.mtp_ring_in,
+                b_cnt,
+                stream,
+            )?;
+            for (slot_idx, slot) in slots.iter().enumerate() {
+                let (qst, s_pos) = match slot.as_deref() {
+                    Some(sl) => (
+                        sl.mtp_qsa_state.as_ref().ok_or("slot missing mtp_qsa_state")?,
+                        sl.pos.saturating_sub(1) + step,
+                    ),
+                    None => (
+                        sp.mtp_qsa_state.as_ref().ok_or("session missing mtp_qsa_state")?,
+                        self.pos.saturating_sub(1) + step,
+                    ),
+                };
+                run_qsa_slot_kv_attend_m(
+                    self,
+                    sp,
+                    q_norm_bf16.ptr,
+                    k_norm_bf16.ptr,
+                    indexer_q_norm_bf16.ptr,
+                    indexer_k_norm_bf16.ptr,
+                    qst,
+                    s_pos,
+                    None,
+                    slot_idx,
+                    1,
+                    false,
+                    stream,
+                )?;
+            }
+            run_qsa_out_m(self, sp, o_proj, &sp.mtp_ring_out, b_cnt, stream)?;
+            run_moe_layer_m(
+                self,
+                sp,
+                &mtp.layer,
+                sp.mtp_sg_bases.as_ref().unwrap().ptr,
+                true,
+                true,
+                b_cnt,
+                None,
+                stream,
+            )?;
+            run_hc_read_m(self, sp, &mtp.final_hc, sp.x_m.ptr, b_cnt, stream)?;
+            let lm_slots = [(
+                self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
+                sp.xh_lm_m.ptr,
+            )];
+            self.rt
+                .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, b_cnt, stream)?;
+            let use_q2_head = sp.mtp_lm_q2_data.is_some()
+                && sp.mtp_lm_q2_sc.is_some()
+                && std::env::var_os("BAREKRNL_MTP_FULL_VOCAB").is_none();
+            let eval_vocab = if use_q2_head {
+                65536usize.min(cfg.vocab_size)
+            } else {
+                cfg.vocab_size
+            };
+            if use_q2_head {
+                let q2p_base = sp.mtp_lm_q2_data.as_ref().unwrap().ptr;
+                let scp_base = sp.mtp_lm_q2_sc.as_ref().unwrap().ptr;
+                let mut rows_i = eval_vocab as i32;
+                let mut cols_i = d as i32;
+                for slot_idx in 0..b_cnt {
+                    let mut q2p = q2p_base;
+                    let mut scp = scp_base;
+                    let mut xhp = sp.xh_lm_m.ptr + (slot_idx * d * 2) as u64;
+                    let mut lp = sp.logits_m.ptr + (slot_idx * eval_vocab * 4) as u64;
+                    let mut q2_args = [
+                        &mut q2p as *mut _ as *mut c_void,
+                        &mut scp as *mut _ as *mut c_void,
+                        &mut xhp as *mut _ as *mut c_void,
+                        &mut lp as *mut _ as *mut c_void,
+                        &mut rows_i as *mut _ as *mut c_void,
+                        &mut cols_i as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        "gemv_q2_128_lmhead_f32",
+                        ((eval_vocab as u32).div_ceil(8), 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut q2_args,
+                    )?;
+                }
+            } else {
+                self.rt.launch_exl3_ring_flow_m(
+                    rg_lm.jobs_dev.ptr,
+                    rg_lm.items_dev.ptr,
+                    rg_lm.n_items,
+                    b_cnt as i32,
+                    rg_lm.grid_x,
+                    stream,
+                )?;
+            }
+
+            let mut lp = sp.logits_m.ptr;
+            let mut pvp = sp.argmax_part_vals_m.ptr;
+            let mut pip = sp.argmax_part_ids_m.ptr;
+            let mut vs = eval_vocab as i32;
+            let mut ap_args = [
+                &mut lp as *mut _ as *mut c_void,
+                &mut pvp as *mut _ as *mut c_void,
+                &mut pip as *mut _ as *mut c_void,
+                &mut vs as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "argmax_partial_m_f32",
+                (128, b_cnt as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut ap_args,
+            )?;
+            let mut oa = sp.acc_tokens_uma.dev_ptr();
+            let mut mi_arg = b_cnt as i32;
+            let mut am_args = [
+                &mut pvp as *mut _ as *mut c_void,
+                &mut pip as *mut _ as *mut c_void,
+                &mut oa as *mut _ as *mut c_void,
+                &mut mi_arg as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "argmax_m_from_partial_f32",
+                (b_cnt as u32, 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                &mut am_args,
+            )?;
+            self.rt.sync_stream_fast()?;
+            let ids = unsafe {
+                std::slice::from_raw_parts(sp.acc_tokens_uma.host_ptr() as *const u32, b_cnt)
+            };
+            for (i, &t) in ids.iter().enumerate() {
+                cur_toks[i] = t;
+                out_drafts[i].push(t);
+            }
+        }
+        Ok(out_drafts)
     }
 
     fn forward_cohort_core(
@@ -115,6 +504,7 @@ impl Qwen4Session {
         slots: &mut [Option<&mut SessionSlot>],
         slot_tokens: &[&[u32]],
         greedy_only: bool,
+        mtp_drafted: Option<&[bool]>,
     ) -> Result<CohortStepOut, String> {
         if slots.is_empty() || slots.len() != slot_tokens.len() || slots.len() > MAX_COHORT_SESSIONS {
             return Err(format!(
@@ -189,7 +579,7 @@ impl Qwen4Session {
                 Ok(())
             };
 
-            if slots.len() >= 2 {
+            if slots.len() >= 2 && m_toks > 8 {
                 let mut rem = ple_host;
                 let mut chunks: Vec<&mut [f32]> = Vec::with_capacity(slots.len());
                 for stoks in slot_tokens {
@@ -219,11 +609,16 @@ impl Qwen4Session {
                     Ok::<(), String>(())
                 })?;
             } else {
-                let (s_pos, s_hist) = match slots[0].as_deref() {
-                    Some(slot) => (slot.pos, slot.token_history.as_slice()),
-                    None => (self.pos, self.token_history.as_slice()),
-                };
-                gather_slot(slot_tokens[0], s_pos, s_hist, ple_host)?;
+                let mut off_toks = 0usize;
+                for (sl, &stoks) in slots.iter().zip(slot_tokens.iter()) {
+                    let (s_pos, s_hist) = match sl.as_deref() {
+                        Some(slot) => (slot.pos, slot.token_history.as_slice()),
+                        None => (self.pos, self.token_history.as_slice()),
+                    };
+                    let n = stoks.len();
+                    gather_slot(stoks, s_pos, s_hist, &mut ple_host[off_toks * d..(off_toks + n) * d])?;
+                    off_toks += n;
+                }
             }
         }
 
@@ -786,6 +1181,113 @@ impl Qwen4Session {
                 self.rt.sync_stream_fast()?;
             }
 
+            if self.model.mtp.is_some() {
+                let row_bytes = s * d * 4;
+                let hm_ptr = self.spec.as_ref().unwrap().h_m.ptr;
+                let pending_h_ptr = self.spec.as_ref().unwrap().mtp_pending_h_buf.ptr;
+                self.rt.api.check(
+                    unsafe {
+                        (self.rt.api.hip_memcpy_async)(
+                            pending_h_ptr as *mut c_void,
+                            hm_ptr as *const c_void,
+                            m_toks * row_bytes,
+                            HIP_MEMCPY_DEVICE_TO_DEVICE,
+                            stream,
+                        )
+                    },
+                    "save cohort h_m -> mtp_pending_h_buf",
+                )?;
+                let slot_infos: Vec<(usize, usize, usize, bool, bool)> = (0..slots.len())
+                    .map(|slot_idx| {
+                        let off = slot_offsets[slot_idx];
+                        let n_acc = n_acc_per_slot[slot_idx];
+                        let stoks = slot_tokens[slot_idx];
+                        let (old_pos, warmed_pos) = match slots[slot_idx].as_deref() {
+                            Some(sl) => (sl.pos, sl.mtp_warmed_pos),
+                            None => (self.pos, self.spec.as_ref().unwrap().mtp_warmed_pos),
+                        };
+                        let was_warm = warmed_pos == old_pos && old_pos > 0;
+                        let did_step0 = mtp_drafted.is_some_and(|f| f[slot_idx]) && stoks.len() > 1;
+                        (off, n_acc, old_pos, was_warm, did_step0)
+                    })
+                    .collect();
+
+                let mut did_mtp_sync = false;
+                for (slot_idx, &(off, n_acc, old_pos, was_warm, did_step0)) in slot_infos.iter().enumerate() {
+                    if !was_warm {
+                        continue;
+                    }
+                    let stoks = slot_tokens[slot_idx];
+                    let acc = &out_accepted[slot_idx];
+                    let slot_h_ptr = match slots[slot_idx].as_deref() {
+                        Some(sl) => sl.mtp_h_trunk_last.as_ref().unwrap().ptr,
+                        None => self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr,
+                    };
+                    if !did_step0 {
+                        did_mtp_sync = true;
+                        let first_tok = [stoks[0]];
+                        if let Some(sl) = slots[slot_idx].as_deref() {
+                            self.sync_mtp_batch_into_qsa(
+                                sl.mtp_qsa_state.as_ref(),
+                                slot_h_ptr,
+                                &first_tok,
+                                old_pos - 1,
+                            )?;
+                        } else {
+                            self.sync_mtp_batch_into_qsa(None, slot_h_ptr, &first_tok, old_pos - 1)?;
+                        }
+                    }
+                    if n_acc >= 2 {
+                        did_mtp_sync = true;
+                        let src_h = pending_h_ptr + (off * row_bytes) as u64;
+                        if let Some(sl) = slots[slot_idx].as_deref() {
+                            self.sync_mtp_batch_into_qsa(
+                                sl.mtp_qsa_state.as_ref(),
+                                src_h,
+                                &acc[..n_acc - 1],
+                                old_pos,
+                            )?;
+                        } else {
+                            self.sync_mtp_batch_into_qsa(None, src_h, &acc[..n_acc - 1], old_pos)?;
+                        }
+                    }
+                    let new_last_h = pending_h_ptr + ((off + n_acc - 1) * row_bytes) as u64;
+                    self.rt.api.check(
+                        unsafe {
+                            (self.rt.api.hip_memcpy_async)(
+                                slot_h_ptr as *mut c_void,
+                                new_last_h as *const c_void,
+                                row_bytes,
+                                HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                stream,
+                            )
+                        },
+                        "update cohort mtp_h_trunk_last",
+                    )?;
+                }
+                if did_mtp_sync {
+                    self.rt.sync_stream_fast()?;
+                }
+                for (slot_idx, &(_, n_acc, old_pos, was_warm, _)) in slot_infos.iter().enumerate() {
+                    if !was_warm {
+                        continue;
+                    }
+                    let new_pos = old_pos + n_acc;
+                    match slots[slot_idx].as_deref_mut() {
+                        Some(sl) => {
+                            sl.mtp_pos = new_pos - 1;
+                            sl.mtp_warmed_pos = new_pos;
+                        }
+                        None => {
+                            if let Some(ref mut sp_mut) = self.spec {
+                                sp_mut.mtp_pos = new_pos - 1;
+                                sp_mut.mtp_warmed_pos = new_pos;
+                            }
+                        }
+                    }
+                }
+            }
+
             for ((slot, &stoks), &n_acc) in slots
                 .iter_mut()
                 .zip(slot_tokens.iter())
@@ -973,7 +1475,8 @@ fn release_job_slot(
     session: &mut Qwen4Session,
     radix: &mut HybridRadixCache,
     capture_ckpt: bool,
-) {
+) -> bool {
+    let mut reset_session = false;
     if job.slot_in_session {
         let _ = session.flush_pending_gdn_commit();
         let _ = session.flush_pending_mtp_sync();
@@ -986,10 +1489,12 @@ fn release_job_slot(
         }
         let _ = session.reset_state();
         job.slot_in_session = false;
+        reset_session = true;
     } else if let Some(mut s) = job.slot.take() {
-        let _ = s.reset();
+        let _ = s.reset(session.rt.stream);
         pool.push(s);
     }
+    reset_session
 }
 
 fn finish_job(
@@ -1000,7 +1505,7 @@ fn finish_job(
     tok: &Tokenizer,
     total_reqs: &AtomicU64,
     total_toks: &AtomicU64,
-) {
+) -> bool {
     emit_utf8_delta(job, tok, true);
     let reason = job.finish_reason.unwrap_or("stop");
     let dec_s = job
@@ -1036,7 +1541,7 @@ fn finish_job(
         ttft_ms: job.ttft_ms,
         decode_tok_s: tps,
     });
-    release_job_slot(job, pool, session, radix, true);
+    release_job_slot(job, pool, session, radix, true)
 }
 
 fn ensure_idx_in_session(
@@ -1044,18 +1549,22 @@ fn ensure_idx_in_session(
     pool: &mut Vec<SessionSlot>,
     target_idx: usize,
     session: &mut Qwen4Session,
+    session_clean: &mut bool,
 ) -> Result<(), String> {
     if active[target_idx].slot_in_session {
+        *session_clean = false;
         return Ok(());
     }
     session.flush_pending_gdn_commit()?;
     session.flush_pending_mtp_sync()?;
+    let _ = session.ensure_spec_state();
     let mut s = active[target_idx]
         .slot
         .take()
         .ok_or("target cohort slot missing")?;
     s.swap_with_session(session);
     active[target_idx].slot_in_session = true;
+    *session_clean = false;
     if let Some(prev_idx) = active
         .iter()
         .enumerate()
@@ -1064,7 +1573,7 @@ fn ensure_idx_in_session(
         active[prev_idx].slot = Some(s);
         active[prev_idx].slot_in_session = false;
     } else {
-        let _ = s.reset();
+        let _ = s.reset(session.rt.stream);
         pool.push(s);
     }
     Ok(())
@@ -1477,6 +1986,7 @@ impl CohortScheduler {
         total_reqs: Arc<AtomicU64>,
         total_toks: Arc<AtomicU64>,
     ) {
+        let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
         let mut pool: Vec<SessionSlot> = Vec::with_capacity(max_sessions.saturating_sub(1));
         for _ in 0..max_sessions.saturating_sub(1) {
@@ -1497,6 +2007,7 @@ impl CohortScheduler {
             eos_ids.push(eos);
         }
         let mut draft_cal = DraftCalibration::new();
+        let mut session_clean = true;
 
         loop {
             while let Ok(sub) = submit_rx.try_recv() {
@@ -1534,10 +2045,13 @@ impl CohortScheduler {
                 };
                 let session_in_use = active.iter().any(|j| j.slot_in_session);
                 let (slot, slot_in_session) = if !session_in_use {
-                    if let Err(e) = session.reset_state() {
+                    if !session_clean
+                        && let Err(e) = session.reset_state()
+                    {
                         let _ = sub.tx.blocking_send(CohortEvent::Error(e));
                         continue;
                     }
+                    session_clean = false;
                     (None, true)
                 } else {
                     let mut s = match pool.pop() {
@@ -1550,7 +2064,7 @@ impl CohortScheduler {
                             }
                         },
                     };
-                    if let Err(e) = s.reset() {
+                    if let Err(e) = s.reset(session.rt.stream) {
                         let _ = sub.tx.blocking_send(CohortEvent::Error(e));
                         pool.push(s);
                         continue;
@@ -1588,7 +2102,7 @@ impl CohortScheduler {
                         .kv_len
                         .min(active[cur_idx].req.prompt_tokens.len().saturating_sub(1));
                     if safe_len > 0
-                        && ensure_idx_in_session(&mut active, &mut pool, cur_idx, session).is_ok()
+                        && ensure_idx_in_session(&mut active, &mut pool, cur_idx, session, &mut session_clean).is_ok()
                         && session.restore_hybrid_checkpoint(&ckpt).is_ok()
                     {
                         active[cur_idx].prefill_cursor = safe_len;
@@ -1603,7 +2117,7 @@ impl CohortScheduler {
             while idx < active.len() {
                 if active[idx].cancel.load(Ordering::Acquire) || active[idx].finish_reason.is_some() {
                     let mut done_job = active.swap_remove(idx);
-                    finish_job(
+                    if finish_job(
                         &mut done_job,
                         &mut pool,
                         session,
@@ -1611,7 +2125,9 @@ impl CohortScheduler {
                         tok,
                         &total_reqs,
                         &total_toks,
-                    );
+                    ) {
+                        session_clean = true;
+                    }
                 } else {
                     idx += 1;
                 }
@@ -1624,13 +2140,24 @@ impl CohortScheduler {
             // 1. Progress at most ONE 256-token prefill chunk on one prefilling request (chunked prefill interleaving).
             if let Some(pf_idx) = active.iter().position(|j| !j.prefill_done) {
                 let solo_now = active.len() == 1 && pending.is_empty();
+                let mut defer_mtp_toks = false;
                 let res = (|| -> Result<(), String> {
-                    ensure_idx_in_session(&mut active, &mut pool, pf_idx, session)?;
+                    ensure_idx_in_session(&mut active, &mut pool, pf_idx, session, &mut session_clean)?;
                     let job = &mut active[pf_idx];
                     let plen = job.req.prompt_tokens.len();
                     let (is_last, mut next_tok) = if solo_now && job.prefill_cursor == 0 {
-                        let (ftok, cached, _) =
-                            session.prefill_chunked(&job.req.prompt_tokens, Some(&mut radix))?;
+                        let want_mtp = spec_mode != "none"
+                            && job.req.max_tokens > 1
+                            && session.model.mtp.is_some()
+                            && session.spec.is_some();
+                        let defer_mtp = want_mtp && plen <= PREFILL_CHUNK_CAP;
+                        defer_mtp_toks = defer_mtp;
+                        let (ftok, cached, _) = session.prefill_chunked_with_mtp_mode(
+                            &job.req.prompt_tokens,
+                            Some(&mut radix),
+                            want_mtp && !defer_mtp,
+                            defer_mtp,
+                        )?;
                         job.prefill_cursor = plen;
                         job.cached_prefix = cached;
                         (true, ftok)
@@ -1644,15 +2171,54 @@ impl CohortScheduler {
                                 job.cached_prefix = safe_len;
                             }
                         }
-                        let end = (job.prefill_cursor + PREFILL_INTERLEAVE_CHUNK).min(plen);
+                        let cur = job.prefill_cursor;
+                        let end = (cur + PREFILL_INTERLEAVE_CHUNK).min(plen);
                         let is_last = end == plen;
-                        session.ensure_prefill_workspace(end - job.prefill_cursor)?;
+                        let want_mtp_interleave = spec_mode != "none"
+                            && job.req.max_tokens > 1
+                            && job.cached_prefix == 0
+                            && session.model.mtp.is_some()
+                            && session.spec.is_some();
+                        session.ensure_prefill_workspace(end - cur)?;
                         let (ftok, _) = session.run_prefill_chunk_with_ckpt_mode(
-                            &job.req.prompt_tokens[job.prefill_cursor..end],
+                            &job.req.prompt_tokens[cur..end],
                             is_last,
                             None,
-                            false,
+                            want_mtp_interleave,
                         )?;
+                        if want_mtp_interleave {
+                            let pair_end = end.min(plen.saturating_sub(1));
+                            if pair_end > cur {
+                                let pf_h_ptr = session.prefill.as_ref().unwrap().h_chunk.ptr;
+                                session.sync_mtp_batch(
+                                    pf_h_ptr,
+                                    &job.req.prompt_tokens[cur + 1..pair_end + 1],
+                                    cur,
+                                )?;
+                            }
+                            if is_last {
+                                let w_dim = session.model.cfg.hc_count * session.model.cfg.hidden_size;
+                                let stream = session.rt.stream;
+                                let h_trunk_last_ptr =
+                                    session.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
+                                session.rt.api.check(
+                                    unsafe {
+                                        (session.rt.api.hip_memcpy_async)(
+                                            h_trunk_last_ptr as *mut c_void,
+                                            session.h_buf.ptr as *const c_void,
+                                            w_dim * 4,
+                                            HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                            stream,
+                                        )
+                                    },
+                                    "copy interleave h_buf -> mtp_h_trunk_last",
+                                )?;
+                                session.rt.sync_stream_fast()?;
+                                let sp = session.spec.as_mut().unwrap();
+                                sp.mtp_pos = plen - 1;
+                                sp.mtp_warmed_pos = plen;
+                            }
+                        }
                         job.prefill_cursor = end;
                         if end.is_multiple_of(RADIX_CKPT_STRIDE)
                             && let Ok(ckpt) = session.capture_hybrid_checkpoint()
@@ -1695,6 +2261,8 @@ impl CohortScheduler {
                                     job.finish_reason = Some("stop");
                                 } else if job.generated.len() >= job.req.max_tokens {
                                     job.finish_reason = Some("length");
+                                } else if defer_mtp_toks && job.cached_prefix == 0 {
+                                    let _ = session.warm_mtp_from_prefill_h_chunk(&job.req.prompt_tokens);
                                 }
                             }
                         }
@@ -1704,44 +2272,78 @@ impl CohortScheduler {
                 if let Err(e) = res {
                     let mut err_job = active.swap_remove(pf_idx);
                     let _ = err_job.tx.blocking_send(CohortEvent::Error(e));
-                    release_job_slot(&mut err_job, &mut pool, session, &mut radix, false);
+                    if release_job_slot(&mut err_job, &mut pool, session, &mut radix, false) {
+                        session_clean = true;
+                    }
+                    continue;
+                }
+                if active.len() > 1
+                    && active.iter().any(|j| !j.prefill_done)
+                    && active.iter().all(|j| j.generated.len() <= 1)
+                {
                     continue;
                 }
             }
 
-            // 2. Solo speculative step when `active.len() == 1` and ready and greedy.
-            if active.len() == 1 && active[0].prefill_done && active[0].finish_reason.is_none() && active[0].is_greedy_no_grammar() {
+            // 2. Solo speculative step when `active.len() == 1` (greedy, stochastic, or grammar).
+            if active.len() == 1
+                && pending.is_empty()
+                && active[0].prefill_done
+                && active[0].finish_reason.is_none()
+                && spec_mode != "none"
+            {
                 if !active[0].slot_in_session
-                    && let Err(e) = ensure_idx_in_session(&mut active, &mut pool, 0, session)
+                    && let Err(e) = ensure_idx_in_session(&mut active, &mut pool, 0, session, &mut session_clean)
                 {
                     let _ = active[0].tx.blocking_send(CohortEvent::Error(e));
                     active[0].finish_reason = Some("stop");
                     continue;
                 }
-                let job = &mut active[0];
-                let rem = job.req.max_tokens - job.generated.len();
-                let max_d = 6usize.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
+                let is_greedy = active[0].is_greedy_no_grammar();
+                let rem = active[0].req.max_tokens - active[0].generated.len();
                 let mtp_ready = (spec_mode == "mtp" || spec_mode == "auto")
                     && session.model.mtp.is_some()
                     && session
                         .spec
                         .as_ref()
                         .is_some_and(|sp| sp.mtp_warmed_pos == session.pos);
-                let plan = if max_d == 0 {
-                    DraftPlan {
-                        tokens: Vec::new(),
-                        branch_b_start: 0,
-                        margin_buckets: Vec::new(),
-                    }
-                } else if spec_mode == "auto" {
-                    let ssd_hit = job.ssd.propose(max_d, 3, false);
-                    if ssd_hit.len() >= 4 {
+
+                if is_greedy {
+                    let job = &mut active[0];
+                    let max_d = 6usize.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
+                    let mut mtp_drafted_step0 = false;
+                    let plan = if max_d == 0 {
                         DraftPlan {
-                            tokens: ssd_hit,
+                            tokens: Vec::new(),
                             branch_b_start: 0,
                             margin_buckets: Vec::new(),
                         }
-                    } else if mtp_ready {
+                    } else if spec_mode == "auto" {
+                        let ssd_hit = job.ssd.propose(max_d, 3, false);
+                        if ssd_hit.len() >= 4 {
+                            DraftPlan {
+                                tokens: ssd_hit,
+                                branch_b_start: 0,
+                                margin_buckets: Vec::new(),
+                            }
+                        } else if mtp_ready {
+                            mtp_drafted_step0 = true;
+                            session
+                                .mtp_draft_chain_tree(job.last_tok, max_d, &draft_cal)
+                                .unwrap_or(DraftPlan {
+                                    tokens: Vec::new(),
+                                    branch_b_start: 0,
+                                    margin_buckets: Vec::new(),
+                                })
+                        } else {
+                            DraftPlan {
+                                tokens: job.ssd.propose(max_d, 2, true),
+                                branch_b_start: 0,
+                                margin_buckets: Vec::new(),
+                            }
+                        }
+                    } else if spec_mode == "mtp" && mtp_ready {
+                        mtp_drafted_step0 = true;
                         session
                             .mtp_draft_chain_tree(job.last_tok, max_d, &draft_cal)
                             .unwrap_or(DraftPlan {
@@ -1755,61 +2357,125 @@ impl CohortScheduler {
                             branch_b_start: 0,
                             margin_buckets: Vec::new(),
                         }
+                    };
+                    if mtp_ready && !mtp_drafted_step0 && session.pos > 0 {
+                        let h_last = session.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
+                        let _ = session.sync_mtp_batch(h_last, &[job.last_tok], session.pos - 1);
                     }
-                } else if spec_mode == "mtp" && mtp_ready {
-                    session
-                        .mtp_draft_chain_tree(job.last_tok, max_d, &draft_cal)
-                        .unwrap_or(DraftPlan {
-                            tokens: Vec::new(),
-                            branch_b_start: 0,
-                            margin_buckets: Vec::new(),
-                        })
-                } else {
-                    DraftPlan {
-                        tokens: job.ssd.propose(max_d, 2, true),
-                        branch_b_start: 0,
-                        margin_buckets: Vec::new(),
-                    }
-                };
-                let tv0 = Instant::now();
-                match session.verify_and_commit_greedy_tree(job.last_tok, &plan) {
-                    Ok((accepted, _, did_overlap)) => {
-                        let step_verify_ms = tv0.elapsed().as_secs_f32() * 1e3;
-                        let n_acc_drafts = accepted.len().saturating_sub(1);
-                        draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
-                        if session.model.mtp.is_some() && accepted.len() >= 2 && !did_overlap {
-                            let n_sync = accepted.len() - 1;
-                            let base_p = session.pos - accepted.len();
-                            let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;
-                            let _ = session.sync_mtp_batch(hm_ptr, &accepted[..n_sync], base_p);
+                    let tv0 = Instant::now();
+                    match session.verify_and_commit_greedy_tree(job.last_tok, &plan) {
+                        Ok((accepted, _, did_overlap)) => {
+                            let step_verify_ms = tv0.elapsed().as_secs_f32() * 1e3;
+                            let n_acc_drafts = accepted.len().saturating_sub(1);
+                            draft_cal.observe(&plan.margin_buckets, plan.margin_buckets.len(), n_acc_drafts);
+                            if session.model.mtp.is_some() && accepted.len() >= 2 && (!did_overlap || !mtp_drafted_step0) {
+                                let n_sync = accepted.len() - 1;
+                                let base_p = session.pos - accepted.len();
+                                let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;
+                                let _ = session.sync_mtp_batch(hm_ptr, &accepted[..n_sync], base_p);
+                            }
+                            if let Some(ref mut sp) = session.spec {
+                                sp.draft_costs.observe_verify(plan.tokens.len(), step_verify_ms);
+                                if mtp_ready {
+                                    sp.mtp_warmed_pos = session.pos;
+                                }
+                            }
+                            for &t in &accepted {
+                                job.last_tok = t;
+                                if eos_ids.contains(&t) {
+                                    job.finish_reason = Some("stop");
+                                    break;
+                                }
+                                job.generated.push(t);
+                                job.ssd.ingest(&[t]);
+                                if job.generated.len() >= job.req.max_tokens {
+                                    job.finish_reason = Some("length");
+                                    break;
+                                }
+                            }
+                            emit_utf8_delta(job, tok, job.finish_reason.is_some());
                         }
-                        if let Some(ref mut sp) = session.spec {
-                            sp.draft_costs.observe_verify(plan.tokens.len(), step_verify_ms);
-                            if mtp_ready {
+                        Err(e) => {
+                            let _ = job.tx.blocking_send(CohortEvent::Error(e));
+                            job.finish_reason = Some("stop");
+                        }
+                    }
+                    continue;
+                } else {
+                    // Stochastic / grammar-constrained solo speculative decoding.
+                    let job = &mut active[0];
+                    let cap_d = if job.req.sampling.temperature > 0.0 { 2usize } else { 4usize };
+                    let max_d = cap_d.min(rem.saturating_sub(1));
+                    let step_counter = job.generated.len() as u64;
+                    let hist_snap = session.token_history.clone();
+                    let mut mtp_drafted_step0 = false;
+                    let (drafts, q_probs) = if max_d == 0 {
+                        (Vec::new(), Vec::new())
+                    } else if mtp_ready {
+                        mtp_drafted_step0 = true;
+                        session
+                            .mtp_draft_chain_sampled(
+                                job.last_tok,
+                                max_d,
+                                &job.req.sampling,
+                                &hist_snap,
+                                step_counter,
+                                &draft_cal,
+                            )
+                            .unwrap_or_default()
+                    } else {
+                        (job.ssd.propose(max_d, 2, true), Vec::new())
+                    };
+                    if mtp_ready && !mtp_drafted_step0 && session.pos > 0 {
+                        let h_last = session.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
+                        let _ = session.sync_mtp_batch(h_last, &[job.last_tok], session.pos - 1);
+                    }
+                    match session.verify_and_commit_sampled(
+                        job.last_tok,
+                        &drafts,
+                        &q_probs,
+                        &job.req.sampling,
+                        &hist_snap,
+                        &mut job.grammar,
+                        step_counter,
+                    ) {
+                        Ok(accepted) => {
+                            if session.model.mtp.is_some() && accepted.len() >= 2 {
+                                let n_sync = accepted.len() - 1;
+                                let base_p = session.pos - accepted.len();
+                                let hm_ptr = session.spec.as_ref().unwrap().h_m.ptr;
+                                let _ = session.sync_mtp_batch(hm_ptr, &accepted[..n_sync], base_p);
+                            }
+                            if let Some(ref mut sp) = session.spec && mtp_ready {
                                 sp.mtp_warmed_pos = session.pos;
                             }
-                        }
-                        for &t in &accepted {
-                            job.last_tok = t;
-                            if eos_ids.contains(&t) {
+                            for &t in &accepted {
+                                job.last_tok = t;
+                                if eos_ids.contains(&t) {
+                                    job.finish_reason = Some("stop");
+                                    break;
+                                }
+                                job.generated.push(t);
+                                job.ssd.ingest(&[t]);
+                                if job.generated.len() >= job.req.max_tokens {
+                                    job.finish_reason = Some("length");
+                                    break;
+                                }
+                            }
+                            if job.finish_reason.is_none()
+                                && job.grammar.as_ref().is_some_and(|g| g.is_stopped())
+                            {
                                 job.finish_reason = Some("stop");
-                                break;
                             }
-                            job.generated.push(t);
-                            job.ssd.ingest(&[t]);
-                            if job.generated.len() >= job.req.max_tokens {
-                                job.finish_reason = Some("length");
-                                break;
-                            }
+                            emit_utf8_delta(job, tok, job.finish_reason.is_some());
                         }
-                        emit_utf8_delta(job, tok, job.finish_reason.is_some());
+                        Err(e) => {
+                            let _ = job.tx.blocking_send(CohortEvent::Error(e));
+                            job.finish_reason = Some("stop");
+                        }
                     }
-                    Err(e) => {
-                        let _ = job.tx.blocking_send(CohortEvent::Error(e));
-                        job.finish_reason = Some("stop");
-                    }
+                    continue;
                 }
-                continue;
             }
 
             // 3. Multi-session (or solo sampling/grammar/interleaved) batched cohort decode step.
@@ -1842,33 +2508,67 @@ impl CohortScheduler {
                 .collect();
 
             if greedy_only
-                && decode_indices.len() >= 2
+                && (2..=4).contains(&decode_indices.len())
                 && spec_mode != "none"
-                && std::env::var_os("BAREKRNL_COHORT_SPEC").is_some()
+                && std::env::var_os("BAREKRNL_NO_COHORT_SPEC").is_none()
             {
                 let n_act = decode_indices.len();
-                let base_m = VERIFY_MAX_M / n_act;
-                let rem_m = VERIFY_MAX_M % n_act;
-                let mut draft_vecs: Vec<Vec<u32>> = Vec::with_capacity(n_act);
-                for (bi, &job_idx) in decode_indices.iter().enumerate() {
-                    let job = &active[job_idx];
-                    let target_m = base_m + usize::from(bi < rem_m);
-                    let cap_d = target_m
-                        .saturating_sub(1)
-                        .min(job.req.max_tokens.saturating_sub(job.generated.len() + 1));
-                    let mut toks = vec![job.last_tok];
-                    if cap_d > 0 {
-                        let mut prop = job.ssd.propose(cap_d, 2, true);
-                        if prop.is_empty() {
-                            prop = job.ssd.propose(cap_d, 1, true);
+                let min_rem_cap = decode_indices
+                    .iter()
+                    .map(|&i| active[i].req.max_tokens.saturating_sub(active[i].generated.len() + 1))
+                    .min()
+                    .unwrap_or(0);
+                let k_steps = ((8 / n_act).saturating_sub(1)).min(2).min(min_rem_cap);
+                let all_mtp_warmed = session.model.mtp.is_some()
+                    && (spec_mode == "mtp" || spec_mode == "auto")
+                    && k_steps > 0
+                    && slot_refs.iter().all(|sr| match sr.as_deref() {
+                        Some(sl) => sl.pos > 0 && sl.mtp_warmed_pos == sl.pos,
+                        None => {
+                            session.pos > 0
+                                && session.spec.as_ref().is_some_and(|sp| sp.mtp_warmed_pos == session.pos)
                         }
-                        toks.extend(prop.into_iter().take(cap_d));
+                    });
+                let mut draft_vecs: Vec<Vec<u32>> = Vec::with_capacity(n_act);
+                let mut mtp_drafted_flags: Vec<bool> = vec![false; n_act];
+                if all_mtp_warmed {
+                    let last_toks: Vec<u32> = decode_indices.iter().map(|&i| active[i].last_tok).collect();
+                    let batched_drafts = session
+                        .forward_cohort_mtp_draft(&mut slot_refs, &last_toks, k_steps)
+                        .unwrap_or_else(|_| vec![Vec::new(); n_act]);
+                    for (bi, &job_idx) in decode_indices.iter().enumerate() {
+                        let mut toks = vec![active[job_idx].last_tok];
+                        toks.extend_from_slice(&batched_drafts[bi]);
+                        draft_vecs.push(toks);
+                        mtp_drafted_flags[bi] = true;
                     }
-                    draft_vecs.push(toks);
+                } else {
+                    let base_m = 8 / n_act;
+                    let rem_m = 8 % n_act;
+                    for (bi, &job_idx) in decode_indices.iter().enumerate() {
+                        let job = &active[job_idx];
+                        let target_m = base_m + usize::from(bi < rem_m);
+                        let cap_d = target_m
+                            .saturating_sub(1)
+                            .min(job.req.max_tokens.saturating_sub(job.generated.len() + 1));
+                        let mut toks = vec![job.last_tok];
+                        if cap_d > 0 {
+                            let mut prop = job.ssd.propose(cap_d, 2, true);
+                            if prop.is_empty() {
+                                prop = job.ssd.propose(cap_d, 1, true);
+                            }
+                            toks.extend(prop.into_iter().take(cap_d));
+                        }
+                        draft_vecs.push(toks);
+                    }
                 }
                 let slot_token_slices: Vec<&[u32]> =
                     draft_vecs.iter().map(|v| v.as_slice()).collect();
-                match session.forward_cohort_spec_step(&mut slot_refs, &slot_token_slices) {
+                match session.forward_cohort_spec_step(
+                    &mut slot_refs,
+                    &slot_token_slices,
+                    Some(&mtp_drafted_flags),
+                ) {
                     Ok(acc_batch) => {
                         for (bi, &job_idx) in decode_indices.iter().enumerate() {
                             let job = &mut active[job_idx];

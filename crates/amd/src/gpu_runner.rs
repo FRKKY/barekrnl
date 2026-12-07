@@ -239,6 +239,19 @@ impl HipDevBuf {
         )
     }
 
+    pub fn zero_async(&self, stream: HipStream) -> Result<(), String> {
+        if let Some(hp) = self.host_ptr {
+            unsafe {
+                std::ptr::write_bytes(hp, 0, self.bytes);
+            }
+            return Ok(());
+        }
+        self.api.check(
+            unsafe { (self.api.hip_memset_async)(self.ptr as *mut c_void, 0, self.bytes, stream) },
+            "hipMemsetAsync(zero_async)",
+        )
+    }
+
     pub fn zero(&self) -> Result<(), String> {
         if let Some(hp) = self.host_ptr {
             unsafe {
