@@ -24,11 +24,69 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Qwen4VisionConfig {
+    pub depth: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub num_heads: usize,
+    #[serde(default = "default_in_channels")]
+    pub in_channels: usize,
+    #[serde(default = "default_patch_size")]
+    pub patch_size: usize,
+    #[serde(default = "default_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+    #[serde(default = "default_spatial_merge_size")]
+    pub spatial_merge_size: usize,
+    #[serde(default = "default_num_pos_embed")]
+    pub num_position_embeddings: usize,
+    pub out_hidden_size: usize,
+    #[serde(default = "default_vit_hidden_act")]
+    pub hidden_act: String,
+    #[serde(default)]
+    pub model_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen4PreprocessorConfig {
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub patch_size: usize,
+    pub temporal_patch_size: usize,
+    pub merge_size: usize,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+}
+
+impl Default for Qwen4PreprocessorConfig {
+    fn default() -> Self {
+        Self {
+            min_pixels: 256 * 256,
+            max_pixels: 2560 * 1440,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            merge_size: 2,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Qwen4RootConfig {
     #[serde(default)]
     pub architectures: Vec<String>,
     #[serde(default)]
     pub text_config: Qwen4TextConfig,
+    #[serde(default)]
+    pub vision_config: Option<Qwen4VisionConfig>,
+    #[serde(default)]
+    pub image_token_id: Option<u32>,
+    #[serde(default)]
+    pub video_token_id: Option<u32>,
+    #[serde(default)]
+    pub vision_start_token_id: Option<u32>,
+    #[serde(default)]
+    pub vision_end_token_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -37,6 +95,10 @@ pub struct Qwen4RopeParams {
     pub rope_theta: f64,
     #[serde(default = "default_partial_rotary")]
     pub partial_rotary_factor: f32,
+    #[serde(default)]
+    pub mrope_interleaved: bool,
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -82,8 +144,53 @@ pub struct Qwen4TextConfig {
     #[serde(default)]
     pub eos_token_id: u32,
     pub max_position_embeddings: usize,
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
+    #[serde(default = "default_video_token_id")]
+    pub video_token_id: u32,
+    #[serde(default = "default_vision_start_token_id")]
+    pub vision_start_token_id: u32,
+    #[serde(default = "default_vision_end_token_id")]
+    pub vision_end_token_id: u32,
+    #[serde(skip)]
+    pub vision_config: Option<Qwen4VisionConfig>,
+    #[serde(skip)]
+    pub preproc_config: Qwen4PreprocessorConfig,
 }
 
+fn default_in_channels() -> usize {
+    3
+}
+fn default_patch_size() -> usize {
+    16
+}
+fn default_temporal_patch_size() -> usize {
+    2
+}
+fn default_spatial_merge_size() -> usize {
+    2
+}
+fn default_num_pos_embed() -> usize {
+    2304
+}
+fn default_vit_hidden_act() -> String {
+    "gelu_pytorch_tanh".to_string()
+}
+fn default_mrope_section() -> Vec<usize> {
+    vec![11, 11, 10]
+}
+fn default_image_token_id() -> u32 {
+    248056
+}
+fn default_video_token_id() -> u32 {
+    248057
+}
+fn default_vision_start_token_id() -> u32 {
+    248053
+}
+fn default_vision_end_token_id() -> u32 {
+    248054
+}
 fn default_rope_theta() -> f64 {
     10_000_000.0
 }
@@ -1405,7 +1512,21 @@ impl Qwen4GpuModel {
             .map_err(|e| format!("read config.json: {e}"))?;
         let root_cfg: Qwen4RootConfig =
             serde_json::from_str(&cfg_raw).map_err(|e| format!("parse config.json: {e}"))?;
-        let cfg = root_cfg.text_config;
+        let mut cfg = root_cfg.text_config;
+        if let Some(id) = root_cfg.image_token_id {
+            cfg.image_token_id = id;
+        }
+        if let Some(id) = root_cfg.video_token_id {
+            cfg.video_token_id = id;
+        }
+        if let Some(id) = root_cfg.vision_start_token_id {
+            cfg.vision_start_token_id = id;
+        }
+        if let Some(id) = root_cfg.vision_end_token_id {
+            cfg.vision_end_token_id = id;
+        }
+        cfg.vision_config = root_cfg.vision_config;
+        cfg.preproc_config = load_preproc_config(dir, cfg.vision_config.as_ref());
 
         let idx_raw = std::fs::read_to_string(dir.join("model.safetensors.index.json"))
             .map_err(|e| format!("read model.safetensors.index.json: {e}"))?;
@@ -2403,9 +2524,122 @@ fn build_hint_routers_on_gpu(
     )))
 }
 
+fn load_preproc_config(dir: &Path, vis: Option<&Qwen4VisionConfig>) -> Qwen4PreprocessorConfig {
+    let mut out = Qwen4PreprocessorConfig::default();
+    if let Some(v) = vis {
+        out.patch_size = v.patch_size;
+        out.temporal_patch_size = v.temporal_patch_size;
+        out.merge_size = v.spatial_merge_size;
+    }
+    let path = dir.join("preprocessor_config.json");
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        if let Some(sz) = v.get("size") {
+            if let Some(se) = sz.get("shortest_edge").and_then(|x| x.as_u64()) {
+                out.min_pixels = se as usize;
+            }
+            if let Some(le) = sz.get("longest_edge").and_then(|x| x.as_u64()) {
+                // Cap default image area to 2560x1440 matching Crucible serve_api/vision.py.
+                out.max_pixels = (le as usize).min(2560 * 1440);
+            }
+        }
+        if let Some(ps) = v.get("patch_size").and_then(|x| x.as_u64()) {
+            out.patch_size = ps as usize;
+        }
+        if let Some(tps) = v.get("temporal_patch_size").and_then(|x| x.as_u64()) {
+            out.temporal_patch_size = tps as usize;
+        }
+        if let Some(ms) = v.get("merge_size").and_then(|x| x.as_u64()) {
+            out.merge_size = ms as usize;
+        }
+        if let Some(arr) = v.get("image_mean").and_then(|x| x.as_array())
+            && arr.len() == 3
+        {
+            for i in 0..3 {
+                if let Some(f) = arr[i].as_f64() {
+                    out.image_mean[i] = f as f32;
+                }
+            }
+        }
+        if let Some(arr) = v.get("image_std").and_then(|x| x.as_array())
+            && arr.len() == 3
+        {
+            for i in 0..3 {
+                if let Some(f) = arr[i].as_f64() {
+                    out.image_std[i] = f as f32;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod dtype_conv_tests {
     use super::*;
+
+    #[test]
+    fn parses_qwen4_vision_and_mrope_config() {
+        let raw = r#"{
+          "architectures": ["Qwen4ExpForConditionalGeneration"],
+          "image_token_id": 248056,
+          "video_token_id": 248057,
+          "vision_start_token_id": 248053,
+          "vision_end_token_id": 248054,
+          "text_config": {
+            "hidden_size": 2048,
+            "hc_count": 4,
+            "hc_lowrank": 64,
+            "head_dim": 256,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "num_hidden_layers": 40,
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "indexer_budget": 4096,
+            "indexer_compress_ratio": 16,
+            "indexer_head_dim": 128,
+            "indexer_kv_heads": 1,
+            "indexer_n_heads": 4,
+            "rope_parameters": {
+              "mrope_interleaved": true,
+              "mrope_section": [11, 11, 10],
+              "partial_rotary_factor": 0.25,
+              "rope_theta": 10000000
+            },
+            "vocab_size": 248320,
+            "max_position_embeddings": 262144
+          },
+          "vision_config": {
+            "depth": 27,
+            "hidden_size": 1152,
+            "intermediate_size": 4304,
+            "num_heads": 16,
+            "in_channels": 3,
+            "patch_size": 16,
+            "temporal_patch_size": 2,
+            "spatial_merge_size": 2,
+            "num_position_embeddings": 2304,
+            "out_hidden_size": 2048
+          }
+        }"#;
+        let root: Qwen4RootConfig = serde_json::from_str(raw).unwrap();
+        let v = root.vision_config.unwrap();
+        assert_eq!(v.depth, 27);
+        assert_eq!(v.hidden_size, 1152);
+        assert_eq!(v.out_hidden_size, 2048);
+        assert!(root.text_config.rope_parameters.mrope_interleaved);
+        assert_eq!(root.text_config.rope_parameters.mrope_section, vec![11, 11, 10]);
+        assert_eq!(root.image_token_id, Some(248056));
+    }
 
     #[test]
     fn converts_bf16_and_f32_to_f16_accurately() {

@@ -475,6 +475,277 @@ void qsa_pool_idx_chunk_f32(
     idx_k_pool_cache[static_cast<size_t>(b_id) * idx_hd + d] = res;
 }
 
+__device__ __forceinline__ int fa2_mrope_axis(int j, int sec1, int sec2) {
+    if ((j % 3) == 1 && j < 3 * sec1) return 1;
+    if ((j % 3) == 2 && j < 3 * sec2) return 2;
+    return 0;
+}
+
+// Multimodal 3D Interleaved M-RoPE variant of `qsa_prep_cache_chunk_f32`.
+// `pos3_seq` is `[plen, 3]` (`i32` T, H, W per global KV index `pos = pos0 + m`).
+extern "C" __global__ __launch_bounds__(256)
+void qsa_prep_cache_chunk_mrope_f32(
+    const void* __restrict__ q_proj_m,
+    const void* __restrict__ k_raw_m,
+    const void* __restrict__ v_raw_m,
+    const void* __restrict__ idx_qk_m,
+    const uint16_t* __restrict__ q_norm_bf16,
+    const uint16_t* __restrict__ k_norm_bf16,
+    const uint16_t* __restrict__ idx_q_norm_bf16,
+    float* __restrict__ q_out_m,
+    void* __restrict__ gate_out_m,
+    float* __restrict__ idx_q_out_m,
+    float* __restrict__ k_cache,
+    float* __restrict__ v_cache,
+    float* __restrict__ idx_k_raw_cache,
+    int num_q_heads,
+    int num_kv_heads,
+    int hd,
+    int idx_heads,
+    int idx_hd,
+    int rotary_dim,
+    double rope_theta,
+    int pos0,
+    int B,
+    float eps,
+    int q_is_f16,
+    __half* __restrict__ q_f16_out_opt,
+    __half* __restrict__ k_f16_out_opt,
+    __half* __restrict__ v_f16_out_opt,
+    const int* __restrict__ pos3_seq,
+    int sec1,
+    int sec2
+) {
+    __shared__ float s_red[8];
+    __shared__ float s_vec[256];
+    __shared__ double s_freq[128];
+    const int blk = static_cast<int>(blockIdx.x);
+    const int m0 = static_cast<int>(blockIdx.y) * 8;
+    const int d = threadIdx.x;
+    const int half_rot = rotary_dim >> 1;
+    const int m_lim = ((B - m0) < 8) ? (B - m0) : 8;
+    if (m_lim <= 0) return;
+
+    const bool q_in_f16 = (q_is_f16 & 1) != 0;
+    const bool kv_idx_in_f16 = (q_is_f16 & 2) != 0;
+    const bool q_gate_f16_only = (q_is_f16 & 4) != 0;
+    const bool kv_cache_is_f16 = (q_is_f16 & 8) != 0;
+
+    if (d < half_rot) {
+        const double neg_2_log2 = -2.0 * log2(rope_theta) / static_cast<double>(rotary_dim);
+        s_freq[d] = exp2(static_cast<double>(d) * neg_2_log2);
+    }
+    __syncthreads();
+
+    if (blk < num_q_heads) {
+        const float nw = (d < hd) ? (1.0f + bf16_to_f32(q_norm_bf16[d])) : 0.0f;
+        const size_t q_stride = static_cast<size_t>(num_q_heads) * (2 * hd);
+        const uint16_t* qp_u16 = reinterpret_cast<const uint16_t*>(q_proj_m);
+        const float* qp_f32 = reinterpret_cast<const float*>(q_proj_m);
+        uint16_t* gate_u16 = reinterpret_cast<uint16_t*>(gate_out_m);
+        float* gate_f32 = reinterpret_cast<float*>(gate_out_m);
+        for (int tm = 0; tm < m_lim; ++tm) {
+            const int m = m0 + tm;
+            const int pos = pos0 + m;
+            const size_t in_base = static_cast<size_t>(m) * q_stride + static_cast<size_t>(blk) * (2 * hd);
+            const size_t out_off = (static_cast<size_t>(m) * num_q_heads + blk) * hd + d;
+            float qv = 0.0f;
+            if (d < hd) {
+                float gv;
+                if (q_in_f16) {
+                    qv = f16_bits_to_f32(qp_u16[in_base + d]);
+                    if (q_gate_f16_only) {
+                        gate_u16[out_off] = qp_u16[in_base + hd + d];
+                    } else {
+                        gv = f16_bits_to_f32(qp_u16[in_base + hd + d]);
+                        gate_f32[out_off] = gv;
+                    }
+                } else {
+                    qv = qp_f32[in_base + d];
+                    gv = qp_f32[in_base + hd + d];
+                    if (q_gate_f16_only) {
+                        const __half gh = __float2half_rn(gv);
+                        gate_u16[out_off] = *reinterpret_cast<const uint16_t*>(&gh);
+                    } else {
+                        gate_f32[out_off] = gv;
+                    }
+                }
+            }
+            const float sq = block_sum_f32<256>(qv * qv, s_red);
+            if (d < hd) {
+                s_vec[d] = qv * rsqrtf(sq / static_cast<float>(hd) + eps) * nw;
+            }
+            __syncthreads();
+            if (d < hd) {
+                float res = s_vec[d];
+                if (d < rotary_dim) {
+                    const int j = (d < half_rot) ? d : (d - half_rot);
+                    const int ax = fa2_mrope_axis(j, sec1, sec2);
+                    const int rp = pos3_seq[pos * 3 + ax];
+                    const float ang = static_cast<float>(static_cast<double>(rp) * s_freq[j]);
+                    const float c = cosf(ang), s = sinf(ang);
+                    res = (d < half_rot) ? (s_vec[j] * c - s_vec[j + half_rot] * s)
+                                         : (s_vec[j + half_rot] * c + s_vec[j] * s);
+                }
+                if (!(q_gate_f16_only && q_f16_out_opt)) {
+                    q_out_m[out_off] = res;
+                }
+                if (q_f16_out_opt) {
+                    q_f16_out_opt[out_off] = __float2half_rn(res);
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const int kv_blk = blk - num_q_heads;
+    if (kv_blk < num_kv_heads) {
+        const float nw = (d < hd) ? (1.0f + bf16_to_f32(k_norm_bf16[d])) : 0.0f;
+        const uint16_t* k_u16 = reinterpret_cast<const uint16_t*>(k_raw_m);
+        const float* k_f32 = reinterpret_cast<const float*>(k_raw_m);
+        const uint16_t* v_u16 = reinterpret_cast<const uint16_t*>(v_raw_m);
+        const float* v_f32 = reinterpret_cast<const float*>(v_raw_m);
+        for (int tm = 0; tm < m_lim; ++tm) {
+            const int m = m0 + tm;
+            const int pos = pos0 + m;
+            const size_t in_off = (static_cast<size_t>(m) * num_kv_heads + kv_blk) * hd + d;
+            const float kv = (d < hd)
+                ? (kv_idx_in_f16 ? f16_bits_to_f32(k_u16[in_off]) : k_f32[in_off])
+                : 0.0f;
+            const float sq = block_sum_f32<256>(kv * kv, s_red);
+            if (d < hd) {
+                s_vec[d] = kv * rsqrtf(sq / static_cast<float>(hd) + eps) * nw;
+            }
+            __syncthreads();
+            if (d < hd) {
+                float res = s_vec[d];
+                if (d < rotary_dim) {
+                    const int j = (d < half_rot) ? d : (d - half_rot);
+                    const int ax = fa2_mrope_axis(j, sec1, sec2);
+                    const int rp = pos3_seq[pos * 3 + ax];
+                    const float ang = static_cast<float>(static_cast<double>(rp) * s_freq[j]);
+                    const float c = cosf(ang), s = sinf(ang);
+                    res = (d < half_rot) ? (s_vec[j] * c - s_vec[j + half_rot] * s)
+                                         : (s_vec[j + half_rot] * c + s_vec[j] * s);
+                }
+                const size_t dst = (static_cast<size_t>(pos) * num_kv_heads + kv_blk) * hd + d;
+                const float vv = kv_idx_in_f16 ? f16_bits_to_f32(v_u16[in_off]) : v_f32[in_off];
+                if (kv_cache_is_f16) {
+                    reinterpret_cast<__half*>(k_cache)[dst] = __float2half_rn(res);
+                    reinterpret_cast<__half*>(v_cache)[dst] = __float2half_rn(vv);
+                } else {
+                    k_cache[dst] = res;
+                    v_cache[dst] = vv;
+                }
+                if (k_f16_out_opt && k_f16_out_opt != reinterpret_cast<const __half*>(k_cache)) {
+                    k_f16_out_opt[dst] = __float2half_rn(res);
+                }
+                if (v_f16_out_opt && v_f16_out_opt != reinterpret_cast<const __half*>(v_cache)) {
+                    v_f16_out_opt[dst] = __float2half_rn(vv);
+                }
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    const int iq_blk = kv_blk - num_kv_heads;
+    const size_t iq_stride = static_cast<size_t>(idx_heads + 1) * idx_hd;
+    const uint16_t* iqk_u16 = reinterpret_cast<const uint16_t*>(idx_qk_m);
+    const float* iqk_f32 = reinterpret_cast<const float*>(idx_qk_m);
+    if (iq_blk < idx_heads) {
+        const float nw = (d < idx_hd) ? (1.0f + bf16_to_f32(idx_q_norm_bf16[d])) : 0.0f;
+        for (int tm = 0; tm < m_lim; ++tm) {
+            const int m = m0 + tm;
+            const int pos = pos0 + m;
+            const size_t iq_off = static_cast<size_t>(m) * iq_stride + static_cast<size_t>(iq_blk) * idx_hd + d;
+            const float qv = (d < idx_hd)
+                ? (kv_idx_in_f16 ? f16_bits_to_f32(iqk_u16[iq_off]) : iqk_f32[iq_off])
+                : 0.0f;
+            const float sq = block_sum_f32<256>(qv * qv, s_red);
+            if (d < idx_hd) {
+                s_vec[d] = qv * rsqrtf(sq / static_cast<float>(idx_hd) + eps) * nw;
+            }
+            __syncthreads();
+            if (d < idx_hd) {
+                float res = s_vec[d];
+                if (d < rotary_dim) {
+                    const int j = (d < half_rot) ? d : (d - half_rot);
+                    const int ax = fa2_mrope_axis(j, sec1, sec2);
+                    const int rp = pos3_seq[pos * 3 + ax];
+                    const float ang = static_cast<float>(static_cast<double>(rp) * s_freq[j]);
+                    const float c = cosf(ang), s = sinf(ang);
+                    res = (d < half_rot) ? (s_vec[j] * c - s_vec[j + half_rot] * s)
+                                         : (s_vec[j + half_rot] * c + s_vec[j] * s);
+                }
+                idx_q_out_m[(static_cast<size_t>(m) * idx_heads + iq_blk) * idx_hd + d] = res;
+            }
+            __syncthreads();
+        }
+        return;
+    }
+
+    if (d < idx_hd) {
+        for (int tm = 0; tm < m_lim; ++tm) {
+            const int m = m0 + tm;
+            const int pos = pos0 + m;
+            const size_t iq_k_off = static_cast<size_t>(m) * iq_stride + static_cast<size_t>(idx_heads) * idx_hd + d;
+            idx_k_raw_cache[static_cast<size_t>(pos) * idx_hd + d] = kv_idx_in_f16
+                ? f16_bits_to_f32(iqk_u16[iq_k_off])
+                : iqk_f32[iq_k_off];
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void qsa_pool_idx_chunk_mrope_f32(
+    const float* __restrict__ idx_k_raw_cache,
+    const uint16_t* __restrict__ idx_k_norm_bf16,
+    float* __restrict__ idx_k_pool_cache,
+    int b0,
+    int idx_hd,
+    int rotary_dim,
+    double rope_theta,
+    int compress_ratio,
+    float eps,
+    const int* __restrict__ pos3_seq,
+    int sec1,
+    int sec2
+) {
+    __shared__ float s_red[4];
+    __shared__ float s_vec[256];
+    const int d = threadIdx.x;
+    if (d >= idx_hd) return;
+
+    const int b_id = b0 + static_cast<int>(blockIdx.x);
+    const int p0 = b_id * compress_ratio;
+    const int half_rot = rotary_dim >> 1;
+
+    float pooled = 0.0f;
+    for (int r = 0; r < compress_ratio; ++r) {
+        pooled += idx_k_raw_cache[static_cast<size_t>(p0 + r) * idx_hd + d];
+    }
+    pooled /= static_cast<float>(compress_ratio);
+    const float sq = block_sum_f32<128>(pooled * pooled, s_red);
+    const float kn = pooled * rsqrtf(sq / static_cast<float>(idx_hd) + eps) * (1.0f + bf16_to_f32(idx_k_norm_bf16[d]));
+    s_vec[d] = kn;
+    __syncthreads();
+
+    float res = kn;
+    if (d < rotary_dim) {
+        const int j = (d < half_rot) ? d : (d - half_rot);
+        const int ax = fa2_mrope_axis(j, sec1, sec2);
+        const int rp = pos3_seq[p0 * 3 + ax];
+        const double freq = exp2(static_cast<double>(j) * (-2.0 * log2(rope_theta) / static_cast<double>(rotary_dim)));
+        const float ang = static_cast<float>(static_cast<double>(rp) * freq);
+        const float c = cosf(ang), s = sinf(ang);
+        res = (d < half_rot) ? (s_vec[j] * c - s_vec[j + half_rot] * s)
+                             : (s_vec[j + half_rot] * c + s_vec[j] * s);
+    }
+    idx_k_pool_cache[static_cast<size_t>(b_id) * idx_hd + d] = res;
+}
+
 // 3. Per-16-token query-group indexer scoring + top-K ascending block selection (`0 B` scratch).
 // `g_scores_tmp`: optional `[B.div_ceil(16), max_blocks]` float scratch when `n_pool_blocks > 4096`.
 // Grid: `(B.div_ceil(16), 1, 1)`, Block: `(256, 1, 1)`.

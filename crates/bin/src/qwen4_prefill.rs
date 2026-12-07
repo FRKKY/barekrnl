@@ -81,9 +81,18 @@ fn pf_stage_sync_mark(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub struct MultimodalPrefillInput {
+    pub vis_embeds_f32: Vec<f32>,
+    pub vis_token_positions: Vec<usize>,
+    pub pos3: Vec<[i32; 3]>,
+    pub rope_pos_delta: i32,
+}
+
 #[derive(Clone)]
 pub struct HybridCheckpoint {
     pub kv_len: usize,
+    pub rope_pos_delta: i32,
     pub tokens: Vec<u32>,
     pub gdn_states: Vec<Vec<u8>>,
     pub conv_hists: Vec<Vec<u8>>,
@@ -4828,6 +4837,7 @@ impl Qwen4Session {
         let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
         Ok(HybridCheckpoint {
             kv_len,
+            rope_pos_delta: self.rope_pos_delta,
             tokens: prefix_tokens[..kv_len].to_vec(),
             gdn_states,
             conv_hists,
@@ -4860,6 +4870,7 @@ impl Qwen4Session {
         let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
         Ok(HybridCheckpoint {
             kv_len,
+            rope_pos_delta: self.rope_pos_delta,
             tokens: self.token_history[..kv_len].to_vec(),
             gdn_states,
             conv_hists,
@@ -4909,6 +4920,7 @@ impl Qwen4Session {
         self.ple_hist.upload_async(&ckpt.ple_hist, stream)?;
         self.rt.sync_stream_fast()?;
         self.pos = ckpt.kv_len;
+        self.rope_pos_delta = ckpt.rope_pos_delta;
         self.resident_addon_hash = self.active_addons.addon_hash;
         if !ckpt.tokens.is_empty() {
             self.token_history.clear();
@@ -4926,16 +4938,25 @@ impl Qwen4Session {
         Ok(())
     }
 
-    pub(crate) fn run_prefill_chunk_with_ckpt_mode_ex(
+    pub(crate) fn run_prefill_chunk_with_ckpt_mode_mm(
         &mut self,
         tokens: &[u32],
         compute_last_logits: bool,
         mid_ckpt_offset: Option<usize>,
         keep_all_h: bool,
         want_dflash: bool,
+        mm: Option<&MultimodalPrefillInput>,
     ) -> Result<(u32, f32), String> {
         let df_from = if want_dflash { Some(0) } else { None };
-        self.run_prefill_chunk_diag_ex(tokens, compute_last_logits, None, mid_ckpt_offset, keep_all_h, df_from)
+        self.run_prefill_chunk_diag_ex_mm(
+            tokens,
+            compute_last_logits,
+            None,
+            mid_ckpt_offset,
+            keep_all_h,
+            df_from,
+            mm,
+        )
     }
 
     fn run_prefill_chunk_diag(
@@ -4952,10 +4973,32 @@ impl Qwen4Session {
         &mut self,
         tokens: &[u32],
         compute_last_logits: bool,
+        diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
+        mid_ckpt_offset: Option<usize>,
+        keep_all_h: bool,
+        dflash_from_pos: Option<usize>,
+    ) -> Result<(u32, f32), String> {
+        self.run_prefill_chunk_diag_ex_mm(
+            tokens,
+            compute_last_logits,
+            diag_out,
+            mid_ckpt_offset,
+            keep_all_h,
+            dflash_from_pos,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_chunk_diag_ex_mm(
+        &mut self,
+        tokens: &[u32],
+        compute_last_logits: bool,
         mut diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
         mid_ckpt_offset: Option<usize>,
         keep_all_h: bool,
         dflash_from_pos: Option<usize>,
+        mm: Option<&MultimodalPrefillInput>,
     ) -> Result<(u32, f32), String> {
         let trace = std::env::var_os("BAREKRNL_PREFILL_TRACE").is_some();
         let b_toks = tokens.len();
@@ -5118,6 +5161,94 @@ impl Qwen4Session {
             stream,
             &mut emb_args,
         )?;
+        let mm_pos3_dev: Option<HipDevBuf> = if let Some(mm_in) = mm {
+            if pos0 + b_toks > mm_in.pos3.len() {
+                return Err(format!(
+                    "mrope pos3 len {} < chunk end {}",
+                    mm_in.pos3.len(),
+                    pos0 + b_toks
+                ));
+            }
+            let mut dst_rows: Vec<i32> = Vec::new();
+            let mut src_rows: Vec<i32> = Vec::new();
+            let mut min_src = usize::MAX;
+            let mut max_src = 0usize;
+            for (src_idx, &tok_pos) in mm_in.vis_token_positions.iter().enumerate() {
+                if tok_pos >= pos0 && tok_pos < pos0 + b_toks {
+                    dst_rows.push((tok_pos - pos0) as i32);
+                    src_rows.push(src_idx as i32);
+                    min_src = min_src.min(src_idx);
+                    max_src = max_src.max(src_idx);
+                }
+            }
+            if !dst_rows.is_empty() {
+                let rel_src: Vec<i32> = src_rows.iter().map(|&r| r - min_src as i32).collect();
+                let vis_slice = &mm_in.vis_embeds_f32[min_src * d..(max_src + 1) * d];
+                let vis_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        vis_slice.as_ptr() as *const u8,
+                        vis_slice.len() * 4,
+                    )
+                };
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        dst_rows.as_ptr() as *const u8,
+                        dst_rows.len() * 4,
+                    )
+                };
+                let src_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        rel_src.as_ptr() as *const u8,
+                        rel_src.len() * 4,
+                    )
+                };
+                let v_dev = HipDevBuf::alloc(self.rt.api.clone(), vis_bytes.len().max(256))?;
+                let dr_dev = HipDevBuf::alloc(self.rt.api.clone(), dst_bytes.len().max(256))?;
+                let sr_dev = HipDevBuf::alloc(self.rt.api.clone(), src_bytes.len().max(256))?;
+                v_dev.upload_async(vis_bytes, stream)?;
+                dr_dev.upload_async(dst_bytes, stream)?;
+                sr_dev.upload_async(src_bytes, stream)?;
+                let (mut hp_sc, mut vp_sc, mut drp, mut srp, mut cnt_i, mut si_sc, mut di_sc) = (
+                    pf.h_chunk.ptr,
+                    v_dev.ptr,
+                    dr_dev.ptr,
+                    sr_dev.ptr,
+                    dst_rows.len() as i32,
+                    s as i32,
+                    d as i32,
+                );
+                let mut sc_args = [
+                    &mut hp_sc as *mut _ as *mut c_void,
+                    &mut vp_sc as *mut _ as *mut c_void,
+                    &mut drp as *mut _ as *mut c_void,
+                    &mut srp as *mut _ as *mut c_void,
+                    &mut cnt_i as *mut _ as *mut c_void,
+                    &mut si_sc as *mut _ as *mut c_void,
+                    &mut di_sc as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "scatter_vision_embeds_f32",
+                    (dst_rows.len() as u32, s as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut sc_args,
+                )?;
+                self.rt.sync_stream_fast()?;
+            }
+            let p3_slice = &mm_in.pos3[..pos0 + b_toks];
+            let p3_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    p3_slice.as_ptr() as *const u8,
+                    p3_slice.len() * 12,
+                )
+            };
+            let p3_dev = HipDevBuf::alloc(self.rt.api.clone(), p3_bytes.len().max(256))?;
+            p3_dev.upload_async(p3_bytes, stream)?;
+            Some(p3_dev)
+        } else {
+            None
+        };
         trace_sync(&self.rt, trace, "embed")?;
         let rt_ref = &self.rt;
         let h_chunk_ref = &pf.h_chunk;
@@ -6969,7 +7100,32 @@ impl Qwen4Session {
                         (0u64, 0u64)
                     };
                     let prep_gx = (n_q + n_kv + idx_h + 1) as u32;
-                    self.rt.launch_kernel("qsa_prep_cache_chunk_f32", (prep_gx, b_toks.div_ceil(8) as u32, 1), (256, 1, 1), 0, stream, &mut p_args)?;
+                    let mut p3_ptr = mm_pos3_dev.as_ref().map_or(0u64, |b| b.ptr);
+                    let mut sec1_i = cfg.rope_parameters.mrope_section.get(1).copied().unwrap_or(11) as i32;
+                    let mut sec2_i = cfg.rope_parameters.mrope_section.get(2).copied().unwrap_or(10) as i32;
+                    if p3_ptr != 0 {
+                        let mut p_args_m = [
+                            &mut qpp as *mut _ as *mut c_void, &mut krp as *mut _ as *mut c_void,
+                            &mut vrp as *mut _ as *mut c_void, &mut iqkp as *mut _ as *mut c_void,
+                            &mut qnp as *mut _ as *mut c_void, &mut knp as *mut _ as *mut c_void,
+                            &mut iqnp as *mut _ as *mut c_void, &mut qop as *mut _ as *mut c_void,
+                            &mut gop as *mut _ as *mut c_void, &mut iqop as *mut _ as *mut c_void,
+                            &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                            &mut ikrp as *mut _ as *mut c_void,
+                            &mut nqi as *mut _ as *mut c_void, &mut nkvi as *mut _ as *mut c_void,
+                            &mut hdi as *mut _ as *mut c_void, &mut ihi as *mut _ as *mut c_void,
+                            &mut ihdi as *mut _ as *mut c_void, &mut rdi as *mut _ as *mut c_void,
+                            &mut rth as *mut _ as *mut c_void, &mut p0i as *mut _ as *mut c_void,
+                            &mut bi as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+                            &mut qis_f16 as *mut _ as *mut c_void, &mut q16p as *mut _ as *mut c_void,
+                            &mut k16p_prep as *mut _ as *mut c_void, &mut v16p_prep as *mut _ as *mut c_void,
+                            &mut p3_ptr as *mut _ as *mut c_void, &mut sec1_i as *mut _ as *mut c_void,
+                            &mut sec2_i as *mut _ as *mut c_void,
+                        ];
+                        self.rt.launch_kernel("qsa_prep_cache_chunk_mrope_f32", (prep_gx, b_toks.div_ceil(8) as u32, 1), (256, 1, 1), 0, stream, &mut p_args_m)?;
+                    } else {
+                        self.rt.launch_kernel("qsa_prep_cache_chunk_f32", (prep_gx, b_toks.div_ceil(8) as u32, 1), (256, 1, 1), 0, stream, &mut p_args)?;
+                    }
                     trace_sync(&self.rt, trace, format!("L{l} qsa_prep"))?;
 
                     let b0 = pos0 / cr;
@@ -6977,18 +7133,36 @@ impl Qwen4Session {
                     let n_pool = b_end.saturating_sub(b0);
                     let (mut iknp, mut ikpc, mut b0i, mut cri) = (indexer_k_norm_bf16.ptr, qst.idx_k_pool.ptr, b0 as i32, cr as i32);
                     if n_pool > 0 {
-                        let mut pool_args = [
-                            &mut ikrp as *mut _ as *mut c_void,
-                            &mut iknp as *mut _ as *mut c_void,
-                            &mut ikpc as *mut _ as *mut c_void,
-                            &mut b0i as *mut _ as *mut c_void,
-                            &mut ihdi as *mut _ as *mut c_void,
-                            &mut rdi as *mut _ as *mut c_void,
-                            &mut rth as *mut _ as *mut c_void,
-                            &mut cri as *mut _ as *mut c_void,
-                            &mut eps as *mut _ as *mut c_void,
-                        ];
-                        self.rt.launch_kernel("qsa_pool_idx_chunk_f32", (n_pool as u32, 1, 1), (128, 1, 1), 0, stream, &mut pool_args)?;
+                        if p3_ptr != 0 {
+                            let mut pool_args_m = [
+                                &mut ikrp as *mut _ as *mut c_void,
+                                &mut iknp as *mut _ as *mut c_void,
+                                &mut ikpc as *mut _ as *mut c_void,
+                                &mut b0i as *mut _ as *mut c_void,
+                                &mut ihdi as *mut _ as *mut c_void,
+                                &mut rdi as *mut _ as *mut c_void,
+                                &mut rth as *mut _ as *mut c_void,
+                                &mut cri as *mut _ as *mut c_void,
+                                &mut eps as *mut _ as *mut c_void,
+                                &mut p3_ptr as *mut _ as *mut c_void,
+                                &mut sec1_i as *mut _ as *mut c_void,
+                                &mut sec2_i as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel("qsa_pool_idx_chunk_mrope_f32", (n_pool as u32, 1, 1), (128, 1, 1), 0, stream, &mut pool_args_m)?;
+                        } else {
+                            let mut pool_args = [
+                                &mut ikrp as *mut _ as *mut c_void,
+                                &mut iknp as *mut _ as *mut c_void,
+                                &mut ikpc as *mut _ as *mut c_void,
+                                &mut b0i as *mut _ as *mut c_void,
+                                &mut ihdi as *mut _ as *mut c_void,
+                                &mut rdi as *mut _ as *mut c_void,
+                                &mut rth as *mut _ as *mut c_void,
+                                &mut cri as *mut _ as *mut c_void,
+                                &mut eps as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel("qsa_pool_idx_chunk_f32", (n_pool as u32, 1, 1), (128, 1, 1), 0, stream, &mut pool_args)?;
+                        }
                     }
                     trace_sync(&self.rt, trace, format!("L{l} qsa_pool"))?;
                     if stage_prof {
@@ -8025,10 +8199,29 @@ impl Qwen4Session {
     pub fn prefill_chunked_with_mtp_mode_dflash(
         &mut self,
         tokens: &[u32],
+        cache: Option<&mut HybridRadixCache>,
+        warm_mtp_now: bool,
+        defer_single_chunk_mtp: bool,
+        want_dflash: bool,
+    ) -> Result<(u32, usize, f64), String> {
+        self.prefill_chunked_with_mtp_mode_dflash_mm(
+            tokens,
+            cache,
+            warm_mtp_now,
+            defer_single_chunk_mtp,
+            want_dflash,
+            None,
+        )
+    }
+
+    pub fn prefill_chunked_with_mtp_mode_dflash_mm(
+        &mut self,
+        tokens: &[u32],
         mut cache: Option<&mut HybridRadixCache>,
         warm_mtp_now: bool,
         defer_single_chunk_mtp: bool,
         want_dflash: bool,
+        mm: Option<&MultimodalPrefillInput>,
     ) -> Result<(u32, usize, f64), String> {
         if tokens.is_empty() {
             return Err("empty prompt for prefill_chunked".into());
@@ -8053,6 +8246,7 @@ impl Qwen4Session {
         } else if self.pos != 0 {
             self.reset_state()?;
         }
+        self.rope_pos_delta = mm.map_or(0, |m| m.rope_pos_delta);
 
         let chunk_cap = std::env::var("BAREKRNL_PREFILL_CHUNK")
             .ok()
@@ -8061,7 +8255,8 @@ impl Qwen4Session {
             .unwrap_or(PREFILL_CHUNK_CAP);
         let rem = tokens.len() - start;
         self.ensure_prefill_workspace(rem.min(chunk_cap))?;
-        let has_shared_lora_small = rem > 1
+        let has_shared_lora_small = mm.is_none()
+            && rem > 1
             && rem < FAST_PREFILL_MIN_B
             && !self.active_addons.lora_active.is_empty()
             && self
@@ -8120,20 +8315,34 @@ impl Qwen4Session {
         {
             let penult = tokens.len() - 1;
             if start == penult {
-                let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
+                let tok_id = if df_tail_pos.is_some() || mm.is_some() {
+                    self.run_prefill_chunk_diag_ex_mm(
+                        &tokens[penult..],
+                        true,
+                        None,
+                        None,
+                        false,
+                        df_tail_pos,
+                        mm,
+                    )?
+                    .0
+                } else {
+                    self.forward_token_fast(tokens[penult])?.0
+                };
                 next_tok = tok_id;
             } else {
                 let mut cur = start;
                 while cur < penult {
                     let end = (cur + chunk_cap).min(penult);
                     let chunk_df = df_tail_pos.filter(|&tp| end > tp);
-                    let _ = self.run_prefill_chunk_diag_ex(
+                    let _ = self.run_prefill_chunk_diag_ex_mm(
                         &tokens[cur..end],
                         false,
                         None,
                         None,
                         keep_all_h,
                         chunk_df,
+                        mm,
                     )?;
                     if warm_mtp && end > cur {
                         let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
@@ -8143,9 +8352,17 @@ impl Qwen4Session {
                 }
                 let ckpt = self.capture_hybrid_checkpoint()?;
                 c.insert_checkpoint_for(addon_hash, &tokens[..penult], ckpt);
-                let tok_id = if df_tail_pos.is_some() {
-                    self.run_prefill_chunk_diag_ex(&tokens[penult..], true, None, None, false, df_tail_pos)?
-                        .0
+                let tok_id = if df_tail_pos.is_some() || mm.is_some() {
+                    self.run_prefill_chunk_diag_ex_mm(
+                        &tokens[penult..],
+                        true,
+                        None,
+                        None,
+                        false,
+                        df_tail_pos,
+                        mm,
+                    )?
+                    .0
                 } else {
                     self.forward_token_fast(tokens[penult])?.0
                 };
@@ -8180,13 +8397,14 @@ impl Qwen4Session {
                 let end = (cur + chunk_cap).min(tokens.len());
                 let is_last = end == tokens.len();
                 let chunk_df = df_tail_pos.filter(|&tp| end > tp);
-                let (tok_id, _val) = self.run_prefill_chunk_diag_ex(
+                let (tok_id, _val) = self.run_prefill_chunk_diag_ex_mm(
                     &tokens[cur..end],
                     is_last,
                     None,
                     None,
                     keep_all_h,
                     chunk_df,
+                    mm,
                 )?;
                 if is_last {
                     next_tok = tok_id;
@@ -8746,6 +8964,7 @@ mod hybrid_radix_tests {
     fn fake_ckpt(tokens: &[u32], payload_bytes: usize) -> HybridCheckpoint {
         HybridCheckpoint {
             kv_len: tokens.len(),
+            rope_pos_delta: 0,
             tokens: tokens.to_vec(),
             gdn_states: vec![vec![0u8; payload_bytes]],
             conv_hists: Vec::new(),

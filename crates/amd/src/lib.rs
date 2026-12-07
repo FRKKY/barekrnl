@@ -10,6 +10,7 @@ pub mod quant_backend;
 pub mod qwen4_addons;
 pub mod qwen4_dflash;
 pub mod qwen4_model;
+pub mod qwen4_vision;
 pub mod roofline;
 pub mod xdna;
 

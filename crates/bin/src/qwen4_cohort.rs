@@ -1,4 +1,6 @@
-use crate::qwen4_prefill::{HybridRadixCache, PREFILL_CHUNK_CAP, RADIX_CKPT_STRIDE};
+use crate::qwen4_prefill::{
+    HybridRadixCache, MultimodalPrefillInput, PREFILL_CHUNK_CAP, RADIX_CKPT_STRIDE,
+};
 use crate::qwen4_runner::{
     AttnState, QsaLayerState, Qwen4Session, alloc_attn_states, reset_attn_states_on,
 };
@@ -32,6 +34,7 @@ pub(crate) struct SessionSlot {
     pub(crate) loop_pass_states: Vec<Vec<AttnState>>,
     pub(crate) ple_hist: HipDevBuf,
     pub(crate) pos: usize,
+    pub(crate) rope_pos_delta: i32,
     pub(crate) token_history: Vec<u32>,
     pub(crate) resident_tokens: Vec<u32>,
     pub(crate) resident_addon_hash: u64,
@@ -81,6 +84,7 @@ impl SessionSlot {
             loop_pass_states: Vec::new(),
             ple_hist,
             pos: 0,
+            rope_pos_delta: 0,
             token_history: Vec::with_capacity(1024),
             resident_tokens: Vec::new(),
             resident_addon_hash: 0,
@@ -94,6 +98,7 @@ impl SessionSlot {
 
     pub(crate) fn reset(&mut self, stream: barekrnl_amd::hip_ffi::HipStream) -> Result<(), String> {
         self.pos = 0;
+        self.rope_pos_delta = 0;
         self.token_history.clear();
         self.ple_hist.zero_async(stream)?;
         reset_attn_states_on(&self.attn_states, stream)?;
@@ -175,6 +180,7 @@ impl SessionSlot {
         std::mem::swap(&mut self.loop_pass_states, &mut sess.loop_pass_states);
         std::mem::swap(&mut self.ple_hist, &mut sess.ple_hist);
         std::mem::swap(&mut self.pos, &mut sess.pos);
+        std::mem::swap(&mut self.rope_pos_delta, &mut sess.rope_pos_delta);
         std::mem::swap(&mut self.token_history, &mut sess.token_history);
         std::mem::swap(&mut self.resident_tokens, &mut sess.resident_tokens);
         std::mem::swap(&mut self.resident_addon_hash, &mut sess.resident_addon_hash);
@@ -494,6 +500,7 @@ impl Qwen4Session {
                     indexer_k_norm_bf16.ptr,
                     qst,
                     s_pos,
+                    0,
                     None,
                     slot_idx,
                     1,
@@ -1058,9 +1065,9 @@ impl Qwen4Session {
                         stream,
                     )?;
                     for (slot_idx, slot) in slots.iter().enumerate() {
-                        let (ast, s_pos) = match slot.as_deref() {
-                            Some(sl) => (&sl.attn_states[l], sl.pos),
-                            None => (&self.attn_states[l], self.pos),
+                        let (ast, s_pos, s_delta) = match slot.as_deref() {
+                            Some(sl) => (&sl.attn_states[l], sl.pos, sl.rope_pos_delta),
+                            None => (&self.attn_states[l], self.pos, self.rope_pos_delta),
                         };
                         let AttnState::Qsa(qst) = ast else {
                             return Err("cohort QSA state mismatch".into());
@@ -1074,6 +1081,7 @@ impl Qwen4Session {
                             indexer_k_norm_bf16.ptr,
                             qst,
                             s_pos,
+                            s_delta,
                             None,
                             slot_offsets[slot_idx],
                             slot_tokens[slot_idx].len(),
@@ -1509,6 +1517,7 @@ pub struct CohortRequest {
     pub stop_sequences: Vec<String>,
     pub enable_thinking: bool,
     pub addon_plan: ActiveAddonPlan,
+    pub mm: Option<MultimodalPrefillInput>,
 }
 
 pub struct CohortStream {
@@ -2353,6 +2362,7 @@ impl CohortScheduler {
                             && job.req.max_tokens > 1
                             && session.dflash_model.is_some();
                         let want_mtp = !has_addon_mods
+                            && job.req.mm.is_none()
                             && (!want_dflash || plen <= 256)
                             && spec_mode != "none"
                             && job.req.max_tokens > 1
@@ -2360,12 +2370,13 @@ impl CohortScheduler {
                             && session.spec.is_some();
                         let defer_mtp = want_mtp && plen <= PREFILL_CHUNK_CAP;
                         defer_mtp_toks = defer_mtp;
-                        let (ftok, cached, _) = session.prefill_chunked_with_mtp_mode_dflash(
+                        let (ftok, cached, _) = session.prefill_chunked_with_mtp_mode_dflash_mm(
                             &job.req.prompt_tokens,
                             Some(&mut radix),
                             want_mtp && !defer_mtp,
                             defer_mtp,
                             want_dflash,
+                            job.req.mm.as_ref(),
                         )?;
                         job.prefill_cursor = plen;
                         job.cached_prefix = cached;
@@ -2384,22 +2395,27 @@ impl CohortScheduler {
                                 job.cached_prefix = safe_len;
                             }
                         }
+                        if job.prefill_cursor == 0 || job.req.mm.is_some() {
+                            session.rope_pos_delta = job.req.mm.as_ref().map_or(0, |m| m.rope_pos_delta);
+                        }
                         let cur = job.prefill_cursor;
                         let end = (cur + PREFILL_INTERLEAVE_CHUNK).min(plen);
                         let is_last = end == plen;
                         let want_mtp_interleave = !has_addon_mods
+                            && job.req.mm.is_none()
                             && spec_mode != "none"
                             && job.req.max_tokens > 1
                             && job.cached_prefix == 0
                             && session.model.mtp.is_some()
                             && session.spec.is_some();
                         session.ensure_prefill_workspace(end - cur)?;
-                        let (ftok, _) = session.run_prefill_chunk_with_ckpt_mode_ex(
+                        let (ftok, _) = session.run_prefill_chunk_with_ckpt_mode_mm(
                             &job.req.prompt_tokens[cur..end],
                             is_last,
                             None,
                             want_mtp_interleave,
                             false,
+                            job.req.mm.as_ref(),
                         )?;
                         if want_mtp_interleave {
                             let pair_end = end.min(plen.saturating_sub(1));

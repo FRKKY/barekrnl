@@ -19,9 +19,11 @@ barekrnl-decode = { path = "crates/decode" }
 
 # Direct permissive workspace dependencies (capped <= 25 total)
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 half = { version = "2", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 libc = "0.2"
 libloading = "0.8"
 llguidance = { version = "1.9", default-features = false, features = ["lark", "ahash"] }
@@ -30,6 +32,7 @@ minijinja = { version = "2.12", default-features = false, features = ["builtins"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros", "time"] }
 tokio-stream = { version = "0.1", default-features = false }
