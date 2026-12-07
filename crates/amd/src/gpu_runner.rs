@@ -285,6 +285,68 @@ impl HipDevBuf {
             "hipMemcpy D2H",
         )
     }
+
+    pub fn upload_async(&self, src: &[u8], stream: HipStream) -> Result<(), String> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if src.len() > self.bytes {
+            return Err(format!(
+                "HipDevBuf::upload_async overflow: len={} cap={}",
+                src.len(),
+                self.bytes
+            ));
+        }
+        if let Some(hp) = self.host_ptr {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), hp, src.len());
+            }
+            return Ok(());
+        }
+        self.api.check(
+            unsafe {
+                (self.api.hip_memcpy_async)(
+                    self.ptr as *mut c_void,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    HIP_MEMCPY_HOST_TO_DEVICE,
+                    stream,
+                )
+            },
+            "hipMemcpyAsync H2D",
+        )
+    }
+
+    pub fn download_async(&self, dst: &mut [u8], stream: HipStream) -> Result<(), String> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if dst.len() > self.bytes {
+            return Err(format!(
+                "HipDevBuf::download_async overflow: len={} cap={}",
+                dst.len(),
+                self.bytes
+            ));
+        }
+        if let Some(hp) = self.host_ptr {
+            unsafe {
+                std::ptr::copy_nonoverlapping(hp, dst.as_mut_ptr(), dst.len());
+            }
+            return Ok(());
+        }
+        self.api.check(
+            unsafe {
+                (self.api.hip_memcpy_async)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr as *const c_void,
+                    dst.len(),
+                    HIP_MEMCPY_DEVICE_TO_HOST,
+                    stream,
+                )
+            },
+            "hipMemcpyAsync D2H",
+        )
+    }
 }
 
 impl Drop for HipDevBuf {
@@ -811,10 +873,7 @@ impl HipRuntime {
             "hipStreamCreateWithPriority",
         )?;
 
-        let dir = hsaco_dir
-            .map(PathBuf::from)
-            .or_else(|| std::env::var("BAREKRNL_HSACO_DIR").ok().map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("build/hsaco"));
+        let dir = resolve_hsaco_dir(hsaco_dir)?;
 
         let mut modules = Vec::new();
         let mut funcs = HashMap::new();
@@ -3401,5 +3460,110 @@ impl DeviceBackend for HipRuntime {
 
     fn alloc_unified(&self, bytes: usize) -> Result<Arc<dyn UnifiedBuffer>, String> {
         Ok(Arc::new(self.alloc_mapped_uma_slab(bytes)?))
+    }
+}
+
+fn has_core_hsaco(dir: &Path) -> bool {
+    dir.is_dir() && (dir.join("exl3_repack.hsaco").is_file() || dir.join("qwen4_ops.hsaco").is_file())
+}
+
+pub fn resolve_hsaco_dir_with(
+    hsaco_dir: Option<&Path>,
+    env_dir: Option<&str>,
+    cwd_candidate: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(d) = hsaco_dir {
+        if d.is_dir() {
+            return Ok(d.to_path_buf());
+        }
+        return Err(format!("explicit HSACO directory does not exist: {}", d.display()));
+    }
+    if let Some(v) = env_dir.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(v);
+        if p.is_dir() {
+            return Ok(p);
+        }
+        return Err(format!("BAREKRNL_HSACO_DIR does not exist: {}", p.display()));
+    }
+    let mut searched = Vec::new();
+    let cwd_rel = cwd_candidate.unwrap_or_else(|| Path::new("build/hsaco"));
+    searched.push(cwd_rel.to_path_buf());
+    if has_core_hsaco(cwd_rel) {
+        return Ok(cwd_rel.to_path_buf());
+    }
+    if let Some(exe) = exe_path
+        && let Some(exe_dir) = exe.parent()
+    {
+        let mut candidates = vec![
+            exe_dir.join("hsaco"),
+            exe_dir.join("build/hsaco"),
+            exe_dir.join("../build/hsaco"),
+            exe_dir.join("../../build/hsaco"),
+            exe_dir.join("../share/barekrnl/hsaco"),
+        ];
+        if let Ok(canon) = std::fs::canonicalize(exe)
+            && let Some(cdir) = canon.parent()
+            && cdir != exe_dir
+        {
+            candidates.push(cdir.join("hsaco"));
+            candidates.push(cdir.join("build/hsaco"));
+            candidates.push(cdir.join("../build/hsaco"));
+            candidates.push(cdir.join("../../build/hsaco"));
+        }
+        for c in candidates {
+            searched.push(c.clone());
+            if has_core_hsaco(&c) {
+                return Ok(c);
+            }
+        }
+    }
+    if cwd_rel.is_dir() {
+        return Ok(cwd_rel.to_path_buf());
+    }
+    let list: Vec<String> = searched.into_iter().map(|p| p.display().to_string()).collect();
+    Err(format!(
+        "HSACO directory not found; searched [{}] (set BAREKRNL_HSACO_DIR)",
+        list.join(", ")
+    ))
+}
+
+pub fn resolve_hsaco_dir(hsaco_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let env_val = std::env::var("BAREKRNL_HSACO_DIR").ok();
+    let exe = std::env::current_exe().ok();
+    resolve_hsaco_dir_with(hsaco_dir, env_val.as_deref(), None, exe.as_deref())
+}
+
+#[cfg(test)]
+mod hsaco_resolve_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_from_exe_ancestor_when_cwd_lacks_build_hsaco() {
+        let base = std::env::temp_dir().join(format!("bk_hsaco_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let hsaco = base.join("build/hsaco");
+        let bin_dir = base.join("target/release");
+        std::fs::create_dir_all(&hsaco).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(hsaco.join("qwen4_ops.hsaco"), b"stub").unwrap();
+        let exe = bin_dir.join("barekrnl");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let missing_cwd = base.join("empty/build/hsaco");
+        let got = resolve_hsaco_dir_with(None, None, Some(&missing_cwd), Some(&exe)).unwrap();
+        assert!(got.ends_with("build/hsaco"));
+        assert!(has_core_hsaco(&got));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn errors_clearly_on_missing_explicit_or_unresolvable_hsaco() {
+        let missing = PathBuf::from("/tmp/definitely_missing_hsaco_dir_12345");
+        let err = resolve_hsaco_dir_with(Some(&missing), None, Some(&missing), None).unwrap_err();
+        assert!(err.contains("explicit HSACO directory does not exist"));
+
+        let err2 = resolve_hsaco_dir_with(None, None, Some(&missing), None).unwrap_err();
+        assert!(err2.contains("HSACO directory not found"));
     }
 }

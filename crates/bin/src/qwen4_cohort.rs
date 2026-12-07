@@ -28,6 +28,7 @@ pub(crate) struct SessionSlot {
     pub(crate) ple_hist: HipDevBuf,
     pub(crate) pos: usize,
     pub(crate) token_history: Vec<u32>,
+    pub(crate) resident_tokens: Vec<u32>,
 }
 
 unsafe impl Send for SessionSlot {}
@@ -45,6 +46,7 @@ impl SessionSlot {
             ple_hist,
             pos: 0,
             token_history: Vec::with_capacity(1024),
+            resident_tokens: Vec::new(),
         })
     }
 
@@ -60,6 +62,7 @@ impl SessionSlot {
         std::mem::swap(&mut self.ple_hist, &mut sess.ple_hist);
         std::mem::swap(&mut self.pos, &mut sess.pos);
         std::mem::swap(&mut self.token_history, &mut sess.token_history);
+        std::mem::swap(&mut self.resident_tokens, &mut sess.resident_tokens);
         sess.invalidate_spec_graphs();
         if let Ok(mut cache) = sess.rt.graphs.lock() {
             cache.invalidate(sess.dense_graph_key);
@@ -790,10 +793,14 @@ impl Qwen4Session {
             {
                 match slot {
                     Some(s) => {
+                        s.resident_tokens.truncate(s.pos);
+                        s.resident_tokens.extend_from_slice(&stoks[..n_acc]);
                         s.pos += n_acc;
                         s.token_history.extend_from_slice(&stoks[..n_acc]);
                     }
                     None => {
+                        self.resident_tokens.truncate(self.pos);
+                        self.resident_tokens.extend_from_slice(&stoks[..n_acc]);
                         self.pos += n_acc;
                         self.token_history.extend_from_slice(&stoks[..n_acc]);
                     }
@@ -807,10 +814,14 @@ impl Qwen4Session {
         for (slot, &stoks) in slots.iter_mut().zip(slot_tokens.iter()) {
             match slot {
                 Some(s) => {
+                    s.resident_tokens.truncate(s.pos);
+                    s.resident_tokens.push(stoks[0]);
                     s.pos += 1;
                     s.token_history.push(stoks[0]);
                 }
                 None => {
+                    self.resident_tokens.truncate(self.pos);
+                    self.resident_tokens.push(stoks[0]);
                     self.pos += 1;
                     self.token_history.push(stoks[0]);
                 }
@@ -966,11 +977,11 @@ fn release_job_slot(
     if job.slot_in_session {
         let _ = session.flush_pending_gdn_commit();
         let _ = session.flush_pending_mtp_sync();
-        if capture_ckpt
+        let should_capture = capture_ckpt
             && !job.req.prompt_tokens.is_empty()
             && session.pos >= RADIX_CKPT_STRIDE
-            && let Ok(ckpt) = session.capture_hybrid_checkpoint()
-        {
+            && job.generated.len() > 16;
+        if should_capture && let Ok(ckpt) = session.capture_hybrid_checkpoint() {
             radix.insert_checkpoint(&session.token_history, ckpt);
         }
         let _ = session.reset_state();
@@ -990,8 +1001,6 @@ fn finish_job(
     total_reqs: &AtomicU64,
     total_toks: &AtomicU64,
 ) {
-    release_job_slot(job, pool, session, radix, true);
-
     emit_utf8_delta(job, tok, true);
     let reason = job.finish_reason.unwrap_or("stop");
     let dec_s = job
@@ -1027,6 +1036,7 @@ fn finish_job(
         ttft_ms: job.ttft_ms,
         decode_tok_s: tps,
     });
+    release_job_slot(job, pool, session, radix, true);
 }
 
 fn ensure_idx_in_session(
@@ -1077,6 +1087,16 @@ impl CohortScheduler {
         spec_mode: Option<String>,
         max_sessions: usize,
     ) -> Arc<Self> {
+        Self::spawn_with_cache_budget(session, tokenizer, spec_mode, max_sessions, 2048)
+    }
+
+    pub fn spawn_with_cache_budget(
+        session: Qwen4Session,
+        tokenizer: Arc<Tokenizer>,
+        spec_mode: Option<String>,
+        max_sessions: usize,
+        prefix_cache_mib: usize,
+    ) -> Arc<Self> {
         let max_s = max_sessions.clamp(1, MAX_COHORT_SESSIONS);
         let (submit_tx, submit_rx) = mpsc::sync_channel::<CohortSubmit>(64);
         let active_sessions = Arc::new(AtomicU64::new(0));
@@ -1124,6 +1144,7 @@ impl CohortScheduler {
                     &tokenizer,
                     spec_mode.as_deref().unwrap_or("auto"),
                     max_s,
+                    prefix_cache_mib,
                     submit_rx,
                     a_cnt,
                     q_cnt,
@@ -1449,13 +1470,14 @@ impl CohortScheduler {
         tok: &Tokenizer,
         spec_mode: &str,
         max_sessions: usize,
+        prefix_cache_mib: usize,
         submit_rx: Receiver<CohortSubmit>,
         active_cnt: Arc<AtomicU64>,
         queued_cnt: Arc<AtomicU64>,
         total_reqs: Arc<AtomicU64>,
         total_toks: Arc<AtomicU64>,
     ) {
-        let mut radix = HybridRadixCache::new(8);
+        let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
         let mut pool: Vec<SessionSlot> = Vec::with_capacity(max_sessions.saturating_sub(1));
         for _ in 0..max_sessions.saturating_sub(1) {
             match SessionSlot::alloc(session) {
@@ -1558,9 +1580,9 @@ impl CohortScheduler {
                 };
                 let cur_idx = active.len();
                 active.push(job);
-                // Radix cache prefix match before prefill begins.
-                let empty_hist: Vec<u32> = Vec::new();
-                if let Some(ckpt) = radix.match_prefix(&active[cur_idx].req.prompt_tokens, &empty_hist)
+                // Match radix prefix eagerly for concurrent requests; solo requests hit `prefill_chunked`.
+                if (active.len() > 1 || !pending.is_empty())
+                    && let Some(ckpt) = radix.match_prefix_any(&active[cur_idx].req.prompt_tokens)
                 {
                     let safe_len = ckpt
                         .kv_len
@@ -1613,6 +1635,15 @@ impl CohortScheduler {
                         job.cached_prefix = cached;
                         (true, ftok)
                     } else {
+                        if job.prefill_cursor == 0
+                            && let Some(ckpt) = radix.match_prefix_any(&job.req.prompt_tokens)
+                        {
+                            let safe_len = ckpt.kv_len.min(plen.saturating_sub(1));
+                            if safe_len > 0 && session.restore_hybrid_checkpoint(&ckpt).is_ok() {
+                                job.prefill_cursor = safe_len;
+                                job.cached_prefix = safe_len;
+                            }
+                        }
                         let end = (job.prefill_cursor + PREFILL_INTERLEAVE_CHUNK).min(plen);
                         let is_last = end == plen;
                         session.ensure_prefill_workspace(end - job.prefill_cursor)?;
@@ -1810,7 +1841,11 @@ impl CohortScheduler {
                 .map(|p| p.map(|ptr| unsafe { &mut *ptr }))
                 .collect();
 
-            if greedy_only && decode_indices.len() >= 2 {
+            if greedy_only
+                && decode_indices.len() >= 2
+                && spec_mode != "none"
+                && std::env::var_os("BAREKRNL_COHORT_SPEC").is_some()
+            {
                 let n_act = decode_indices.len();
                 let base_m = VERIFY_MAX_M / n_act;
                 let rem_m = VERIFY_MAX_M % n_act;

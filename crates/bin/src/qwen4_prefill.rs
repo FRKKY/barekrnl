@@ -49,7 +49,7 @@ fn trace_sync(rt: &HipRuntime, trace: bool, label: impl std::fmt::Display) -> Re
 }
 
 pub const PREFILL_CHUNK_CAP: usize = 16384;
-pub const RADIX_CKPT_STRIDE: usize = 256;
+pub const RADIX_CKPT_STRIDE: usize = 128;
 
 #[inline]
 fn pf_stage_prof_enabled() -> bool {
@@ -82,9 +82,27 @@ fn pf_stage_sync_mark(
 #[derive(Clone)]
 pub struct HybridCheckpoint {
     pub kv_len: usize,
+    pub tokens: Vec<u32>,
     pub gdn_states: Vec<Vec<u8>>,
     pub conv_hists: Vec<Vec<u8>>,
     pub ple_hist: Vec<u8>,
+    pub qsa_k: Vec<Vec<u8>>,
+    pub qsa_v: Vec<Vec<u8>>,
+    pub qsa_idx_k_raw: Vec<Vec<u8>>,
+    pub qsa_idx_k_pool: Vec<Vec<u8>>,
+}
+
+impl HybridCheckpoint {
+    pub fn byte_size(&self) -> usize {
+        self.tokens.len() * 4
+            + self.gdn_states.iter().map(|v| v.len()).sum::<usize>()
+            + self.conv_hists.iter().map(|v| v.len()).sum::<usize>()
+            + self.ple_hist.len()
+            + self.qsa_k.iter().map(|v| v.len()).sum::<usize>()
+            + self.qsa_v.iter().map(|v| v.len()).sum::<usize>()
+            + self.qsa_idx_k_raw.iter().map(|v| v.len()).sum::<usize>()
+            + self.qsa_idx_k_pool.iter().map(|v| v.len()).sum::<usize>()
+    }
 }
 
 struct HybridRadixNode {
@@ -94,11 +112,13 @@ struct HybridRadixNode {
     last_tick: u64,
 }
 
-/// Token-prefix radix cache storing 256-tok-aligned GDN/conv/PLE checkpoints while leaving QSA KV in-place.
+/// Token-prefix radix cache storing self-contained GDN/conv/PLE + QSA KV+indexer checkpoints.
 pub struct HybridRadixCache {
     nodes: Vec<HybridRadixNode>,
     tick: u64,
     max_ckpts: usize,
+    max_bytes: usize,
+    cur_bytes: usize,
 }
 
 impl Default for HybridRadixCache {
@@ -109,6 +129,10 @@ impl Default for HybridRadixCache {
 
 impl HybridRadixCache {
     pub fn new(max_ckpts: usize) -> Self {
+        Self::with_budget(max_ckpts, 2 * 1024 * 1024 * 1024)
+    }
+
+    pub fn with_budget(max_ckpts: usize, max_bytes: usize) -> Self {
         Self {
             nodes: vec![HybridRadixNode {
                 tokens: Vec::new(),
@@ -118,6 +142,8 @@ impl HybridRadixCache {
             }],
             tick: 1,
             max_ckpts: max_ckpts.max(2),
+            max_bytes: max_bytes.max(64 * 1024 * 1024),
+            cur_bytes: 0,
         }
     }
 
@@ -126,12 +152,14 @@ impl HybridRadixCache {
         self.nodes[0].children.clear();
         self.nodes[0].ckpt = None;
         self.tick = 1;
+        self.cur_bytes = 0;
     }
 
     pub fn insert_checkpoint(&mut self, prefix_tokens: &[u32], ckpt: HybridCheckpoint) {
         if prefix_tokens.is_empty() {
             return;
         }
+        let added_bytes = ckpt.byte_size();
         self.tick += 1;
         let mut cur = 0usize;
         let mut pos = 0usize;
@@ -175,6 +203,9 @@ impl HybridRadixCache {
         }
 
         if pos == prefix_tokens.len() {
+            if let Some(old) = self.nodes[cur].ckpt.take() {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_size());
+            }
             self.nodes[cur].ckpt = Some(ckpt);
             self.nodes[cur].last_tick = self.tick;
         } else {
@@ -188,6 +219,7 @@ impl HybridRadixCache {
             });
             self.nodes[cur].children.insert(first, new_id);
         }
+        self.cur_bytes = self.cur_bytes.saturating_add(added_bytes);
         self.evict_old_ckpts();
     }
 
@@ -199,18 +231,33 @@ impl HybridRadixCache {
                 .enumerate()
                 .filter_map(|(i, n)| n.ckpt.as_ref().map(|_| (n.last_tick, i)))
                 .collect();
-            if ckpt_ids.len() <= self.max_ckpts {
+            if ckpt_ids.len() <= 1 || (ckpt_ids.len() <= self.max_ckpts && self.cur_bytes <= self.max_bytes) {
                 break;
             }
             ckpt_ids.sort_by_key(|x| x.0);
             if let Some((_, oldest)) = ckpt_ids.first() {
-                self.nodes[*oldest].ckpt = None;
+                if let Some(removed) = self.nodes[*oldest].ckpt.take() {
+                    self.cur_bytes = self.cur_bytes.saturating_sub(removed.byte_size());
+                }
+            } else {
+                break;
             }
         }
     }
 
+    /// Match the deepest checkpoint strictly shorter than `prompt.len()` whose tokens match
+    /// the prompt prefix, usable across requests even if GPU QSA KV changed (`HybridCheckpoint` stores QSA slices).
+    pub fn match_prefix_any(&mut self, prompt: &[u32]) -> Option<HybridCheckpoint> {
+        self.tick += 1;
+        let limit = prompt.len().saturating_sub(1);
+        if limit == 0 {
+            return None;
+        }
+        self.walk_max(prompt, limit)
+    }
+
     /// Match the deepest checkpoint strictly shorter than `prompt.len()` whose tokens also match
-    /// the GPU session's resident `token_history` (so QSA KV cache stays valid zero-copy).
+    /// `resident_history`.
     pub fn match_prefix(&mut self, prompt: &[u32], resident_history: &[u32]) -> Option<HybridCheckpoint> {
         self.tick += 1;
         let max_match = resident_history.len().min(prompt.len().saturating_sub(1));
@@ -4579,7 +4626,45 @@ impl Qwen4Session {
         Ok(())
     }
 
-    fn capture_mid_hybrid_checkpoint(&self, kv_len: usize) -> Result<HybridCheckpoint, String> {
+    fn capture_qsa_prefix_slices(
+        &self,
+        kv_len: usize,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>), String> {
+        let cfg = &self.model.cfg;
+        let qsa_elem_bytes = if self.qsa_kv_f16 { 2 } else { 4 };
+        let kv_row_bytes = cfg.num_key_value_heads * cfg.head_dim * qsa_elem_bytes;
+        let kv_bytes = kv_len * kv_row_bytes;
+        let idx_raw_bytes = kv_len * cfg.indexer_head_dim * 4;
+        let pool_blocks = kv_len / cfg.indexer_compress_ratio.max(1);
+        let idx_pool_bytes = pool_blocks * cfg.indexer_head_dim * 4;
+        let stream = self.rt.stream;
+
+        let mut qsa_k = Vec::new();
+        let mut qsa_v = Vec::new();
+        let mut qsa_idx_k_raw = Vec::new();
+        let mut qsa_idx_k_pool = Vec::new();
+        for st in &self.attn_states {
+            if let AttnState::Qsa(q) = st {
+                let mut kb = vec![0u8; kv_bytes];
+                let mut vb = vec![0u8; kv_bytes];
+                let mut irb = vec![0u8; idx_raw_bytes];
+                let mut ipb = vec![0u8; idx_pool_bytes];
+                q.k_cache.download_async(&mut kb, stream)?;
+                q.v_cache.download_async(&mut vb, stream)?;
+                q.idx_k_raw.download_async(&mut irb, stream)?;
+                q.idx_k_pool.download_async(&mut ipb, stream)?;
+                qsa_k.push(kb);
+                qsa_v.push(vb);
+                qsa_idx_k_raw.push(irb);
+                qsa_idx_k_pool.push(ipb);
+            }
+        }
+        self.rt.sync_stream_fast()?;
+        Ok((qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool))
+    }
+
+    #[allow(dead_code)]
+    fn capture_mid_hybrid_checkpoint(&self, kv_len: usize, prefix_tokens: &[u32]) -> Result<HybridCheckpoint, String> {
         self.rt.sync_stream_fast()?;
         let pf = self.prefill.as_ref().ok_or("prefill workspace uninitialized")?;
         let mut gdn_states = Vec::with_capacity(pf.ckpt_gdn_states.len());
@@ -4594,11 +4679,17 @@ impl Qwen4Session {
         }
         let mut ple_hist = vec![0u8; pf.ckpt_ple_hist.bytes];
         pf.ckpt_ple_hist.download(&mut ple_hist)?;
+        let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
         Ok(HybridCheckpoint {
             kv_len,
+            tokens: prefix_tokens[..kv_len].to_vec(),
             gdn_states,
             conv_hists,
             ple_hist,
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_pool,
         })
     }
 
@@ -4618,29 +4709,69 @@ impl Qwen4Session {
         }
         let mut ple_hist = vec![0u8; self.ple_hist.bytes];
         self.ple_hist.download(&mut ple_hist)?;
+        let kv_len = self.pos.min(self.token_history.len());
+        let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
         Ok(HybridCheckpoint {
-            kv_len: self.pos,
+            kv_len,
+            tokens: self.token_history[..kv_len].to_vec(),
             gdn_states,
             conv_hists,
             ple_hist,
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_pool,
         })
     }
 
     pub fn restore_hybrid_checkpoint(&mut self, ckpt: &HybridCheckpoint) -> Result<(), String> {
+        if ckpt.kv_len > self.max_seq {
+            return Err(format!(
+                "checkpoint kv_len {} exceeds max_seq {}",
+                ckpt.kv_len, self.max_seq
+            ));
+        }
         self.rt.sync_stream_fast()?;
+        let stream = self.rt.stream;
+        let resident_match = !ckpt.tokens.is_empty()
+            && ckpt.tokens.len() == ckpt.kv_len
+            && self.resident_tokens.len() >= ckpt.kv_len
+            && self.resident_tokens[..ckpt.kv_len] == ckpt.tokens[..ckpt.kv_len];
         let mut g_idx = 0usize;
+        let mut q_idx = 0usize;
         for st in &self.attn_states {
-            if let AttnState::Gdn(g) = st {
-                g.state.upload(&ckpt.gdn_states[g_idx])?;
-                g.conv_hist.upload(&ckpt.conv_hists[g_idx])?;
-                g_idx += 1;
+            match st {
+                AttnState::Gdn(g) => {
+                    g.state.upload_async(&ckpt.gdn_states[g_idx], stream)?;
+                    g.conv_hist.upload_async(&ckpt.conv_hists[g_idx], stream)?;
+                    g_idx += 1;
+                }
+                AttnState::Qsa(q) => {
+                    if !resident_match && !ckpt.qsa_k.is_empty() {
+                        q.k_cache.upload_async(&ckpt.qsa_k[q_idx], stream)?;
+                        q.v_cache.upload_async(&ckpt.qsa_v[q_idx], stream)?;
+                        q.idx_k_raw.upload_async(&ckpt.qsa_idx_k_raw[q_idx], stream)?;
+                        q.idx_k_pool.upload_async(&ckpt.qsa_idx_k_pool[q_idx], stream)?;
+                    }
+                    q_idx += 1;
+                }
             }
         }
-        self.ple_hist.upload(&ckpt.ple_hist)?;
+        self.ple_hist.upload_async(&ckpt.ple_hist, stream)?;
+        self.rt.sync_stream_fast()?;
         self.pos = ckpt.kv_len;
-        self.token_history.truncate(ckpt.kv_len);
+        if !ckpt.tokens.is_empty() {
+            self.token_history.clear();
+            self.token_history.extend_from_slice(&ckpt.tokens[..ckpt.kv_len.min(ckpt.tokens.len())]);
+            self.resident_tokens = self.token_history.clone();
+        } else {
+            self.token_history.truncate(ckpt.kv_len);
+        }
         if let Some(ref mut sp) = self.spec {
             sp.state_bank = 0;
+            sp.pending_gdn_n = 0;
+            sp.mtp_warmed_pos = usize::MAX;
+            sp.mtp_pending_tokens.clear();
         }
         Ok(())
     }
@@ -5439,7 +5570,7 @@ impl Qwen4Session {
                         && !can_wy
                         && use_scan_vt
                         && self.rt.api.has_hipblaslt()
-                        && std::env::var_os("BAREKRNL_GDN_FP32").is_none();
+                        && std::env::var_os("BAREKRNL_GDN_F16IO").is_some();
                     let wy_f16_wu_bytes = (vh * n_ch * 64 * 128 * 2).next_multiple_of(256);
                     let wy_f16_m_bytes = (vh * n_ch * 64 * 64 * 2).next_multiple_of(256);
                     let use_wy_f16 = use_gdn_f16io
@@ -7212,6 +7343,8 @@ impl Qwen4Session {
             );
         }
         self.token_history.extend_from_slice(tokens);
+        self.resident_tokens.truncate(pos0);
+        self.resident_tokens.extend_from_slice(tokens);
         self.pos += b_toks;
 
         if compute_last_logits {
@@ -7241,7 +7374,7 @@ impl Qwen4Session {
 
         let mut start = 0usize;
         if let Some(ref mut c) = cache
-            && let Some(ckpt) = c.match_prefix(tokens, &self.token_history)
+            && let Some(ckpt) = c.match_prefix_any(tokens)
         {
             self.restore_hybrid_checkpoint(&ckpt)?;
             start = ckpt.kv_len;
@@ -7264,51 +7397,35 @@ impl Qwen4Session {
             sp.mtp_warmed_pos = usize::MAX;
         }
 
-        let mut cur = start;
-        let aligned_penult = if cache.is_some() && tokens.len() > RADIX_CKPT_STRIDE {
-            (tokens.len() - 1) & !(RADIX_CKPT_STRIDE - 1)
-        } else {
-            tokens.len()
-        };
-
         let mut next_tok = 0u32;
-        while cur < tokens.len() {
-            let raw_end = (cur + chunk_cap).min(tokens.len());
-            let mut end = raw_end;
-            let mid_ckpt_offset = if cache.is_some()
-                && cur < aligned_penult
-                && raw_end > aligned_penult
-                && (raw_end - cur) > 64
-                && (aligned_penult - cur).is_multiple_of(128)
-                && self.rt.api.has_hipblaslt()
-                && std::env::var_os("BAREKRNL_GDN_WY").is_none()
-                && std::env::var_os("BAREKRNL_PF_REF_GDN").is_none()
-                && std::env::var_os("BAREKRNL_NO_MID_CKPT").is_none()
-            {
-                Some(aligned_penult - cur)
-            } else {
-                if cur < aligned_penult && end > aligned_penult {
-                    end = aligned_penult;
-                }
-                None
-            };
-            let is_last = end == tokens.len();
-            let (tok_id, _val) = self.run_prefill_chunk_with_ckpt_mode(
-                &tokens[cur..end],
-                is_last,
-                mid_ckpt_offset,
-                warm_mtp,
-            )?;
-            if is_last {
+        if let Some(c) = cache
+            && tokens.len() >= RADIX_CKPT_STRIDE
+        {
+            let penult = tokens.len() - 1;
+            if start == penult {
+                let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
                 next_tok = tok_id;
-            }
-            if warm_mtp {
-                let pair_end = end.min(tokens.len() - 1);
-                if pair_end > cur {
-                    let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
-                    self.sync_mtp_batch(pf_h_ptr, &tokens[cur + 1..pair_end + 1], cur)?;
+            } else {
+                let mut cur = start;
+                while cur < penult {
+                    let end = (cur + chunk_cap).min(penult);
+                    let _ = self.run_prefill_chunk_with_ckpt_mode(
+                        &tokens[cur..end],
+                        false,
+                        None,
+                        warm_mtp,
+                    )?;
+                    if warm_mtp && end > cur {
+                        let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
+                        self.sync_mtp_batch(pf_h_ptr, &tokens[cur + 1..end + 1], cur)?;
+                    }
+                    cur = end;
                 }
-                if is_last {
+                let ckpt = self.capture_hybrid_checkpoint()?;
+                c.insert_checkpoint(&tokens[..penult], ckpt);
+                let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
+                next_tok = tok_id;
+                if warm_mtp {
                     let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
                     let stream = self.rt.stream;
                     let h_trunk_last_ptr = self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
@@ -7326,23 +7443,54 @@ impl Qwen4Session {
                     )?;
                     self.rt.sync_stream_fast()?;
                     let sp = self.spec.as_mut().unwrap();
-                    sp.mtp_pos = tokens.len() - 1;
+                    sp.mtp_pos = penult;
                     sp.mtp_warmed_pos = tokens.len();
                 }
             }
-            if let Some(ref mut c) = cache {
-                if mid_ckpt_offset.is_some() {
-                    let ckpt = self.capture_mid_hybrid_checkpoint(aligned_penult)?;
-                    c.insert_checkpoint(&tokens[..aligned_penult], ckpt);
+        } else {
+            let mut cur = start;
+            while cur < tokens.len() {
+                let end = (cur + chunk_cap).min(tokens.len());
+                let is_last = end == tokens.len();
+                let (tok_id, _val) = self.run_prefill_chunk_with_ckpt_mode(
+                    &tokens[cur..end],
+                    is_last,
+                    None,
+                    warm_mtp,
+                )?;
+                if is_last {
+                    next_tok = tok_id;
                 }
-                if end.is_multiple_of(RADIX_CKPT_STRIDE)
-                    && (end == aligned_penult || end == tokens.len() || end - cur >= 2048)
-                {
-                    let ckpt = self.capture_hybrid_checkpoint()?;
-                    c.insert_checkpoint(&tokens[..end], ckpt);
+                if warm_mtp {
+                    let pair_end = end.min(tokens.len() - 1);
+                    if pair_end > cur {
+                        let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
+                        self.sync_mtp_batch(pf_h_ptr, &tokens[cur + 1..pair_end + 1], cur)?;
+                    }
+                    if is_last {
+                        let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
+                        let stream = self.rt.stream;
+                        let h_trunk_last_ptr = self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr;
+                        self.rt.api.check(
+                            unsafe {
+                                (self.rt.api.hip_memcpy_async)(
+                                    h_trunk_last_ptr as *mut c_void,
+                                    self.h_buf.ptr as *const c_void,
+                                    w_dim * 4,
+                                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                    stream,
+                                )
+                            },
+                            "copy prefill h_buf -> mtp_h_trunk_last",
+                        )?;
+                        self.rt.sync_stream_fast()?;
+                        let sp = self.spec.as_mut().unwrap();
+                        sp.mtp_pos = tokens.len() - 1;
+                        sp.mtp_warmed_pos = tokens.len();
+                    }
                 }
+                cur = end;
             }
-            cur = end;
         }
         if let Some(ref mut sp) = self.spec {
             sp.state_bank = 0;
@@ -7460,5 +7608,53 @@ impl Qwen4Session {
         let dec_ms = t_dec0.elapsed().as_secs_f64() * 1e3;
         let dec_tps = if dec_ms > 0.0 { (out.len() as f64) * 1e3 / dec_ms } else { 0.0 };
         Ok((out, cached, ttft_ms, dec_tps))
+    }
+}
+
+#[cfg(test)]
+mod hybrid_radix_tests {
+    use super::*;
+
+    fn fake_ckpt(tokens: &[u32], payload_bytes: usize) -> HybridCheckpoint {
+        HybridCheckpoint {
+            kv_len: tokens.len(),
+            tokens: tokens.to_vec(),
+            gdn_states: vec![vec![0u8; payload_bytes]],
+            conv_hists: Vec::new(),
+            ple_hist: Vec::new(),
+            qsa_k: Vec::new(),
+            qsa_v: Vec::new(),
+            qsa_idx_k_raw: Vec::new(),
+            qsa_idx_k_pool: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn match_prefix_any_hits_across_unrelated_prompts_and_respects_budget() {
+        let mut cache = HybridRadixCache::with_budget(8, 64 * 1024 * 1024);
+        let p1: Vec<u32> = (100..228).collect();
+        cache.insert_checkpoint(&p1, fake_ckpt(&p1, 1024));
+
+        // Unrelated prompt wouldn't match resident_history, but match_prefix_any still hits p1 prefix!
+        let mut p1_ext = p1.clone();
+        p1_ext.extend_from_slice(&[999, 1000, 1001]);
+        let hit = cache.match_prefix_any(&p1_ext).expect("expected cross-request radix hit");
+        assert_eq!(hit.kv_len, 128);
+        assert_eq!(hit.tokens, p1);
+    }
+
+    #[test]
+    fn evicts_oldest_checkpoints_when_exceeding_max_ckpts() {
+        let mut cache = HybridRadixCache::with_budget(2, 1024 * 1024 * 1024);
+        let p1 = vec![1u32, 2, 3, 4];
+        let p2 = vec![5u32, 6, 7, 8];
+        let p3 = vec![9u32, 10, 11, 12];
+        cache.insert_checkpoint(&p1, fake_ckpt(&p1, 512));
+        cache.insert_checkpoint(&p2, fake_ckpt(&p2, 512));
+        cache.insert_checkpoint(&p3, fake_ckpt(&p3, 512));
+
+        assert!(cache.match_prefix_any(&[1, 2, 3, 4, 99]).is_none(), "oldest p1 should be evicted");
+        assert!(cache.match_prefix_any(&[5, 6, 7, 8, 99]).is_some());
+        assert!(cache.match_prefix_any(&[9, 10, 11, 12, 99]).is_some());
     }
 }

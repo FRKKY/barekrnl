@@ -125,6 +125,69 @@ enum Cmd {
     },
 }
 
+fn read_available_ram_mib() -> Option<usize> {
+    let txt = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in txt.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+fn auto_size_qwen4_serve(
+    q4: &barekrnl_amd::qwen4_model::Qwen4GpuModel,
+    streams: usize,
+    avail_mib: Option<usize>,
+) -> (usize, usize) {
+    let n_qsa = q4
+        .layers
+        .iter()
+        .filter(|l| matches!(l.attn, barekrnl_amd::qwen4_model::Qwen4AttnWeights::Qsa { .. }))
+        .count()
+        .max(1);
+    let qsa_elem_bytes = if std::env::var_os("BAREKRNL_QSA_KV_F32").is_some() {
+        4usize
+    } else {
+        2usize
+    };
+    let cr = q4.cfg.indexer_compress_ratio.max(1);
+    let bytes_per_tok = (n_qsa
+        * (2 * q4.cfg.num_key_value_heads * q4.cfg.head_dim * qsa_elem_bytes
+            + q4.cfg.indexer_head_dim * 4
+            + (q4.cfg.indexer_head_dim * 4) / cr))
+        .max(1);
+    let fallback_ctx = if streams <= 1 {
+        32768
+    } else if streams <= 4 {
+        16384
+    } else {
+        8192
+    };
+    let default_ctx = match avail_mib {
+        Some(avail) => {
+            let kv_budget_bytes = (avail / 5).min(12 * 1024) * 1024 * 1024;
+            let raw_toks = kv_budget_bytes / (streams.max(1) * bytes_per_tok);
+            let aligned = (raw_toks / 4096) * 4096;
+            let upper = if streams <= 4 { 65536 } else { 32768 };
+            aligned.clamp(8192, upper)
+        }
+        None => fallback_ctx,
+    };
+    let max_ctx = std::env::var("BAREKRNL_MAX_CONTEXT")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_ctx)
+        .min(q4.cfg.max_position_embeddings);
+    let default_cache_mib = avail_mib.map_or(2048, |a| (a / 4).clamp(512, 16384));
+    let prefix_cache_mib = std::env::var("BAREKRNL_PREFIX_CACHE_MIB")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(default_cache_mib);
+    (max_ctx, prefix_cache_mib)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
@@ -620,18 +683,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?);
                 let tok = std::sync::Arc::new(barekrnl_decode::Tokenizer::from_hf_tokenizer_json(&model.join("tokenizer.json"))?);
                 let templates = std::sync::Arc::new(barekrnl_decode::ChatTemplateEngine::from_model_dir(&model)?);
-                let default_ctx = if max_num_seqs <= 1 {
-                    32768
-                } else if max_num_seqs <= 4 {
-                    16384
-                } else {
-                    8192
-                };
-                let max_ctx = std::env::var("BAREKRNL_MAX_CONTEXT")
-                    .ok()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(default_ctx)
-                    .min(q4.cfg.max_position_embeddings);
+                let streams = max_num_seqs.clamp(1, 8);
+                let avail_mib = read_available_ram_mib();
+                let (max_ctx, prefix_cache_mib) = auto_size_qwen4_serve(&q4, streams, avail_mib);
+                eprintln!(
+                    "[barekrnl] auto-sized max_ctx={max_ctx} streams={streams} prefix_cache_mib={prefix_cache_mib} (avail_ram_mib={})",
+                    avail_mib.map_or_else(|| "unknown".into(), |v| v.to_string())
+                );
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
                 let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4, max_ctx, acfg)?;
                 sess.ensure_spec_state()?;
@@ -639,11 +697,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mid = model_id.unwrap_or_else(|| {
                     model.file_name().and_then(|n| n.to_str()).unwrap_or("qwen4").to_string()
                 });
-                let cohort = CohortScheduler::spawn(
+                let cohort = CohortScheduler::spawn_with_cache_budget(
                     sess,
                     tok.clone(),
                     spec.or_else(|| Some("auto".into())),
-                    max_num_seqs.clamp(1, 8),
+                    streams,
+                    prefix_cache_mib,
                 );
                 build_qwen4_router(Qwen4AppState {
                     model_id: mid,

@@ -4689,12 +4689,18 @@ impl Qwen4Session {
         sp.pending_gdn_n = n_acc;
         sp.pending_gdn_start = active_branch_start;
         sp.pending_gdn_fused = sp.last_batch_fused_gdn;
+        self.resident_tokens.truncate(pos0);
         if active_branch_start > 0 {
             self.token_history.push(batch_tokens[0]);
             self.token_history
                 .extend_from_slice(&batch_tokens[active_branch_start..active_branch_start + n_acc - 1]);
+            self.resident_tokens.push(batch_tokens[0]);
+            self.resident_tokens
+                .extend_from_slice(&batch_tokens[active_branch_start..active_branch_start + n_acc - 1]);
         } else {
             self.token_history
+                .extend_from_slice(&batch_tokens[..n_acc]);
+            self.resident_tokens
                 .extend_from_slice(&batch_tokens[..n_acc]);
         }
         self.pos += n_acc;

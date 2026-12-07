@@ -10,8 +10,8 @@ use barekrnl_core::formats::ple::PleNgramTable;
 use barekrnl_core::formats::safetensors::{SafeTensorEntry, load_safetensors_shard};
 use barekrnl_core::mem::io_uring::IoUringReader;
 use barekrnl_core::mem::uma::{DEFAULT_ARENA_SLAB_BYTES, LazyUmaArena, UmaSlab};
-use barekrnl_core::traits::UnifiedBuffer;
-use half::f16;
+use barekrnl_core::traits::{DType, UnifiedBuffer};
+use half::{bf16, f16};
 use rayon::prelude::*;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -435,11 +435,78 @@ enum Exl3RepackMode {
     Front4x8(usize),
 }
 
+#[inline]
+fn convert_u16_pairs(src: &[u8], dst: &mut [u8], f: fn([u8; 2]) -> [u8; 2]) {
+    for (s, d) in src.as_chunks::<2>().0.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+        *d = f(*s);
+    }
+}
+
+#[inline]
+fn convert_f32_quads_to_u16(src: &[u8], dst: &mut [u8], f: fn(f32) -> [u8; 2]) {
+    for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+        *d = f(f32::from_le_bytes(*s));
+    }
+}
+
+pub fn convert_bf16_to_f16_bytes(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    convert_u16_pairs(src, dst, |c| f16::from_f32(bf16::from_le_bytes(c).to_f32()).to_le_bytes());
+}
+
+pub fn convert_f32_to_f16_bytes(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len() * 2);
+    convert_f32_quads_to_u16(src, dst, |v| f16::from_f32(v).to_le_bytes());
+}
+
+pub fn convert_f16_to_bf16_bytes(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    convert_u16_pairs(src, dst, |c| bf16::from_f32(f16::from_le_bytes(c).to_f32()).to_le_bytes());
+}
+
+pub fn convert_f32_to_bf16_bytes(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len() * 2);
+    convert_f32_quads_to_u16(src, dst, |v| bf16::from_f32(v).to_le_bytes());
+}
+
+#[derive(Clone, Copy)]
+enum FloatConvKind {
+    Bf16ToF16,
+    F32ToF16,
+    F16ToBf16,
+    F32ToBf16,
+}
+
+impl FloatConvKind {
+    fn src_elem_bytes(self) -> usize {
+        match self {
+            Self::Bf16ToF16 | Self::F16ToBf16 => 2,
+            Self::F32ToF16 | Self::F32ToBf16 => 4,
+        }
+    }
+
+    fn apply(self, src: &[u8], dst: &mut [u8]) {
+        match self {
+            Self::Bf16ToF16 => convert_bf16_to_f16_bytes(src, dst),
+            Self::F32ToF16 => convert_f32_to_f16_bytes(src, dst),
+            Self::F16ToBf16 => convert_f16_to_bf16_bytes(src, dst),
+            Self::F32ToBf16 => convert_f32_to_bf16_bytes(src, dst),
+        }
+    }
+}
+
 enum UploadOp {
     Raw {
         buf: Arc<HipDevBuf>,
         dst_offset: usize,
         len: usize,
+        arena_off: Option<usize>,
+    },
+    ConvertFloat16 {
+        kind: FloatConvKind,
+        buf: Arc<HipDevBuf>,
+        dst_offset: usize,
+        num_elems: usize,
         arena_off: Option<usize>,
     },
     Exl3Repack {
@@ -541,6 +608,101 @@ fn push_raw_alloc(
         off += take;
     }
     Ok(buf)
+}
+
+fn push_converted_16bit_alloc(
+    api: &Arc<HipApi>,
+    arena: &Arc<LazyUmaArena>,
+    shard_idx_map: &HashMap<std::path::PathBuf, usize>,
+    entries: &HashMap<String, SafeTensorEntry>,
+    name: &str,
+    kind: FloatConvKind,
+    reads: &mut Vec<PlannedRead>,
+    total_bytes: &mut usize,
+) -> Result<Arc<HipDevBuf>, String> {
+    let e = entries.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+    let src_eb = kind.src_elem_bytes();
+    if !e.byte_len.is_multiple_of(src_eb) {
+        return Err(format!("tensor {name} byte_len {} not divisible by {src_eb}", e.byte_len));
+    }
+    let total_elems = e.byte_len / src_eb;
+    let dst_bytes = total_elems * 2;
+    let buf = Arc::new(HipDevBuf::alloc_from_arena(api.clone(), arena.clone(), dst_bytes, 256)?);
+    *total_bytes += buf.bytes;
+    let sh = shard_idx_map[&e.shard_path];
+    const MAX_RAW_CHUNK: usize = 256 * 1024 * 1024;
+    let max_chunk_elems = MAX_RAW_CHUNK / src_eb;
+    let mut done_elems = 0usize;
+    while done_elems < total_elems {
+        let take_elems = (total_elems - done_elems).min(max_chunk_elems);
+        reads.push(PlannedRead {
+            shard_idx: sh,
+            file_offset: e.file_offset + (done_elems * src_eb) as u64,
+            byte_len: take_elems * src_eb,
+            stage_tag: StageTag::Stage1,
+            op: UploadOp::ConvertFloat16 {
+                kind,
+                buf: buf.clone(),
+                dst_offset: done_elems * 2,
+                num_elems: take_elems,
+                arena_off: None,
+            },
+        });
+        done_elems += take_elems;
+    }
+    Ok(buf)
+}
+
+fn push_target_16bit_alloc(
+    api: &Arc<HipApi>,
+    arena: &Arc<LazyUmaArena>,
+    shard_idx_map: &HashMap<std::path::PathBuf, usize>,
+    entries: &HashMap<String, SafeTensorEntry>,
+    name: &str,
+    target: DType,
+    reads: &mut Vec<PlannedRead>,
+    total_bytes: &mut usize,
+) -> Result<Arc<HipDevBuf>, String> {
+    let e = entries.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+    if e.dtype == target {
+        return push_raw_alloc(api, arena, shard_idx_map, entries, name, reads, total_bytes);
+    }
+    let kind = match (e.dtype, target) {
+        (DType::BF16, DType::F16) => FloatConvKind::Bf16ToF16,
+        (DType::F32, DType::F16) => FloatConvKind::F32ToF16,
+        (DType::F16, DType::BF16) => FloatConvKind::F16ToBf16,
+        (DType::F32, DType::BF16) => FloatConvKind::F32ToBf16,
+        (other, _) => return Err(format!("unsupported dtype {other:?} for {target:?} tensor {name}")),
+    };
+    push_converted_16bit_alloc(api, arena, shard_idx_map, entries, name, kind, reads, total_bytes)
+}
+
+/// Allocate and load a tensor guaranteed to land in GPU memory as `F16` (`half::f16`),
+/// converting `BF16` or `F32` safetensors weights on ingest.
+fn push_f16_alloc(
+    api: &Arc<HipApi>,
+    arena: &Arc<LazyUmaArena>,
+    shard_idx_map: &HashMap<std::path::PathBuf, usize>,
+    entries: &HashMap<String, SafeTensorEntry>,
+    name: &str,
+    reads: &mut Vec<PlannedRead>,
+    total_bytes: &mut usize,
+) -> Result<Arc<HipDevBuf>, String> {
+    push_target_16bit_alloc(api, arena, shard_idx_map, entries, name, DType::F16, reads, total_bytes)
+}
+
+/// Allocate and load a tensor guaranteed to land in GPU memory as `BF16` (`half::bf16`),
+/// converting `F16` or `F32` safetensors weights on ingest.
+fn push_bf16_alloc(
+    api: &Arc<HipApi>,
+    arena: &Arc<LazyUmaArena>,
+    shard_idx_map: &HashMap<std::path::PathBuf, usize>,
+    entries: &HashMap<String, SafeTensorEntry>,
+    name: &str,
+    reads: &mut Vec<PlannedRead>,
+    total_bytes: &mut usize,
+) -> Result<Arc<HipDevBuf>, String> {
+    push_target_16bit_alloc(api, arena, shard_idx_map, entries, name, DType::BF16, reads, total_bytes)
 }
 
 fn alloc_exl3_with_mode(
@@ -1033,6 +1195,31 @@ fn dispatch_items_to_gpu(
                     ));
                 }
             }
+            UploadOp::ConvertFloat16 { kind, buf, dst_offset, num_elems, arena_off } => {
+                let dst_bytes = num_elems * 2;
+                if let Some(aoff) = arena_off {
+                    arena.ensure_offset_registered(*aoff, dst_bytes)?;
+                }
+                let src = unsafe {
+                    std::slice::from_raw_parts(
+                        stage.host_ptr().add(off_in_span),
+                        num_elems * kind.src_elem_bytes(),
+                    )
+                };
+                if let Some(dst_hp) = buf.host_ptr {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(dst_hp.add(*dst_offset), dst_bytes) };
+                    kind.apply(src, dst);
+                } else if *dst_offset == 0 && buf.bytes == dst_bytes {
+                    let mut tmp = vec![0u8; dst_bytes];
+                    kind.apply(src, &mut tmp);
+                    buf.upload(&tmp)?;
+                } else {
+                    return Err(format!(
+                        "ConvertFloat16 requires host-mapped buffer or whole-buffer upload (dst_offset={dst_offset}, len={dst_bytes}, buf={})",
+                        buf.bytes
+                    ));
+                }
+            }
             UploadOp::Exl3Repack { buf, dst_offset, in_dim, out_dim, k2, mode, arena_off } => {
                 let a_tiles = (*in_dim / 16) as u32;
                 let b_tiles = (*out_dim / 16) as u32;
@@ -1309,7 +1496,7 @@ impl Qwen4GpuModel {
         let mut max_repacked_bytes = 0usize;
 
         // Pass 2: Allocate ALL Stage 1 dense weights first inside Slabs 0..2, then reserve Stage 2 experts deferred!
-        let embed_tokens_bf16 = push_raw_alloc(
+        let embed_tokens_bf16 = push_bf16_alloc(
             &rt.api,
             &arena,
             &shard_idx_map,
@@ -1325,12 +1512,12 @@ impl Qwen4GpuModel {
             if entries.contains_key(&format!("{p}.key_proj.weight")) {
                 Some(GpuPleWeights {
                     target_layer: tl,
-                    conv1d_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.conv1d.weight"), &mut reads, &mut total_bytes)?,
-                    key_proj_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.key_proj.weight"), &mut reads, &mut total_bytes)?,
-                    value_proj_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.value_proj.weight"), &mut reads, &mut total_bytes)?,
-                    norm_conv_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_conv.weight"), &mut reads, &mut total_bytes)?,
-                    norm_key_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_key.weight"), &mut reads, &mut total_bytes)?,
-                    norm_query_f16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_query.weight"), &mut reads, &mut total_bytes)?,
+                    conv1d_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.conv1d.weight"), &mut reads, &mut total_bytes)?,
+                    key_proj_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.key_proj.weight"), &mut reads, &mut total_bytes)?,
+                    value_proj_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.value_proj.weight"), &mut reads, &mut total_bytes)?,
+                    norm_conv_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_conv.weight"), &mut reads, &mut total_bytes)?,
+                    norm_key_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_key.weight"), &mut reads, &mut total_bytes)?,
+                    norm_query_f16: push_f16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{p}.norm_query.weight"), &mut reads, &mut total_bytes)?,
                 })
             } else {
                 None
@@ -1389,11 +1576,11 @@ impl Qwen4GpuModel {
                     k_proj: qkvi.next().unwrap(),
                     v_proj: qkvi.next().unwrap(),
                     o_proj,
-                    q_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.q_norm.weight"), &mut reads, &mut total_bytes)?,
-                    k_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.k_norm.weight"), &mut reads, &mut total_bytes)?,
+                    q_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.q_norm.weight"), &mut reads, &mut total_bytes)?,
+                    k_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.k_norm.weight"), &mut reads, &mut total_bytes)?,
                     indexer_qk_proj: qkvi.next().unwrap(),
-                    indexer_q_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.q_layernorm.weight"), &mut reads, &mut total_bytes)?,
-                    indexer_k_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.k_layernorm.weight"), &mut reads, &mut total_bytes)?,
+                    indexer_q_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.q_layernorm.weight"), &mut reads, &mut total_bytes)?,
+                    indexer_k_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.k_layernorm.weight"), &mut reads, &mut total_bytes)?,
                 }
             } else {
                 let pa = entries.get(&format!("{pfx}.linear_attn.in_proj_a.weight")).ok_or("missing in_proj_a")?;
@@ -1469,10 +1656,10 @@ impl Qwen4GpuModel {
                 .next()
                 .unwrap();
                 Qwen4AttnWeights::Gdn {
-                    a_log_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.A_log"), &mut reads, &mut total_bytes)?,
-                    dt_bias_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.dt_bias"), &mut reads, &mut total_bytes)?,
-                    conv1d_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.conv1d.weight"), &mut reads, &mut total_bytes)?,
-                    norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.norm.weight"), &mut reads, &mut total_bytes)?,
+                    a_log_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.A_log"), &mut reads, &mut total_bytes)?,
+                    dt_bias_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.dt_bias"), &mut reads, &mut total_bytes)?,
+                    conv1d_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.conv1d.weight"), &mut reads, &mut total_bytes)?,
+                    norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.linear_attn.norm.weight"), &mut reads, &mut total_bytes)?,
                     in_proj_ab_f16: ab_buf,
                     in_proj_qkv,
                     in_proj_z,
@@ -1607,7 +1794,7 @@ impl Qwen4GpuModel {
 
         let mtp = if opts.load_mtp && entries.contains_key("mtp.hyper_connection_mixer.hc_norm.weight") {
             let pfx = "mtp.layers.0";
-            let pre_fc_norm_embedding_bf16 = push_raw_alloc(
+            let pre_fc_norm_embedding_bf16 = push_bf16_alloc(
                 &rt.api,
                 &arena,
                 &shard_idx_map,
@@ -1616,7 +1803,7 @@ impl Qwen4GpuModel {
                 &mut reads,
                 &mut total_bytes,
             )?;
-            let pre_fc_norm_hidden_f16 = push_raw_alloc(
+            let pre_fc_norm_hidden_f16 = push_f16_alloc(
                 &rt.api,
                 &arena,
                 &shard_idx_map,
@@ -1654,10 +1841,10 @@ impl Qwen4GpuModel {
                 v_proj: qkvi.next().unwrap(),
                 indexer_qk_proj: qkvi.next().unwrap(),
                 o_proj,
-                q_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.q_norm.weight"), &mut reads, &mut total_bytes)?,
-                k_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.k_norm.weight"), &mut reads, &mut total_bytes)?,
-                indexer_q_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.q_layernorm.weight"), &mut reads, &mut total_bytes)?,
-                indexer_k_norm_bf16: push_raw_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.k_layernorm.weight"), &mut reads, &mut total_bytes)?,
+                q_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.q_norm.weight"), &mut reads, &mut total_bytes)?,
+                k_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.k_norm.weight"), &mut reads, &mut total_bytes)?,
+                indexer_q_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.q_layernorm.weight"), &mut reads, &mut total_bytes)?,
+                indexer_k_norm_bf16: push_bf16_alloc(&rt.api, &arena, &shard_idx_map, &entries, &format!("{pfx}.self_attn.indexer.k_layernorm.weight"), &mut reads, &mut total_bytes)?,
             };
             let moe_hc = alloc_hc_mixer(
                 &rt.api, &arena, &shard_idx_map, &entries, &hc_norms, &format!("{pfx}.mlp_hyper_connection"), cfg.hc_count, cfg.hidden_size, true, opts.hc_q4, &mut reads, &mut total_bytes,
@@ -2200,4 +2387,47 @@ fn build_hint_routers_on_gpu(
         &raw_i8,
         &raw_sc,
     )))
+}
+
+#[cfg(test)]
+mod dtype_conv_tests {
+    use super::*;
+
+    #[test]
+    fn converts_bf16_and_f32_to_f16_accurately() {
+        let vals = [-0.5039f32, -0.1465f32, 0.0f32, 1.4766f32];
+        let bf16_src: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let mut f16_from_bf16 = vec![0u8; bf16_src.len()];
+        convert_bf16_to_f16_bytes(&bf16_src, &mut f16_from_bf16);
+
+        let f32_src: Vec<u8> = vals.iter().flat_map(|&v| v.to_le_bytes()).collect();
+        let mut f16_from_f32 = vec![0u8; vals.len() * 2];
+        convert_f32_to_f16_bytes(&f32_src, &mut f16_from_f32);
+
+        for (i, &orig) in vals.iter().enumerate() {
+            let v_bf = f16::from_le_bytes([f16_from_bf16[i * 2], f16_from_bf16[i * 2 + 1]]).to_f32();
+            let v_f32 = f16::from_le_bytes([f16_from_f32[i * 2], f16_from_f32[i * 2 + 1]]).to_f32();
+            assert!(
+                (v_bf - orig).abs() < 5e-3,
+                "bf16->f16 mismatch at {i}: got {v_bf}, expected ~{orig}"
+            );
+            assert!(
+                (v_f32 - orig).abs() < 1e-3,
+                "f32->f16 mismatch at {i}: got {v_f32}, expected ~{orig}"
+            );
+        }
+
+        let mut roundtrip_bf16 = vec![0u8; f16_from_f32.len()];
+        convert_f16_to_bf16_bytes(&f16_from_f32, &mut roundtrip_bf16);
+        for (i, &orig) in vals.iter().enumerate() {
+            let v_rt = bf16::from_le_bytes([roundtrip_bf16[i * 2], roundtrip_bf16[i * 2 + 1]]).to_f32();
+            assert!(
+                (v_rt - orig).abs() < 5e-3,
+                "f16->bf16 mismatch at {i}: got {v_rt}, expected ~{orig}"
+            );
+        }
+    }
 }

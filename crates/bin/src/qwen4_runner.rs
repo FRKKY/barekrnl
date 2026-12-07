@@ -159,7 +159,7 @@ impl AdaptiveConfig {
         let active = enabled || std::env::var_os("BAREKRNL_ADAPTIVE").is_some();
         let mut cfg = Self {
             enabled: active,
-            gdn_f16: std::env::var_os("BAREKRNL_NO_GDN_F16").is_none(),
+            gdn_f16: false,
             ..Self::default()
         };
         if let Ok(v) = std::env::var("BAREKRNL_ADAPTIVE_TAU")
@@ -188,6 +188,7 @@ pub struct Qwen4Session {
     pub max_seq: usize,
     pub pos: usize,
     pub token_history: Vec<u32>,
+    pub(crate) resident_tokens: Vec<u32>,
     pub(crate) dense_graph_key: GraphKey,
 
     // Mapped UMA I/O buffers (zero H2D/D2H copy overhead across graph launches)
@@ -659,6 +660,7 @@ impl Qwen4Session {
             max_seq,
             pos: 0,
             token_history: Vec::with_capacity(max_seq),
+            resident_tokens: Vec::with_capacity(max_seq),
             dense_graph_key,
             step_meta_uma: rt.alloc_mapped_uma_slab(256)?,
             ple_e_uma: rt.alloc_mapped_uma_slab(d * 4)?,
@@ -2570,6 +2572,8 @@ impl Qwen4Session {
         }
         self.sync_spec_bank0_if_needed()?;
         self.token_history.push(token);
+        self.resident_tokens.truncate(pos);
+        self.resident_tokens.push(token);
         self.write_step_meta_and_ple(token, pos);
 
         if self.model.is_all_experts_ready() {
