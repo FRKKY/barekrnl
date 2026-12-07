@@ -1190,7 +1190,7 @@ __device__ __forceinline__ void ring_load_k(
     constexpr int T = 8 * K;
     constexpr int COL_VECS = 4 * T / 4; // 8 * K vectors per column block
     constexpr int CHUNK_BYTES = 8 * 4 * T * 4;
-    constexpr int SLOT_WORDS = 8 * 4 * 8 * 6;
+    constexpr int SLOT_WORDS = 8 * 4 * 8 * 8;
     const int a_tiles = job.in_dim >> 4;
     const int b_tiles = job.out_dim >> 4;
     const int span = a_tiles / job.split_k;
@@ -1217,23 +1217,29 @@ __device__ __forceinline__ void ring_load_k(
     };
 
 #define RL_LD(R, S) \
-    R##0 = ld(S, 0); R##1 = ld(S, 1); R##2 = ld(S, 2); \
+    R##0 = ld(S, 0); R##1 = ld(S, 1); \
+    if constexpr (K > 2) R##2 = ld(S, 2); \
     if constexpr (K > 3) R##3 = ld(S, 3); \
     if constexpr (K > 4) R##4 = ld(S, 4); \
-    if constexpr (K > 5) R##5 = ld(S, 5)
+    if constexpr (K > 5) R##5 = ld(S, 5); \
+    if constexpr (K > 6) R##6 = ld(S, 6); \
+    if constexpr (K > 7) R##7 = ld(S, 7)
 #define RL_PUT(R, S) \
     if ((S) < count) { \
         const uint32_t gseq = base_seq + static_cast<uint32_t>(S); \
         control.wait_writable(gseq); \
         uint4* dst = reinterpret_cast<uint4*>(payload + (gseq % 3u) * SLOT_WORDS) + loader * 32 + lane; \
-        dst[0] = R##0; dst[64] = R##1; dst[128] = R##2; \
+        dst[0] = R##0; dst[64] = R##1; \
+        if constexpr (K > 2) dst[128] = R##2; \
         if constexpr (K > 3) dst[192] = R##3; \
         if constexpr (K > 4) dst[256] = R##4; \
         if constexpr (K > 5) dst[320] = R##5; \
+        if constexpr (K > 6) dst[384] = R##6; \
+        if constexpr (K > 7) dst[448] = R##7; \
         control.publish(gseq, lane); \
     }
 
-    uint4 A0, A1, A2, A3, A4, A5, B0, B1, B2, B3, B4, B5;
+    uint4 A0, A1, A2, A3, A4, A5, A6, A7, B0, B1, B2, B3, B4, B5, B6, B7;
     RL_LD(A, 0);
     int seq = 0;
     for (; seq + 2 < count; seq += 2) {
@@ -1262,7 +1268,7 @@ __device__ __forceinline__ void ring_compute_k(
 ) {
     constexpr int K2 = K * 2;
     constexpr int T = 8 * K;
-    constexpr int SLOT_WORDS = 8 * 4 * 8 * 6;
+    constexpr int SLOT_WORDS = 8 * 4 * 8 * 8;
     const int lane = threadIdx.x & 31;
     const int cw = __builtin_amdgcn_readfirstlane((threadIdx.x >> 5) - 2);
     const int span = (job.in_dim >> 4) / job.split_k;
@@ -1307,7 +1313,7 @@ __device__ __forceinline__ void ring_compute_k(
 }
 
 // Persistent ring-buffered grouped dense EXL3 GEMV (`front4x8` layout, fused input & output WHT-128).
-// Launch: grid = (min(n_items, 80), 1, 1), block = (320, 1, 1), shared_bytes = 2 * max_xs_words * 4.
+// Launch: grid = (min(n_items, cu_grid), 1, 1), block = (320, 1, 1), shared_bytes = 2 * max_xs_words * 4.
 extern "C" __global__ __launch_bounds__(320)
 void exl3_ring_flow_f(
     const Exl3LinJob* __restrict__ jobs,
@@ -1316,7 +1322,7 @@ void exl3_ring_flow_f(
     int xs_words
 ) {
     __shared__ LdsStreamRing<3, 2, 8> control;
-    __shared__ uint32_t payload[3 * 8 * 4 * 8 * 6];
+    __shared__ uint32_t payload[3 * 8 * 4 * 8 * 8];
     __shared__ float y_stage[128];
     __shared__ uint32_t arrived;
     extern __shared__ uint32_t xs[];
@@ -1332,10 +1338,13 @@ void exl3_ring_flow_f(
             const Exl3GemvItem item = stream_const(&items[it]);
             const Exl3LinJob job = stream_const(&jobs[item.job]);
             const int K = __builtin_amdgcn_readfirstlane(job.k2 >> 1);
-            if (K == 3) ring_load_k<3>(job, item, payload, control, seq);
+            if (K == 2) ring_load_k<2>(job, item, payload, control, seq);
+            else if (K == 3) ring_load_k<3>(job, item, payload, control, seq);
             else if (K == 4) ring_load_k<4>(job, item, payload, control, seq);
             else if (K == 5) ring_load_k<5>(job, item, payload, control, seq);
             else if (K == 6) ring_load_k<6>(job, item, payload, control, seq);
+            else if (K == 7) ring_load_k<7>(job, item, payload, control, seq);
+            else ring_load_k<8>(job, item, payload, control, seq);
             seq += static_cast<uint32_t>((job.in_dim >> 4) / job.split_k) >> 2;
         }
         return;
@@ -1389,10 +1398,13 @@ void exl3_ring_flow_f(
         ring_consumer_barrier(&arrived, ++round, lane);
 
         float acc0 = 0.0f, acc1 = 0.0f;
-        if (K == 3) ring_compute_k<3>(job, item, payload, control, x_buf, seq, acc0, acc1);
+        if (K == 2) ring_compute_k<2>(job, item, payload, control, x_buf, seq, acc0, acc1);
+        else if (K == 3) ring_compute_k<3>(job, item, payload, control, x_buf, seq, acc0, acc1);
         else if (K == 4) ring_compute_k<4>(job, item, payload, control, x_buf, seq, acc0, acc1);
         else if (K == 5) ring_compute_k<5>(job, item, payload, control, x_buf, seq, acc0, acc1);
         else if (K == 6) ring_compute_k<6>(job, item, payload, control, x_buf, seq, acc0, acc1);
+        else if (K == 7) ring_compute_k<7>(job, item, payload, control, x_buf, seq, acc0, acc1);
+        else ring_compute_k<8>(job, item, payload, control, x_buf, seq, acc0, acc1);
         seq += static_cast<uint32_t>(span >> 2);
 
         acc0 += __shfl_xor(acc0, 1, 32);
@@ -1704,8 +1716,8 @@ __device__ __forceinline__ void sg_unit_k4(
     }
 }
 
-template <int N, int DS>
-__device__ __forceinline__ void sg_unit_k6(
+template <int K2, int N, int DS>
+__device__ __forceinline__ void sg_unit_kt(
     const SgLinJob& j,
     int cb,
     uint32_t* xw,
@@ -1713,13 +1725,15 @@ __device__ __forceinline__ void sg_unit_k6(
     uint32_t* pjc = nullptr,
     uint32_t* pold = nullptr
 ) {
-    constexpr int T = 48;
+    constexpr int T = 4 * K2;
+    constexpr int K_FLOOR = K2 >> 1;
+    constexpr int K_ODD = K2 & 1;
     const int lane = threadIdx.x & 31;
     const int q = lane & 3;
     const int A = __builtin_amdgcn_readfirstlane(j.in_dim >> 4);
     const int steps = A >> 2;
 
-    const int e0 = (8 * lane + 1) * 6;
+    const int e0 = (8 * lane + 1) * K_FLOOR + (K_ODD ? (4 * lane) : 0);
     const int s_bit = e0 - 16;
     const int dw = (s_bit - 1 >= 0) ? ((s_bit - 1) >> 5) : -((32 - s_bit) >> 5);
     const int d0 = ((dw % T) + T) % T;
@@ -1744,7 +1758,7 @@ __device__ __forceinline__ void sg_unit_k6(
             const uint32_t so = static_cast<uint32_t>((4 * s + g) * T * 4);
             dst[g][0] = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kNtBufPolicy);
             dst[g][1] = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kNtBufPolicy);
-            dst[g][2] = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kNtBufPolicy);
+            dst[g][2] = (K2 > 8) ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kNtBufPolicy) : 0u;
         }
     };
 
@@ -1773,7 +1787,7 @@ __device__ __forceinline__ void sg_unit_k6(
         __half2 P[4][4];
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            decode_lane_h2<12, 0>(wr[f][g][0], wr[f][g][1], wr[f][g][2], sh, P[g]);
+            decode_lane_h2<K2, 0>(wr[f][g][0], wr[f][g][1], wr[f][g][2], sh, P[g]);
         }
 
         xs.load(s + 1 + DS, xr[(f + 1) % DS]);
@@ -1830,6 +1844,38 @@ __device__ __forceinline__ void sg_unit_k6(
             out[static_cast<size_t>(r) * j.out_dim + col + 8] = v1;
         }
     }
+}
+
+template <int N, int DS>
+__device__ __forceinline__ void sg_unit_k6(
+    const SgLinJob& j,
+    int cb,
+    uint32_t* xw,
+    int rows = N,
+    uint32_t* pjc = nullptr,
+    uint32_t* pold = nullptr
+) {
+    sg_unit_kt<12, N, DS>(j, cb, xw, rows, pjc, pold);
+}
+
+template <int N, int DK4, int DK6>
+__device__ __forceinline__ void sg_unit_dispatch(
+    int k2,
+    const SgLinJob& j,
+    int cb,
+    uint32_t* xw,
+    int rows,
+    uint32_t* pjc,
+    uint32_t* pold
+) {
+    if (k2 == 8) sg_unit_k4<N, DK4>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 10) sg_unit_kt<10, N, 1>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 12) sg_unit_kt<12, N, DK6>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 16) sg_unit_kt<16, N, 1>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 6) sg_unit_kt<6, N, 1>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 14) sg_unit_kt<14, N, 1>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 4) sg_unit_kt<4, N, 1>(j, cb, xw, rows, pjc, pold);
+    else __builtin_trap();
 }
 
 // Up to 8-row K=4 MoE unit reusing the 288-dword/wave LDS (`xw[0..127]` = rows 0..3, `xw[128..255]` = rows 4..7, `xw[256..263]` = dummy)
@@ -1949,9 +1995,10 @@ __device__ __forceinline__ void sg_unit_k4_m8(
     }
 }
 
-// Up to 8-row K=6 MoE unit reusing the 288-dword/wave LDS (`xw[0..127]` = rows 0..3, `xw[128..255]` = rows 4..7, `xw[256..263]` = dummy)
-// so M=5..8 shared expert reads K=6 weights ONCE without increasing block LDS footprint.
-__device__ __forceinline__ void sg_unit_k6_m8(
+// Up to 8-row MoE unit reusing the 288-dword/wave LDS (`xw[0..127]` = rows 0..3, `xw[128..255]` = rows 4..7, `xw[256..263]` = dummy)
+// so M=5..8 shared expert reads weights ONCE across any supported bit-width without increasing block LDS footprint.
+template <int K2>
+__device__ __forceinline__ void sg_unit_kt_m8(
     const SgLinJob& j,
     int cb,
     uint32_t* xw,
@@ -1959,7 +2006,9 @@ __device__ __forceinline__ void sg_unit_k6_m8(
     uint32_t* pjc,
     uint32_t* pold
 ) {
-    constexpr int T = 48;
+    constexpr int T = 4 * K2;
+    constexpr int K_FLOOR = K2 >> 1;
+    constexpr int K_ODD = K2 & 1;
     const int lane = threadIdx.x & 31;
     const int q = lane & 3;
     const int A = __builtin_amdgcn_readfirstlane(j.in_dim >> 4);
@@ -1967,7 +2016,7 @@ __device__ __forceinline__ void sg_unit_k6_m8(
     const int r_lo = (rows < 4) ? rows : 4;
     const int r_hi = (rows > 4) ? (rows - 4) : 0;
 
-    const int e0 = (8 * lane + 1) * 6;
+    const int e0 = (8 * lane + 1) * K_FLOOR + (K_ODD ? (4 * lane) : 0);
     const int s_bit = e0 - 16;
     const int dw = (s_bit - 1 >= 0) ? ((s_bit - 1) >> 5) : -((32 - s_bit) >> 5);
     const int d0 = ((dw % T) + T) % T;
@@ -2020,9 +2069,9 @@ __device__ __forceinline__ void sg_unit_k6_m8(
             const uint32_t so = static_cast<uint32_t>((4 * s + g) * T * 4);
             const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, kNtBufPolicy);
             const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, kNtBufPolicy);
-            const uint32_t w2 = __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kNtBufPolicy);
+            const uint32_t w2 = (K2 > 8) ? __builtin_amdgcn_raw_buffer_load_b32(rs, o2, so, kNtBufPolicy) : 0u;
             __half2 pg[4];
-            decode_lane_h2<12, 0>(w0, w1, w2, sh, pg);
+            decode_lane_h2<K2, 0>(w0, w1, w2, sh, pg);
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const uint32_t* xr_ptr = xsl0 + r * 32;
@@ -2069,6 +2118,25 @@ __device__ __forceinline__ void sg_unit_k6_m8(
             out[static_cast<size_t>(r) * j.out_dim + col + 8] = v1;
         }
     }
+}
+
+__device__ __forceinline__ void sg_unit_m8_dispatch(
+    int k2,
+    const SgLinJob& j,
+    int cb,
+    uint32_t* xw,
+    int rows,
+    uint32_t* pjc,
+    uint32_t* pold
+) {
+    if (k2 == 8) sg_unit_k4_m8(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 10) sg_unit_kt_m8<10>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 12) sg_unit_kt_m8<12>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 16) sg_unit_kt_m8<16>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 6) sg_unit_kt_m8<6>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 14) sg_unit_kt_m8<14>(j, cb, xw, rows, pjc, pold);
+    else if (k2 == 4) sg_unit_kt_m8<4>(j, cb, xw, rows, pjc, pold);
+    else __builtin_trap();
 }
 
 __device__ __forceinline__ void sg_mid_block_r1(
@@ -2301,13 +2369,7 @@ void moe_sg_decode_r1_f32(
         }
 
         const int k2 = __builtin_amdgcn_readfirstlane(j.k2);
-        if (k2 == 8) {
-            sg_unit_k4<1, 5>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else if (k2 == 12) {
-            sg_unit_k6<1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else {
-            __builtin_trap();
-        }
+        sg_unit_dispatch<1, 5, 1>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
 
         if (is_gu) {
             if (pjc != nullptr) {
@@ -2428,13 +2490,7 @@ void moe_sg_decode_r2_f32(
         }
 
         const int k2 = __builtin_amdgcn_readfirstlane(j.k2);
-        if (k2 == 8) {
-            sg_unit_k4<1, 5>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else if (k2 == 12) {
-            sg_unit_k6<1, 2>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else {
-            __builtin_trap();
-        }
+        sg_unit_dispatch<1, 5, 2>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
 
         if (is_gu) {
             if (pjc != nullptr) {
@@ -2596,13 +2652,7 @@ void moe_sg_decode_r3_f32(
         }
 
         const int k2 = __builtin_amdgcn_readfirstlane(j.k2);
-        if (k2 == 8) {
-            sg_unit_k4<1, 2>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else if (k2 == 12) {
-            sg_unit_k6<1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else {
-            __builtin_trap();
-        }
+        sg_unit_dispatch<1, 2, 1>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
 
         if (is_gu) {
             if (pjc != nullptr) {
@@ -2721,13 +2771,7 @@ void moe_sg_decode_r3_dyn_f32(
         }
 
         const int k2 = __builtin_amdgcn_readfirstlane(j.k2);
-        if (k2 == 8) {
-            sg_unit_k4<1, 2>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else if (k2 == 12) {
-            sg_unit_k6<1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-        } else {
-            __builtin_trap();
-        }
+        sg_unit_dispatch<1, 2, 1>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
 
         if (is_gu) {
             if (pjc != nullptr) {
@@ -2896,7 +2940,7 @@ template <int K, int MT>
 __device__ __forceinline__ void coop_compute_m_k(
     const Exl3LinJob& job,
     const Exl3GemvItem& item,
-    uint32_t (&payload)[2][8 * 4 * 8 * 6],
+    uint32_t (&payload)[2][8 * 4 * 8 * 8],
     uint32_t (&s_x)[2][MT][32],
     int M,
     int m_base,
@@ -3095,7 +3139,7 @@ __device__ __forceinline__ void exl3_ring_flow_m_impl(
     int n_items,
     int M
 ) {
-    __shared__ uint32_t payload[2][8 * 4 * 8 * 6];
+    __shared__ uint32_t payload[2][8 * 4 * 8 * 8];
     __shared__ uint32_t s_x[2][MT][32];
     __shared__ float y_stage[MT][128];
     __shared__ uint32_t s_last;
@@ -3119,10 +3163,13 @@ __device__ __forceinline__ void exl3_ring_flow_m_impl(
         for (int p = 0, m_base = 0; p < n_passes; ++p, m_base += MT) {
             if (p > 0) __syncthreads();
             float acc0[MT], acc1[MT];
-            if (K == 3) coop_compute_m_k<3, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
+            if (K == 2) coop_compute_m_k<2, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
+            else if (K == 3) coop_compute_m_k<3, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
             else if (K == 4) coop_compute_m_k<4, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
             else if (K == 5) coop_compute_m_k<5, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
-            else coop_compute_m_k<6, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
+            else if (K == 6) coop_compute_m_k<6, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
+            else if (K == 7) coop_compute_m_k<7, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
+            else coop_compute_m_k<8, MT>(job, item, payload, s_x, M, m_base, acc0, acc1);
 
             const int rem_m = (M - m_base < MT) ? (M - m_base) : MT;
             if (job.split_k == 1) {
@@ -4077,7 +4124,7 @@ __device__ __forceinline__ void exl3_gemm_front8_core(
     int a_beg,
     int a_end
 ) {
-    __shared__ uint32_t s_w[384];
+    __shared__ uint32_t s_w[512];
     __shared__ float y_stage[128];
     const int tid = static_cast<int>(threadIdx.x);
     const int wave = tid >> 5;
@@ -4123,7 +4170,11 @@ __device__ __forceinline__ void exl3_gemm_front8_core(
                 if (k2 == 8) decode_lane_h2<8, 0>(w0, w1, w2, sh, P);
                 else if (k2 == 10) decode_lane_h2<10, 0>(w0, w1, w2, sh, P);
                 else if (k2 == 12) decode_lane_h2<12, 0>(w0, w1, w2, sh, P);
-                else decode_lane_h2<6, 0>(w0, w1, w2, sh, P);
+                else if (k2 == 16) decode_lane_h2<16, 0>(w0, w1, w2, sh, P);
+                else if (k2 == 14) decode_lane_h2<14, 0>(w0, w1, w2, sh, P);
+                else if (k2 == 6) decode_lane_h2<6, 0>(w0, w1, w2, sh, P);
+                else if (k2 == 4) decode_lane_h2<4, 0>(w0, w1, w2, sh, P);
+                else __builtin_trap();
                 const size_t tile_off = (static_cast<size_t>(a) << 3) + pair_idx;
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -4918,27 +4969,17 @@ __device__ __forceinline__ void moe_sg_decode_m_impl(
         const int jrows = __builtin_amdgcn_readfirstlane(j.rows);
         if constexpr (!AllowM8) {
             if (jrows <= 1) {
-                if (k2 == 8) sg_unit_k4<1, 2>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-                else if (k2 == 12) sg_unit_k6<1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-                else __builtin_trap();
+                sg_unit_dispatch<1, 2, 1>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
             } else {
-                if (k2 == 8) sg_unit_k4<4, 2>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else if (k2 == 12) sg_unit_k6<4, 1>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else __builtin_trap();
+                sg_unit_dispatch<4, 2, 1>(k2, j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
             }
         } else {
             if (jrows <= 1) {
-                if (k2 == 8) sg_unit_k4<1, 2>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-                else if (k2 == 12) sg_unit_k6<1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
-                else __builtin_trap();
+                sg_unit_dispatch<1, 2, 1>(k2, j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
             } else if (jrows <= 4) {
-                if (k2 == 8) sg_unit_k4<4, 2>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else if (k2 == 12) sg_unit_k6<4, 1>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else __builtin_trap();
+                sg_unit_dispatch<4, 2, 1>(k2, j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
             } else {
-                if (k2 == 8) sg_unit_k4_m8(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else if (k2 == 12) sg_unit_k6_m8(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
-                else __builtin_trap();
+                sg_unit_m8_dispatch(k2, j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
             }
         }
 

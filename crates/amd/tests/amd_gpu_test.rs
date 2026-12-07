@@ -5762,4 +5762,440 @@ fn test_moe_pair_192_td_iu4_parity() {
     );
 }
 
+#[test]
+fn test_hc_frag_wmma_gen_d2048_l256_parity() {
+    if !Path::new("/dev/kfd").exists() {
+        eprintln!("Skipping live HIP test: /dev/kfd absent");
+        return;
+    }
+    let hsaco_dir = if Path::new("build/hsaco").exists() {
+        Path::new("build/hsaco")
+    } else if Path::new("../../build/hsaco").exists() {
+        Path::new("../../build/hsaco")
+    } else {
+        panic!("build/hsaco not found");
+    };
+    let rt = HipRuntime::init(Some(hsaco_dir)).expect("HipRuntime::init");
+    let st = rt.stream;
+
+    let d = 2048usize;
+    let s = 4usize;
+    let l = 256usize;
+    let w = s * d; // 8192
+    let num_rows = l + s; // 260
+    let m_toks = 4usize;
+    let eps = 1e-6f32;
+
+    let mut h_host = vec![0.0f32; m_toks * w];
+    for r in 0..m_toks {
+        for si in 0..s {
+            for k in 0..d {
+                let idx = (r * s + si) * d + k;
+                h_host[idx] = (((idx * 17 + r * 31 + si * 7) % 97) as f32 - 48.0) * 0.015;
+            }
+        }
+    }
+    let fn_f16: Vec<u16> = (0..num_rows * w)
+        .map(|i| f16::from_f32((((i * 29 + 11) % 79) as f32 - 39.0) * 0.008).to_bits())
+        .collect();
+    let up_f16: Vec<u16> = (0..s * d * l)
+        .map(|i| f16::from_f32((((i * 19 + 5) % 67) as f32 - 33.0) * 0.01).to_bits())
+        .collect();
+    let norm_f16: Vec<u16> = (0..s * d)
+        .map(|i| f16::from_f32((((i * 13 + 3) % 41) as f32 - 20.0) * 0.005).to_bits())
+        .collect();
+
+    // CPU FP32 reference
+    let mut cpu_inj = vec![0.0f32; m_toks * s];
+    let mut cpu_out = vec![0.0f32; m_toks * d];
+    for r in 0..m_toks {
+        let mut h_norm = vec![0.0f32; w];
+        let mut invs = [0.0f32; 4];
+        for si in 0..s {
+            let mut sq = 0.0f32;
+            for k in 0..d {
+                let v = h_host[(r * s + si) * d + k];
+                sq += v * v;
+            }
+            let inv = 1.0f32 / (sq / (d as f32) + eps).sqrt();
+            invs[si] = inv;
+            for k in 0..d {
+                h_norm[si * d + k] = h_host[(r * s + si) * d + k] * inv;
+            }
+        }
+        let mut t_vec = vec![0.0f32; l];
+        for row in 0..l {
+            let mut a = 0.0f32;
+            for col in 0..w {
+                let wv = f16::from_bits(fn_f16[row * w + col]).to_f32();
+                a += h_norm[col] * wv;
+            }
+            let xs = a * 0.25;
+            t_vec[row] = xs / (1.0 + (-xs).exp());
+        }
+        for si in 0..s {
+            let mut a = 0.0f32;
+            for col in 0..w {
+                let wv = f16::from_bits(fn_f16[(l + si) * w + col]).to_f32();
+                a += h_norm[col] * wv;
+            }
+            let xs = a * 0.25;
+            cpu_inj[r * s + si] = 2.0 / (1.0 + (-xs).exp());
+        }
+        for k in 0..d {
+            let mut mix = 0.0f32;
+            for si in 0..s {
+                let mut gs = 0.0f32;
+                let base = (si * d + k) * l;
+                for li in 0..l {
+                    gs += t_vec[li] * f16::from_bits(up_f16[base + li]).to_f32();
+                }
+                let gate = 1.0 / (1.0 + (-gs).exp());
+                let nrm = 1.0 + f16::from_bits(norm_f16[si * d + k]).to_f32();
+                mix += gate * h_host[(r * s + si) * d + k] * invs[si] * nrm;
+            }
+            cpu_out[r * d + k] = mix * 0.25;
+        }
+    }
+
+    let h_d = HipDevBuf::alloc(rt.api.clone(), h_host.len() * 4).unwrap();
+    h_d.upload(to_bytes(&h_host)).unwrap();
+    let fn_src_d = HipDevBuf::alloc(rt.api.clone(), fn_f16.len() * 2).unwrap();
+    fn_src_d.upload(to_bytes(&fn_f16)).unwrap();
+    let up_src_d = HipDevBuf::alloc(rt.api.clone(), up_f16.len() * 2).unwrap();
+    up_src_d.upload(to_bytes(&up_f16)).unwrap();
+    let norm_d = HipDevBuf::alloc(rt.api.clone(), norm_f16.len() * 2).unwrap();
+    norm_d.upload(to_bytes(&norm_f16)).unwrap();
+
+    let fn_q8_d = HipDevBuf::alloc(rt.api.clone(), num_rows * w).unwrap();
+    let fn_sc_d = HipDevBuf::alloc(rt.api.clone(), num_rows * (w / 64) * 2).unwrap();
+    let fn_pad_rows = num_rows.div_ceil(16) * 16;
+    let fn_frag_d = HipDevBuf::alloc(rt.api.clone(), fn_pad_rows * w).unwrap();
+    fn_frag_d.zero().unwrap();
+
+    rt.launch_hc_quantize_q8_64(fn_src_d.ptr, 0, fn_q8_d.ptr, fn_sc_d.ptr, num_rows as i32, w as i32, st).unwrap();
+    rt.launch_hc_pack_fn_q8_frag(fn_q8_d.ptr, fn_frag_d.ptr, 0, num_rows as i32, num_rows as i32, w as i32, st).unwrap();
+
+    let up_q8_d = HipDevBuf::alloc(rt.api.clone(), s * d * l).unwrap();
+    let up_sc_d = HipDevBuf::alloc(rt.api.clone(), s * (l / 32) * d * 2).unwrap();
+    let up_frag_d = HipDevBuf::alloc(rt.api.clone(), s * d * l).unwrap();
+    rt.launch_hc_quantize_q8_32_up_packed(up_src_d.ptr, up_q8_d.ptr, up_sc_d.ptr, s as i32, d as i32, l as i32, st).unwrap();
+    rt.launch_hc_pack_up_q8_frag(up_q8_d.ptr, up_frag_d.ptr, s as i32, d as i32, l as i32, st).unwrap();
+
+    let k_ngr = num_rows.div_ceil(16).div_ceil(3);
+    let k_pad_rows = k_ngr * 48;
+    let k_ld = d / 4 + 16;
+    let l_tiles = l / 16;
+    let part_bytes = ((16 * 8 * k_pad_rows * 4 + 255) & !255) as u64;
+    let thi_bytes = ((8 * l * 2 + 255) & !255) as u64;
+    let scratch_d = HipDevBuf::alloc(rt.api.clone(), part_bytes as usize + 4096 + 2 * thi_bytes as usize).unwrap();
+    scratch_d.zero().unwrap();
+    let inj_d = HipDevBuf::alloc(rt.api.clone(), m_toks * s * 4).unwrap();
+    let out_d = HipDevBuf::alloc(rt.api.clone(), m_toks * d * 4).unwrap();
+
+    let mut f_frag = fn_frag_d.ptr;
+    let mut f_sc = fn_sc_d.ptr;
+    let mut hp = h_d.ptr;
+    let mut sc_part = scratch_d.ptr;
+    let mut sc_pss = sc_part + part_bytes;
+    let mut nr = num_rows as i32;
+    let mut mi = m_toks as i32;
+    let mut di = d as i32;
+    let mut li = l as i32;
+    let mut dn_args = [
+        &mut f_frag as *mut _ as *mut c_void,
+        &mut f_sc as *mut _ as *mut c_void,
+        &mut hp as *mut _ as *mut c_void,
+        &mut sc_part as *mut _ as *mut c_void,
+        &mut sc_pss as *mut _ as *mut c_void,
+        &mut nr as *mut _ as *mut c_void,
+        &mut mi as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut li as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel(
+        "hc_down_frag_wmma_hi_gen_m8_f32",
+        ((k_ngr * 16) as u32, 1, 1),
+        (128, 1, 1),
+        (m_toks * k_ld * 2) as u32,
+        st,
+        &mut dn_args,
+    ).unwrap();
+
+    let mut sc_inv = sc_pss + 1536;
+    let mut sc_thi = sc_inv + 256;
+    let mut sc_tlo = sc_thi + thi_bytes;
+    let mut ip = inj_d.ptr;
+    let mut hi = 1i32;
+    let mut eps_v = eps;
+    let mut mid_args = [
+        &mut sc_part as *mut _ as *mut c_void,
+        &mut sc_pss as *mut _ as *mut c_void,
+        &mut sc_inv as *mut _ as *mut c_void,
+        &mut sc_thi as *mut _ as *mut c_void,
+        &mut sc_tlo as *mut _ as *mut c_void,
+        &mut ip as *mut _ as *mut c_void,
+        &mut nr as *mut _ as *mut c_void,
+        &mut hi as *mut _ as *mut c_void,
+        &mut eps_v as *mut _ as *mut c_void,
+        &mut mi as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut li as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("hc_mid_frag_gen_m8_f32", (4, 1, 1), (256, 1, 1), 0, st, &mut mid_args).unwrap();
+
+    let mut u_frag = up_frag_d.ptr;
+    let mut u_sc = up_sc_d.ptr;
+    let mut nf = norm_d.ptr;
+    let mut xo = out_d.ptr;
+    let mut up_args = [
+        &mut u_frag as *mut _ as *mut c_void,
+        &mut u_sc as *mut _ as *mut c_void,
+        &mut nf as *mut _ as *mut c_void,
+        &mut hp as *mut _ as *mut c_void,
+        &mut sc_inv as *mut _ as *mut c_void,
+        &mut sc_thi as *mut _ as *mut c_void,
+        &mut sc_tlo as *mut _ as *mut c_void,
+        &mut xo as *mut _ as *mut c_void,
+        &mut mi as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut li as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel(
+        "hc_up_frag_wmma_hi_gen_m8_f32",
+        ((d / 16) as u32, 1, 1),
+        (256, 1, 1),
+        (m_toks * (l_tiles * 32 + 8 * 17 * 4)) as u32,
+        st,
+        &mut up_args,
+    ).unwrap();
+    rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+
+    let mut gpu_inj = vec![0.0f32; cpu_inj.len()];
+    let mut gpu_out = vec![0.0f32; cpu_out.len()];
+    inj_d.download(to_bytes_mut(&mut gpu_inj)).unwrap();
+    out_d.download(to_bytes_mut(&mut gpu_out)).unwrap();
+
+    let inj_err = gpu_inj.iter().zip(&cpu_inj).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let out_err = gpu_out.iter().zip(&cpu_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("test_hc_frag_wmma_gen_d2048_l256_parity: inj_err={inj_err:.6e} out_err={out_err:.6e}");
+    assert!(inj_err < 2e-2, "HC gen inject mismatch: {inj_err}");
+    assert!(out_err < 2e-2, "HC gen out mismatch: {out_err}");
+}
+
+#[test]
+fn test_moe_192_gen_k10_parity() {
+    if !Path::new("/dev/kfd").exists() {
+        eprintln!("Skipping live HIP test: /dev/kfd absent");
+        return;
+    }
+    let hsaco_dir = if Path::new("build/hsaco").exists() {
+        Path::new("build/hsaco")
+    } else if Path::new("../../build/hsaco").exists() {
+        Path::new("../../build/hsaco")
+    } else {
+        panic!("build/hsaco not found");
+    };
+    let rt = HipRuntime::init(Some(hsaco_dir)).expect("HipRuntime::init");
+    let st = rt.stream;
+
+    let (hidden, inter, total_routed) = (256usize, 256usize, 200usize);
+    let ek2 = 10usize;
+    let tr_stride_u32 = (hidden / 16) * (inter / 16) * (4 * ek2);
+    let svh_stride_u16 = inter;
+    let d_svh_stride_u16 = hidden;
+
+    let make_expert_pair = |seed: u32, in_d: usize, out_d: usize| -> Vec<u8> {
+        let words = (in_d / 16) * (out_d / 16) * (4 * ek2);
+        let raw0: Vec<u32> = (0..words)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(seed) ^ 0xA5A5_5A5A)
+            .collect();
+        let raw1: Vec<u32> = (0..words)
+            .map(|i| (i as u32).wrapping_mul(0x85EB_CA6B).wrapping_add(seed ^ 0x1234) ^ 0x3C3C_C3C3)
+            .collect();
+        let t0 = repack_exl3_front8(to_bytes(&raw0), in_d, out_d, ek2).unwrap();
+        let t1 = repack_exl3_front8(to_bytes(&raw1), in_d, out_d, ek2).unwrap();
+        let mut both = t0;
+        both.extend_from_slice(&t1);
+        both
+    };
+
+    let eg_tr_b = make_expert_pair(1, hidden, inter);
+    let eu_tr_b = make_expert_pair(2, hidden, inter);
+    let ed_tr_b = make_expert_pair(3, inter, hidden);
+
+    let sign_1_f16: Vec<u16> = vec![f16::from_f32(1.0).to_bits(); 2 * hidden];
+    let sv_g: Vec<u16> = (0..2 * inter)
+        .map(|i| f16::from_f32(0.06 + (i % 11) as f32 * 0.008).to_bits())
+        .collect();
+    let sv_u: Vec<u16> = (0..2 * inter)
+        .map(|i| f16::from_f32(0.05 + (i % 7) as f32 * 0.009).to_bits())
+        .collect();
+    let su_d: Vec<u16> = (0..2 * inter)
+        .map(|i| f16::from_f32(if i % 3 == 0 { -1.0 } else { 1.0 }).to_bits())
+        .collect();
+    let sv_d: Vec<u16> = (0..2 * hidden)
+        .map(|i| f16::from_f32(0.07 + (i % 9) as f32 * 0.006).to_bits())
+        .collect();
+
+    let xf16_h: Vec<u16> = (0..total_routed * hidden)
+        .map(|i| f16::from_f32((((i * 23 + 5) % 61) as f32 - 30.0) * 0.025).to_bits())
+        .collect();
+    let stoks_h: Vec<i32> = (0..total_routed as i32).collect();
+    let eids_h: Vec<i32> = (0..total_routed).map(|i| if i < 160 { 0 } else { 1 }).collect();
+    let inv_h: Vec<i32> = (0..total_routed as i32).collect();
+    let swts_h: Vec<f32> = (0..total_routed)
+        .map(|i| 0.20 + (i % 7) as f32 * 0.05)
+        .collect();
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Wt {
+        expert_id: i32,
+        start: i32,
+        count: i32,
+    }
+    let wt64 = [
+        Wt { expert_id: 0, start: 0, count: 64 },
+        Wt { expert_id: 0, start: 64, count: 64 },
+        Wt { expert_id: 0, start: 128, count: 32 },
+        Wt { expert_id: 1, start: 160, count: 40 },
+    ];
+    let wt192 = [
+        Wt { expert_id: 0, start: 0, count: 160 },
+        Wt { expert_id: 1, start: 160, count: 40 },
+    ];
+
+    let up_bytes = |b: &[u8]| {
+        let buf = HipDevBuf::alloc(rt.api.clone(), b.len()).unwrap();
+        buf.upload(b).unwrap();
+        buf
+    };
+    let eg_tr_d = up_bytes(&eg_tr_b);
+    let eu_tr_d = up_bytes(&eu_tr_b);
+    let ed_tr_d = up_bytes(&ed_tr_b);
+    let eg_su_d = up_bytes(to_bytes(&sign_1_f16));
+    let eu_su_d = up_bytes(to_bytes(&sign_1_f16));
+    let ed_su_d = up_bytes(to_bytes(&su_d));
+    let eg_sv_d = up_bytes(to_bytes(&sv_g));
+    let eu_sv_d = up_bytes(to_bytes(&sv_u));
+    let ed_sv_d = up_bytes(to_bytes(&sv_d));
+    let xf16_d = up_bytes(to_bytes(&xf16_h));
+    let stoks_d = up_bytes(to_bytes(&stoks_h));
+    let eids_d = up_bytes(to_bytes(&eids_h));
+    let inv_d = up_bytes(to_bytes(&inv_h));
+    let swts_d = up_bytes(to_bytes(&swts_h));
+    let wt64_d = up_bytes(unsafe {
+        std::slice::from_raw_parts(wt64.as_ptr() as *const u8, std::mem::size_of_val(&wt64))
+    });
+    let nwt64_d = up_bytes(to_bytes(&[wt64.len() as i32]));
+    let wt192_d = up_bytes(unsafe {
+        std::slice::from_raw_parts(wt192.as_ptr() as *const u8, std::mem::size_of_val(&wt192))
+    });
+    let nwt192_d = up_bytes(to_bytes(&[wt192.len() as i32]));
+
+    let mid_ref_d = HipDevBuf::alloc(rt.api.clone(), total_routed * inter * 2).unwrap();
+    let y_ref_d = HipDevBuf::alloc(rt.api.clone(), total_routed * hidden * 2).unwrap();
+    let xhg_d = HipDevBuf::alloc(rt.api.clone(), total_routed * hidden * 2).unwrap();
+    let xhu_d = HipDevBuf::alloc(rt.api.clone(), total_routed * hidden * 2).unwrap();
+    let gate_gen_d = HipDevBuf::alloc(rt.api.clone(), total_routed * inter * 2).unwrap();
+    let mid_gen_d = HipDevBuf::alloc(rt.api.clone(), total_routed * inter * 2).unwrap();
+    let y_gen_d = HipDevBuf::alloc(rt.api.clone(), total_routed * hidden * 2).unwrap();
+
+    let (mut egt, mut egs, mut egv) = (eg_tr_d.ptr, eg_su_d.ptr, eg_sv_d.ptr);
+    let (mut eut, mut eus, mut euv) = (eu_tr_d.ptr, eu_su_d.ptr, eu_sv_d.ptr);
+    let (mut edt, mut eds, mut edv) = (ed_tr_d.ptr, ed_su_d.ptr, ed_sv_d.ptr);
+    let (mut xfp, mut stp, mut eidp, mut invp, mut swtp) =
+        (xf16_d.ptr, stoks_d.ptr, eids_d.ptr, inv_d.ptr, swts_d.ptr);
+    let (mut w64p, mut nw64p, mut w192p, mut nw192p) =
+        (wt64_d.ptr, nwt64_d.ptr, wt192_d.ptr, nwt192_d.ptr);
+    let (mut midrp, mut yrp) = (mid_ref_d.ptr, y_ref_d.ptr);
+    let (mut xhgp, mut xhup, mut ggenp, mut mgenp, mut ygenp) =
+        (xhg_d.ptr, xhu_d.ptr, gate_gen_d.ptr, mid_gen_d.ptr, y_gen_d.ptr);
+
+    let (mut hidi, mut inti, mut ek2i, mut cbi, mut emodi) =
+        (hidden as i32, inter as i32, ek2 as i32, 0i32, 1i32);
+    let (mut mbi, mut tki) = (total_routed as i32, 1i32);
+    let (mut gu_tr_s, mut gu_sv_s, mut gu_su_s) = (tr_stride_u32, svh_stride_u16, hidden);
+    let (mut d_tr_s, mut d_sv_s, mut d_su_s) = (tr_stride_u32, d_svh_stride_u16, inter);
+    let (mut ts0, mut loc0) = (0i32, 0i32);
+
+    // Reference: fused_gu_64x128_k + down_192_k
+    let mut ref_gu = [
+        &mut egt as *mut _ as *mut c_void, &mut egs as *mut _ as *mut c_void, &mut egv as *mut _ as *mut c_void,
+        &mut eut as *mut _ as *mut c_void, &mut eus as *mut _ as *mut c_void, &mut euv as *mut _ as *mut c_void,
+        &mut eds as *mut _ as *mut c_void, &mut xfp as *mut _ as *mut c_void, &mut stp as *mut _ as *mut c_void,
+        &mut w64p as *mut _ as *mut c_void, &mut nw64p as *mut _ as *mut c_void, &mut midrp as *mut _ as *mut c_void,
+        &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut ek2i as *mut _ as *mut c_void, &mut cbi as *mut _ as *mut c_void, &mut emodi as *mut _ as *mut c_void,
+        &mut gu_tr_s as *mut _ as *mut c_void, &mut d_su_s as *mut _ as *mut c_void,
+        &mut gu_sv_s as *mut _ as *mut c_void, &mut d_su_s as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_fused_gu_64x128_k", ((inter / 128) as u32, wt64.len() as u32, 1), (256, 1, 1), 0, st, &mut ref_gu).unwrap();
+    let mut ref_dn = [
+        &mut edt as *mut _ as *mut c_void, &mut edv as *mut _ as *mut c_void, &mut midrp as *mut _ as *mut c_void,
+        &mut swtp as *mut _ as *mut c_void, &mut w192p as *mut _ as *mut c_void, &mut nw192p as *mut _ as *mut c_void,
+        &mut yrp as *mut _ as *mut c_void, &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut ek2i as *mut _ as *mut c_void, &mut cbi as *mut _ as *mut c_void, &mut emodi as *mut _ as *mut c_void,
+        &mut d_tr_s as *mut _ as *mut c_void, &mut d_sv_s as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_down_192_k", ((hidden / 128) as u32, wt192.len() as u32, 1), (256, 1, 1), 0, st, &mut ref_dn).unwrap();
+
+    // Candidate: moe_prep_xh_row_tok_f16_k + gate_192_gen_k + up_swiglu_192_gen_k + down_192_gen_k
+    let mut pr = [
+        &mut xfp as *mut _ as *mut c_void, &mut egs as *mut _ as *mut c_void, &mut eus as *mut _ as *mut c_void,
+        &mut eidp as *mut _ as *mut c_void, &mut invp as *mut _ as *mut c_void,
+        &mut xhgp as *mut _ as *mut c_void, &mut xhup as *mut _ as *mut c_void,
+        &mut mbi as *mut _ as *mut c_void, &mut hidi as *mut _ as *mut c_void,
+        &mut tki as *mut _ as *mut c_void, &mut gu_su_s as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("moe_prep_xh_row_tok_f16_k", ((hidden / 128) as u32, total_routed.div_ceil(8) as u32, 1), (256, 1, 1), 0, st, &mut pr).unwrap();
+    let mut ga = [
+        &mut egt as *mut _ as *mut c_void, &mut egv as *mut _ as *mut c_void, &mut xhgp as *mut _ as *mut c_void,
+        &mut w192p as *mut _ as *mut c_void, &mut nw192p as *mut _ as *mut c_void, &mut ggenp as *mut _ as *mut c_void,
+        &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut ek2i as *mut _ as *mut c_void, &mut cbi as *mut _ as *mut c_void, &mut emodi as *mut _ as *mut c_void,
+        &mut gu_tr_s as *mut _ as *mut c_void, &mut gu_sv_s as *mut _ as *mut c_void,
+        &mut ts0 as *mut _ as *mut c_void, &mut loc0 as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_gate_192_gen_k", ((inter / 128) as u32, wt192.len() as u32, 1), (256, 1, 1), 0, st, &mut ga).unwrap();
+    let mut ua = [
+        &mut eut as *mut _ as *mut c_void, &mut euv as *mut _ as *mut c_void, &mut eds as *mut _ as *mut c_void,
+        &mut xhup as *mut _ as *mut c_void, &mut ggenp as *mut _ as *mut c_void,
+        &mut w192p as *mut _ as *mut c_void, &mut nw192p as *mut _ as *mut c_void, &mut mgenp as *mut _ as *mut c_void,
+        &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut ek2i as *mut _ as *mut c_void, &mut cbi as *mut _ as *mut c_void, &mut emodi as *mut _ as *mut c_void,
+        &mut gu_tr_s as *mut _ as *mut c_void, &mut gu_sv_s as *mut _ as *mut c_void,
+        &mut ts0 as *mut _ as *mut c_void, &mut loc0 as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_up_swiglu_192_gen_k", ((inter / 128) as u32, wt192.len() as u32, 1), (256, 1, 1), 0, st, &mut ua).unwrap();
+    let mut da = [
+        &mut edt as *mut _ as *mut c_void, &mut edv as *mut _ as *mut c_void, &mut mgenp as *mut _ as *mut c_void,
+        &mut swtp as *mut _ as *mut c_void, &mut w192p as *mut _ as *mut c_void, &mut nw192p as *mut _ as *mut c_void,
+        &mut ygenp as *mut _ as *mut c_void, &mut hidi as *mut _ as *mut c_void, &mut inti as *mut _ as *mut c_void,
+        &mut ek2i as *mut _ as *mut c_void, &mut cbi as *mut _ as *mut c_void, &mut emodi as *mut _ as *mut c_void,
+        &mut d_tr_s as *mut _ as *mut c_void, &mut d_sv_s as *mut _ as *mut c_void,
+        &mut ts0 as *mut _ as *mut c_void, &mut loc0 as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel("exl3_wmma_moe_down_192_gen_k", ((hidden / 128) as u32, wt192.len() as u32, 1), (256, 1, 1), 0, st, &mut da).unwrap();
+    rt.sync_stream_watchdog(Duration::from_secs(5)).unwrap();
+
+    let mut y_ref = vec![0u16; total_routed * hidden];
+    let mut y_gen = vec![0u16; total_routed * hidden];
+    y_ref_d.download(to_bytes_mut(&mut y_ref)).unwrap();
+    y_gen_d.download(to_bytes_mut(&mut y_gen)).unwrap();
+
+    let mut max_abs = 0.0f32;
+    let mut peak = 1.0f32;
+    for (&a, &b) in y_ref.iter().zip(&y_gen) {
+        let fa = f16::from_bits(a).to_f32();
+        let fb = f16::from_bits(b).to_f32();
+        max_abs = max_abs.max((fa - fb).abs());
+        peak = peak.max(fa.abs());
+    }
+    let rel = max_abs / peak;
+    println!("test_moe_192_gen_k10_parity: max_abs={max_abs:.6e} peak={peak:.6e} rel={rel:.6e}");
+    assert!(rel < 2e-3, "moe_192_gen k2=10 mismatch: max_abs={max_abs}, rel={rel}");
+}
+
 

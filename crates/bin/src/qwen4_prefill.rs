@@ -1784,30 +1784,44 @@ fn run_moe_prefill(
     let use_moe_lt = b_toks >= 512
         && session.rt.api.has_hipblaslt()
         && std::env::var_os("BAREKRNL_MOE_LT").is_some();
-    let use_moe_96_k4 = b_toks > 64
-        && !use_moe_lt
-        && moe.experts_gate.k2 == 8
+    let use_moe_k4_raw = moe.experts_gate.k2 == 8
         && moe.experts_gate.cb_id == 0
         && moe.experts_up.k2 == 8
         && moe.experts_up.cb_id == 0
         && moe.experts_down.k2 == 8
         && moe.experts_down.cb_id == 0;
-    let use_moe_192_trio = use_moe_96_k4 && std::env::var_os("BAREKRNL_MOE_SPLIT96").is_none();
-    let use_atomic_down = use_moe_192_trio
+    let use_moe_192_gen = b_toks > 64
+        && !use_moe_lt
+        && !use_moe_k4_raw
+        && matches!(moe.experts_gate.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+        && moe.experts_gate.cb_id == 0
+        && matches!(moe.experts_up.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+        && moe.experts_up.cb_id == 0
+        && matches!(moe.experts_down.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
+        && moe.experts_down.cb_id == 0
+        && std::env::var_os("BAREKRNL_NO_MOE_192_GEN").is_none();
+    let use_moe_96_k4 = b_toks > 64 && !use_moe_lt && use_moe_k4_raw;
+    let use_moe_192_trio =
+        (use_moe_96_k4 && std::env::var_os("BAREKRNL_MOE_SPLIT96").is_none()) || use_moe_192_gen;
+    let use_atomic_down = use_moe_96_k4
+        && use_moe_192_trio
         && h_f16_active
         && use_hipblaslt_shared
         && cfg.shared_expert_intermediate_size.is_multiple_of(128)
         && d.is_multiple_of(128)
         && std::env::var_os("BAREKRNL_MOE_ATOMIC").is_some();
-    let use_moe_wht_fused = use_moe_192_trio
+    let use_moe_wht_fused = use_moe_96_k4
+        && use_moe_192_trio
         && !use_atomic_down
         && moe.experts_gate.is_front == moe.experts_up.is_front
         && std::env::var_os("BAREKRNL_MOE_WHT_FUSED").is_some();
-    let use_moe_128_trio = use_moe_192_trio
+    let use_moe_128_trio = use_moe_96_k4
+        && use_moe_192_trio
         && !use_atomic_down
         && !use_moe_wht_fused
         && std::env::var_os("BAREKRNL_MOE_128").is_some();
-    let use_moe_iu4 = use_moe_192_trio
+    let use_moe_iu4 = use_moe_96_k4
+        && use_moe_192_trio
         && !use_atomic_down
         && !use_moe_wht_fused
         && !use_moe_128_trio
@@ -1821,7 +1835,8 @@ fn run_moe_prefill(
         Some("1") | Some("true") | Some("all") => true,
         Some(_) | None => prefill_iu4_layer_enabled(layer_idx, session.model.layers.len()),
     };
-    let use_moe_192_td_iu4 = use_moe_192_trio
+    let use_moe_192_td_iu4 = use_moe_96_k4
+        && use_moe_192_trio
         && !use_atomic_down
         && !use_moe_wht_fused
         && !use_moe_128_trio
@@ -1829,7 +1844,8 @@ fn run_moe_prefill(
         && td_192_iu4_ok
         && d.is_multiple_of(128)
         && inter.is_multiple_of(128);
-    let use_moe_td_iu4 = use_moe_192_trio
+    let use_moe_td_iu4 = use_moe_96_k4
+        && use_moe_192_trio
         && !use_atomic_down
         && !use_moe_wht_fused
         && !use_moe_128_trio
@@ -2532,12 +2548,13 @@ fn run_moe_prefill(
     }
 
     let use_moe_k4 = matches!(m_tile, 128 | 192)
-        && moe.experts_gate.k2 == 8
-        && moe.experts_gate.cb_id == 0
-        && moe.experts_up.k2 == 8
-        && moe.experts_up.cb_id == 0
-        && moe.experts_down.k2 == 8
-        && moe.experts_down.cb_id == 0;
+        && ((moe.experts_gate.k2 == 8
+            && moe.experts_gate.cb_id == 0
+            && moe.experts_up.k2 == 8
+            && moe.experts_up.cb_id == 0
+            && moe.experts_down.k2 == 8
+            && moe.experts_down.cb_id == 0)
+            || use_moe_192_gen);
     let (mut stoks, mut swts, mut sslots, mut wtiles, mut nwtiles, mut mti, mut inc_sh, mut sexps) = (
         pf.sorted_toks.ptr,
         pf.sorted_wts.ptr,
@@ -2751,8 +2768,14 @@ fn run_moe_prefill(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
                 .min((b_toks * top_k) / 192);
-            let use_nb_192 = std::env::var_os("BAREKRNL_MOE_192_OLD").is_none();
-            let (g192_k, u192_k, d192_k) = if use_nb_192 {
+            let use_nb_192 = !use_moe_192_gen && std::env::var_os("BAREKRNL_MOE_192_OLD").is_none();
+            let (g192_k, u192_k, d192_k) = if use_moe_192_gen {
+                (
+                    "exl3_wmma_moe_gate_192_gen_k",
+                    "exl3_wmma_moe_up_swiglu_192_gen_k",
+                    "exl3_wmma_moe_down_192_gen_k",
+                )
+            } else if use_nb_192 {
                 (
                     "exl3_wmma_moe_gate_192_nb_k4_k",
                     "exl3_wmma_moe_up_swiglu_192_nb_k4_k",
@@ -3502,7 +3525,7 @@ fn run_moe_prefill(
             let mut pc_grid = std::env::var("BAREKRNL_MOE_PC_GRID")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(80)
+                .unwrap_or_else(|| (session.rt.isa.cu_count * 2).max(16))
                 .max(1);
             if pc_ring > 0 {
                 let row_bytes = 192 * d * 2;
