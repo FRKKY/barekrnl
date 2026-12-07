@@ -1,0 +1,9 @@
+[model]
+family = "llama_dense"
+match_architectures = ["LlamaForCausalLM", "MistralForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM", "Qwen3MoeForCausalLM"]
+norm = { kind = "rms_norm", fp32_accum = true }
+rope = { kind = "neox", fp32_trig = true }
+
+[layers]
+pattern = ["full_gqa"]
+ffn = { kind = "swiglu", bias_from_config = true }

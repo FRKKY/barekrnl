@@ -1,0 +1,1349 @@
+use crate::engine::GenerationRequest;
+use crate::qwen4_cohort::{CohortEvent, CohortRequest, CohortScheduler};
+use crate::scheduler::{BatchScheduler, StreamEvent};
+use barekrnl_amd::RooflineArbiter;
+use barekrnl_core::traits::KvDTypePolicy;
+use barekrnl_decode::{ChatMessage, ChatTemplateEngine, SamplingParams, StreamDelta, StreamingOutputParser, Tokenizer};
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_stream::Stream;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub sched: Arc<BatchScheduler>,
+    pub api_key: Option<String>,
+    pub allow_hotswap: bool,
+    pub spec_kind: Option<String>,
+}
+
+fn check_auth(headers: &HeaderMap, expected: &Option<String>) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "));
+    let xkey = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    if bearer == Some(exp.as_str()) || xkey == Some(exp.as_str()) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": {"message": "invalid api key", "type": "auth_error"}})),
+        ))
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/metrics", get(handle_metrics))
+        .route("/v1/models", get(handle_models))
+        .route("/v1/chat/completions", post(handle_openai_chat))
+        .route("/v1/completions", post(handle_openai_completions))
+        .route("/v1/messages", post(handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(handle_anthropic_count_tokens))
+        .route("/admin/load", post(handle_admin_load))
+        .with_state(state)
+}
+
+async fn handle_health(State(st): State<AppState>) -> impl IntoResponse {
+    let m = st.sched.engine.model.current();
+    let (gtt_used, gtt_total) = RooflineArbiter::read_gtt_bytes();
+    Json(serde_json::json!({
+        "status": "ok",
+        "model": m.model_id,
+        "architecture": m.loaded.plan.config.architecture,
+        "context": m.loaded.plan.config.max_position_embeddings,
+        "gpu": m.hip.as_ref().map(|h| h.isa.gcn_arch_name.as_str()).unwrap_or("cpu"),
+        "active_seqs": st.sched.active_count(),
+        "gtt_used_mib": gtt_used / (1024 * 1024),
+        "gtt_total_mib": gtt_total / (1024 * 1024),
+    }))
+}
+
+async fn handle_metrics(State(st): State<AppState>) -> impl IntoResponse {
+    let reqs = *st.sched.engine.total_requests.lock().unwrap();
+    let toks = *st.sched.engine.total_tokens.lock().unwrap();
+    let active = st.sched.active_count();
+    let (gtt_used, _) = RooflineArbiter::read_gtt_bytes();
+    format!(
+        "# TYPE barekrnl_requests_total counter\nbarekrnl_requests_total {reqs}\n\
+         # TYPE barekrnl_tokens_total counter\nbarekrnl_tokens_total {toks}\n\
+         # TYPE barekrnl_active_seqs gauge\nbarekrnl_active_seqs {active}\n\
+         # TYPE barekrnl_gtt_used_bytes gauge\nbarekrnl_gtt_used_bytes {gtt_used}\n"
+    )
+}
+
+async fn handle_models(State(st): State<AppState>) -> impl IntoResponse {
+    let m = st.sched.engine.model.current();
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": m.model_id,
+            "object": "model",
+            "owned_by": "barekrnl",
+            "context_length": m.loaded.plan.config.max_position_embeddings
+        }]
+    }))
+}
+
+#[derive(Deserialize)]
+struct OpenAiChatReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stop: Option<serde_json::Value>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    response_format: Option<serde_json::Value>,
+    #[serde(default)]
+    logprobs: Option<bool>,
+    #[serde(default)]
+    top_logprobs: Option<usize>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
+    #[serde(default)]
+    logit_bias: Option<HashMap<String, f32>>,
+}
+
+fn resolve_enable_thinking(
+    explicit: Option<bool>,
+    kwargs: Option<&serde_json::Value>,
+    default_val: bool,
+) -> bool {
+    explicit
+        .or_else(|| {
+            kwargs
+                .and_then(|k| k.get("enable_thinking"))
+                .and_then(|b| b.as_bool())
+        })
+        .unwrap_or(default_val)
+}
+
+fn prompt_starts_in_thinking(rendered: &str) -> bool {
+    rendered.trim_end_matches('\n').ends_with("<think>")
+}
+
+fn parse_stops(v: &Option<serde_json::Value>) -> Vec<String> {
+    match v {
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(arr)) => arr.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn extract_json_schema(rf: &Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let obj = rf.as_ref()?;
+    match obj.get("type").and_then(|s| s.as_str()) {
+        Some("json_object") => Some(serde_json::json!({"type": "object"})),
+        Some("json_schema") => obj.pointer("/json_schema/schema").cloned(),
+        _ => None,
+    }
+}
+
+async fn handle_openai_chat(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAiChatReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let m = st.sched.engine.model.current();
+    let enable_thinking = resolve_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref(), true);
+    let start_in_thinking = enable_thinking
+        && m.templates
+            .render(&req.messages, req.tools.as_deref(), true, enable_thinking)
+            .is_ok_and(|s| prompt_starts_in_thinking(&s));
+    let prompt_tokens = match st.sched.engine.render_prompt(&req.messages, req.tools.as_deref(), enable_thinking) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    let ctx_max = m.loaded.plan.config.max_position_embeddings;
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or_else(|| 16384.min(ctx_max.saturating_sub(prompt_tokens.len())));
+
+    let mut logit_bias = HashMap::new();
+    if let Some(lb) = &req.logit_bias {
+        for (k, &v) in lb {
+            if let Ok(id) = k.parse::<u32>() {
+                logit_bias.insert(id, v);
+            }
+        }
+    }
+
+    let gen_req = GenerationRequest {
+        prompt_tokens,
+        max_tokens,
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            top_k: req.top_k.unwrap_or(0),
+            top_p: req.top_p.unwrap_or(1.0),
+            min_p: req.min_p.unwrap_or(0.0),
+            seed: req.seed.unwrap_or(42),
+            logit_bias,
+            ..SamplingParams::default()
+        },
+        stop_sequences: parse_stops(&req.stop),
+        enable_thinking,
+        json_schema: extract_json_schema(&req.response_format),
+        logprobs: req.logprobs.unwrap_or(false),
+        top_logprobs: req.top_logprobs.unwrap_or(0),
+        dump_layer_stats: false,
+        spec_kind: st.spec_kind.clone(),
+    };
+
+    let model_name = req.model.unwrap_or_else(|| m.model_id.clone());
+    let stream_mode = req.stream.unwrap_or(false);
+    let mut sched_stream = match st.sched.submit(gen_req.clone()) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            return (status, Json(serde_json::json!({"error": {"message": msg}}))).into_response();
+        }
+    };
+
+    if !stream_mode {
+        let mut parser = StreamingOutputParser::new(gen_req.stop_sequences, start_in_thinking);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut final_out = None;
+        while let Some(ev) = sched_stream.rx.recv().await {
+            match ev {
+                StreamEvent::Token(t) => {
+                    for d in parser.push_bytes(&t.bytes) {
+                        match d {
+                            StreamDelta::Text(s) => content.push_str(&s),
+                            StreamDelta::Thinking(s) => reasoning.push_str(&s),
+                            _ => {}
+                        }
+                    }
+                }
+                StreamEvent::Done(out) => {
+                    for d in parser.finish() {
+                        match d {
+                            StreamDelta::Text(s) => content.push_str(&s),
+                            StreamDelta::Thinking(s) => reasoning.push_str(&s),
+                            _ => {}
+                        }
+                    }
+                    final_out = Some(out);
+                    break;
+                }
+                StreamEvent::Error(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+                }
+            }
+        }
+        let out = final_out.unwrap();
+        let mut msg_obj = serde_json::json!({"role": "assistant", "content": content});
+        if !reasoning.is_empty() {
+            msg_obj["reasoning_content"] = serde_json::Value::String(reasoning);
+        }
+        return Json(serde_json::json!({
+            "id": "chatcmpl-barekrnl",
+            "object": "chat.completion",
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "message": msg_obj,
+                "finish_reason": out.finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": out.prompt_tokens,
+                "completion_tokens": out.completion_tokens,
+                "total_tokens": out.prompt_tokens + out.completion_tokens,
+                "prompt_tokens_details": {"cached_tokens": out.cached_prefix_tokens}
+            },
+            "timings": {
+                "ttft_ms": out.ttft_ms,
+                "total_ms": out.total_ms,
+                "decode_tok_s": out.decode_tok_s
+            }
+        }))
+        .into_response();
+    }
+
+    let sse_stream = openai_sse_stream(sched_stream, model_name, gen_req.stop_sequences, start_in_thinking);
+    Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+fn openai_sse_stream(
+    mut sched_stream: crate::scheduler::ScheduledStream,
+    model_name: String,
+    stops: Vec<String>,
+    start_in_thinking: bool,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    async_stream_gen(move |tx| async move {
+        let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
+        while let Some(ev) = sched_stream.rx.recv().await {
+            match ev {
+                StreamEvent::Token(t) => {
+                    for d in parser.push_bytes(&t.bytes) {
+                        if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
+                            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        }
+                    }
+                }
+                StreamEvent::Done(out) => {
+                    for d in parser.finish() {
+                        if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
+                            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        }
+                    }
+                    let done_chunk = serde_json::json!({
+                        "id": "chatcmpl-barekrnl",
+                        "object": "chat.completion.chunk",
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": out.finish_reason}],
+                        "usage": {
+                            "prompt_tokens": out.prompt_tokens,
+                            "completion_tokens": out.completion_tokens,
+                            "total_tokens": out.prompt_tokens + out.completion_tokens,
+                            "prompt_tokens_details": {"cached_tokens": out.cached_prefix_tokens}
+                        }
+                    });
+                    let _ = tx.send(Ok(Event::default().data(done_chunk.to_string()))).await;
+                    let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    break;
+                }
+                StreamEvent::Error(e) => {
+                    let _ = tx.send(Ok(Event::default().data(serde_json::json!({"error": e}).to_string()))).await;
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn delta_to_openai_json(d: &StreamDelta, model: &str) -> Option<serde_json::Value> {
+    match d {
+        StreamDelta::Text(s) => Some(serde_json::json!({
+            "id": "chatcmpl-barekrnl",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": {"content": s}}]
+        })),
+        StreamDelta::Thinking(s) => Some(serde_json::json!({
+            "id": "chatcmpl-barekrnl",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": {"reasoning_content": s}}]
+        })),
+        StreamDelta::ToolCallStart { id, name } => {
+            let idx = id
+                .strip_prefix("call_")
+                .and_then(|n| n.parse::<usize>().ok())
+                .unwrap_or(0);
+            Some(serde_json::json!({
+                "id": "chatcmpl-barekrnl",
+                "object": "chat.completion.chunk",
+                "model": model,
+                "choices": [{"index": 0, "delta": {"tool_calls": [{"index": idx, "id": id, "type": "function", "function": {"name": name, "arguments": ""}}]}}]
+            }))
+        }
+        StreamDelta::ToolCallArgsDelta { index, partial_json } => Some(serde_json::json!({
+            "id": "chatcmpl-barekrnl",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{"index": 0, "delta": {"tool_calls": [{"index": index, "function": {"arguments": partial_json}}]}}]
+        })),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenAiCompReq {
+    #[serde(default)]
+    model: Option<String>,
+    prompt: String,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    seed: Option<u64>,
+}
+
+async fn handle_openai_completions(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAiCompReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let m = st.sched.engine.model.current();
+    let prompt_tokens = m.tokenizer.encode(&req.prompt, false);
+    let gen_req = GenerationRequest {
+        prompt_tokens,
+        max_tokens: req.max_tokens.unwrap_or(256),
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            seed: req.seed.unwrap_or(42),
+            ..SamplingParams::default()
+        },
+        stop_sequences: Vec::new(),
+        enable_thinking: false,
+        json_schema: None,
+        logprobs: false,
+        top_logprobs: 0,
+        dump_layer_stats: false,
+        spec_kind: st.spec_kind.clone(),
+    };
+    let mut sched_stream = match st.sched.submit(gen_req) {
+        Ok(s) => s,
+        Err((c, msg)) => return (StatusCode::from_u16(c).unwrap_or(StatusCode::BAD_REQUEST), Json(serde_json::json!({"error": msg}))).into_response(),
+    };
+    let mut text = String::new();
+    let mut finish = "length".to_string();
+    while let Some(ev) = sched_stream.rx.recv().await {
+        match ev {
+            StreamEvent::Token(t) => text.push_str(&String::from_utf8_lossy(&t.bytes)),
+            StreamEvent::Done(out) => {
+                finish = out.finish_reason;
+                break;
+            }
+            StreamEvent::Error(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+        }
+    }
+    Json(serde_json::json!({
+        "id": "cmpl-barekrnl",
+        "object": "text_completion",
+        "model": req.model.unwrap_or(m.model_id.clone()),
+        "choices": [{"index": 0, "text": text, "finish_reason": finish}]
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AnthropicMsgReq {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    system: Option<serde_json::Value>,
+    max_tokens: usize,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    stream: Option<bool>,
+    #[serde(default)]
+    stop_sequences: Option<Vec<String>>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    thinking: Option<serde_json::Value>,
+}
+
+fn convert_anthropic_messages(system: &Option<serde_json::Value>, msgs: &[serde_json::Value]) -> Vec<ChatMessage> {
+    let mut out = Vec::new();
+    if let Some(sys) = system {
+        let s = match sys {
+            serde_json::Value::String(x) => x.clone(),
+            serde_json::Value::Array(arr) => arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if !s.is_empty() {
+            out.push(ChatMessage {
+                role: "system".into(),
+                content: Some(s),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+        }
+    }
+    for m in msgs {
+        let role = m.get("role").and_then(|s| s.as_str()).unwrap_or("user").to_string();
+        let content = match m.get("content") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        out.push(ChatMessage {
+            role,
+            content: Some(content),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+    out
+}
+
+async fn handle_anthropic_count_tokens(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AnthropicMsgReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let chat_msgs = convert_anthropic_messages(&req.system, &req.messages);
+    let enable_thinking = req.thinking.is_some();
+    match st.sched.engine.render_prompt(&chat_msgs, req.tools.as_deref(), enable_thinking) {
+        Ok(toks) => Json(serde_json::json!({"input_tokens": toks.len()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+async fn handle_anthropic_messages(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AnthropicMsgReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let _anthropic_ver = headers.get("anthropic-version").and_then(|v| v.to_str().ok());
+    let m = st.sched.engine.model.current();
+    let enable_thinking = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("type"))
+        .and_then(|s| s.as_str())
+        .map(|s| s == "enabled")
+        .unwrap_or(false);
+    let chat_msgs = convert_anthropic_messages(&req.system, &req.messages);
+    let prompt_tokens = match st.sched.engine.render_prompt(&chat_msgs, req.tools.as_deref(), enable_thinking) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    let prompt_len = prompt_tokens.len();
+    let stops = req.stop_sequences.clone().unwrap_or_default();
+    let gen_req = GenerationRequest {
+        prompt_tokens,
+        max_tokens: req.max_tokens,
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            top_p: req.top_p.unwrap_or(1.0),
+            top_k: req.top_k.unwrap_or(0),
+            ..SamplingParams::default()
+        },
+        stop_sequences: stops.clone(),
+        enable_thinking,
+        json_schema: None,
+        logprobs: false,
+        top_logprobs: 0,
+        dump_layer_stats: false,
+        spec_kind: st.spec_kind.clone(),
+    };
+    let model_name = req.model.unwrap_or_else(|| m.model_id.clone());
+    let mut sched_stream = match st.sched.submit(gen_req) {
+        Ok(s) => s,
+        Err((c, msg)) => return (StatusCode::from_u16(c).unwrap_or(StatusCode::TOO_MANY_REQUESTS), Json(serde_json::json!({"error": {"type": "overloaded_error", "message": msg}}))).into_response(),
+    };
+
+    if !req.stream.unwrap_or(false) {
+        let mut parser = StreamingOutputParser::new(stops, false);
+        let mut blocks = Vec::new();
+        let mut thinking_buf = String::new();
+        let mut text_buf = String::new();
+        let mut out_final = None;
+        while let Some(ev) = sched_stream.rx.recv().await {
+            match ev {
+                StreamEvent::Token(t) => {
+                    for d in parser.push_bytes(&t.bytes) {
+                        match d {
+                            StreamDelta::Thinking(s) => thinking_buf.push_str(&s),
+                            StreamDelta::Text(s) => text_buf.push_str(&s),
+                            _ => {}
+                        }
+                    }
+                }
+                StreamEvent::Done(out) => {
+                    for d in parser.finish() {
+                        match d {
+                            StreamDelta::Thinking(s) => thinking_buf.push_str(&s),
+                            StreamDelta::Text(s) => text_buf.push_str(&s),
+                            _ => {}
+                        }
+                    }
+                    out_final = Some(out);
+                    break;
+                }
+                StreamEvent::Error(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+            }
+        }
+        if !thinking_buf.is_empty() {
+            blocks.push(serde_json::json!({"type": "thinking", "thinking": thinking_buf}));
+        }
+        blocks.push(serde_json::json!({"type": "text", "text": text_buf}));
+        let out = out_final.unwrap();
+        return Json(serde_json::json!({
+            "id": "msg_barekrnl",
+            "type": "message",
+            "role": "assistant",
+            "model": model_name,
+            "content": blocks,
+            "stop_reason": if out.finish_reason == "stop" { "end_turn" } else { "max_tokens" },
+            "usage": {
+                "input_tokens": out.prompt_tokens,
+                "output_tokens": out.completion_tokens,
+                "cache_read_input_tokens": out.cached_prefix_tokens
+            }
+        }))
+        .into_response();
+    }
+
+    // Anthropic Messages SSE state machine: message_start -> content_block_start/delta/stop -> message_delta -> message_stop
+    let sse_stream = async_stream_gen(move |tx| async move {
+        let start = serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_barekrnl",
+                "type": "message",
+                "role": "assistant",
+                "model": model_name,
+                "content": [],
+                "stop_reason": null,
+                "usage": {"input_tokens": prompt_len, "output_tokens": 0, "cache_read_input_tokens": 0}
+            }
+        });
+        let _ = tx.send(Ok(Event::default().event("message_start").data(start.to_string()))).await;
+
+        let mut parser = StreamingOutputParser::new(stops, false);
+        let mut block_open: Option<(&'static str, usize)> = None;
+        let mut next_idx = 0usize;
+
+        while let Some(ev) = sched_stream.rx.recv().await {
+            match ev {
+                StreamEvent::Token(t) => {
+                    for d in parser.push_bytes(&t.bytes) {
+                        emit_anthropic_delta(&d, &mut block_open, &mut next_idx, &tx).await;
+                    }
+                }
+                StreamEvent::Done(out) => {
+                    for d in parser.finish() {
+                        emit_anthropic_delta(&d, &mut block_open, &mut next_idx, &tx).await;
+                    }
+                    if let Some((_, idx)) = block_open.take() {
+                        let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
+                        let _ = tx.send(Ok(Event::default().event("content_block_stop").data(stop.to_string()))).await;
+                    }
+                    let md = serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": if out.finish_reason == "stop" { "end_turn" } else { "max_tokens" }},
+                        "usage": {"output_tokens": out.completion_tokens, "cache_read_input_tokens": out.cached_prefix_tokens}
+                    });
+                    let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
+                    let _ = tx.send(Ok(Event::default().event("message_stop").data("{\"type\":\"message_stop\"}"))).await;
+                    break;
+                }
+                StreamEvent::Error(e) => {
+                    let err = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": e}});
+                    let _ = tx.send(Ok(Event::default().event("error").data(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+    Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn switch_anthropic_block(
+    kind: &'static str,
+    init_obj: serde_json::Value,
+    bo: &mut Option<(&'static str, usize)>,
+    ni: &mut usize,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+) -> usize {
+    if let Some((cur, idx)) = *bo {
+        if cur == kind {
+            return idx;
+        }
+        let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
+        let _ = tx.send(Ok(Event::default().event("content_block_stop").data(stop.to_string()))).await;
+    }
+    let idx = *ni;
+    *ni += 1;
+    *bo = Some((kind, idx));
+    let start = serde_json::json!({"type": "content_block_start", "index": idx, "content_block": init_obj});
+    let _ = tx.send(Ok(Event::default().event("content_block_start").data(start.to_string()))).await;
+    idx
+}
+
+async fn emit_anthropic_delta(
+    d: &StreamDelta,
+    block_open: &mut Option<(&'static str, usize)>,
+    next_idx: &mut usize,
+    tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>,
+) {
+    match d {
+        StreamDelta::Thinking(s) => {
+            let idx = switch_anthropic_block("thinking", serde_json::json!({"type": "thinking", "thinking": ""}), block_open, next_idx, tx).await;
+            let ev = serde_json::json!({"type": "content_block_delta", "index": idx, "delta": {"type": "thinking_delta", "thinking": s}});
+            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(ev.to_string()))).await;
+        }
+        StreamDelta::Text(s) => {
+            let idx = switch_anthropic_block("text", serde_json::json!({"type": "text", "text": ""}), block_open, next_idx, tx).await;
+            let ev = serde_json::json!({"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": s}});
+            let _ = tx.send(Ok(Event::default().event("content_block_delta").data(ev.to_string()))).await;
+        }
+        StreamDelta::ToolCallStart { id, name } => {
+            let _ = switch_anthropic_block("tool_use", serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": {}}), block_open, next_idx, tx).await;
+        }
+        StreamDelta::ToolCallArgsDelta { partial_json, .. } => {
+            if let Some(("tool_use", idx)) = *block_open {
+                let ev = serde_json::json!({"type": "content_block_delta", "index": idx, "delta": {"type": "input_json_delta", "partial_json": partial_json}});
+                let _ = tx.send(Ok(Event::default().event("content_block_delta").data(ev.to_string()))).await;
+            }
+        }
+        StreamDelta::ToolCallEnd { .. } => {
+            if let Some(("tool_use", idx)) = block_open.take() {
+                let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
+                let _ = tx.send(Ok(Event::default().event("content_block_stop").data(stop.to_string()))).await;
+            }
+        }
+        StreamDelta::Stopped => {}
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminLoadReq {
+    model_path: String,
+    #[serde(default)]
+    model_id: Option<String>,
+    #[serde(default)]
+    use_hip: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct AdminLoadResp {
+    status: &'static str,
+    model_id: String,
+}
+
+async fn handle_admin_load(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminLoadReq>,
+) -> Response {
+    if !st.allow_hotswap {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "hotswap disabled; start with --allow-hotswap"}))).into_response();
+    }
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let path = PathBuf::from(&req.model_path);
+    match st.sched.engine.hot_swap(&path, req.model_id, req.use_hip.unwrap_or(true)) {
+        Ok(id) => Json(AdminLoadResp { status: "ok", model_id: id }).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+pub fn default_kv_policy(strict: bool) -> KvDTypePolicy {
+    if strict {
+        KvDTypePolicy::StrictBF16
+    } else {
+        KvDTypePolicy::AutoQ8Above16K
+    }
+}
+
+fn async_stream_gen<F, Fut>(f: F) -> impl Stream<Item = Result<Event, Infallible>>
+where
+    F: FnOnce(tokio::sync::mpsc::Sender<Result<Event, Infallible>>) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(f(tx));
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+#[derive(Clone)]
+pub struct Qwen4AppState {
+    pub model_id: String,
+    pub tokenizer: Arc<Tokenizer>,
+    pub templates: Arc<ChatTemplateEngine>,
+    pub cohort: Arc<CohortScheduler>,
+    pub api_key: Option<String>,
+    pub max_context: usize,
+    pub gpu_arch: String,
+}
+
+pub fn build_qwen4_router(state: Qwen4AppState) -> Router {
+    Router::new()
+        .route("/health", get(q4_handle_health))
+        .route("/metrics", get(q4_handle_metrics))
+        .route("/v1/models", get(q4_handle_models))
+        .route("/v1/chat/completions", post(q4_handle_openai_chat))
+        .route("/v1/completions", post(q4_handle_openai_completions))
+        .route("/v1/messages", post(q4_handle_anthropic_messages))
+        .route("/v1/messages/count_tokens", post(q4_handle_anthropic_count_tokens))
+        .with_state(state)
+}
+
+async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse {
+    let (gtt_used, gtt_total) = RooflineArbiter::read_gtt_bytes();
+    Json(serde_json::json!({
+        "status": "ok",
+        "model": st.model_id,
+        "architecture": "Qwen4ExpForConditionalGeneration",
+        "context": st.max_context,
+        "gpu": st.gpu_arch,
+        "active_sessions": st.cohort.active_count(),
+        "max_sessions": st.cohort.max_sessions,
+        "gtt_used_mib": gtt_used / (1024 * 1024),
+        "gtt_total_mib": gtt_total / (1024 * 1024),
+    }))
+}
+
+async fn q4_handle_metrics(State(st): State<Qwen4AppState>) -> impl IntoResponse {
+    let (gtt_used, _) = RooflineArbiter::read_gtt_bytes();
+    format!(
+        "# TYPE barekrnl_requests_total counter\nbarekrnl_requests_total {}\n\
+         # TYPE barekrnl_tokens_total counter\nbarekrnl_tokens_total {}\n\
+         # TYPE barekrnl_active_sessions gauge\nbarekrnl_active_sessions {}\n\
+         # TYPE barekrnl_gtt_used_bytes gauge\nbarekrnl_gtt_used_bytes {gtt_used}\n",
+        st.cohort.total_requests(),
+        st.cohort.total_tokens(),
+        st.cohort.active_count()
+    )
+}
+
+async fn q4_handle_models(State(st): State<Qwen4AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [{
+            "id": st.model_id,
+            "object": "model",
+            "owned_by": "barekrnl",
+            "context_length": st.max_context
+        }]
+    }))
+}
+
+async fn q4_handle_openai_chat(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAiChatReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let enable_thinking = resolve_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref(), true);
+    let rendered = match st.templates.render(&req.messages, req.tools.as_deref(), true, enable_thinking) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    let start_in_thinking = prompt_starts_in_thinking(&rendered);
+    let prompt_tokens = st.tokenizer.encode(&rendered, true);
+    let prompt_len = prompt_tokens.len();
+    if prompt_tokens.is_empty() || prompt_len >= st.max_context {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
+    }
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.max_tokens)
+        .unwrap_or(256)
+        .min(st.max_context.saturating_sub(prompt_len).max(1));
+    let mut logit_bias = HashMap::new();
+    if let Some(lb) = &req.logit_bias {
+        for (k, &v) in lb {
+            if let Ok(id) = k.parse::<u32>() {
+                logit_bias.insert(id, v);
+            }
+        }
+    }
+    let stops = parse_stops(&req.stop);
+    let cohort_req = CohortRequest {
+        prompt_tokens,
+        max_tokens,
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            top_p: req.top_p.unwrap_or(1.0),
+            top_k: req.top_k.unwrap_or(0),
+            min_p: req.min_p.unwrap_or(0.0),
+            repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+            frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+            presence_penalty: req.presence_penalty.unwrap_or(0.0),
+            logit_bias,
+            seed: req.seed.unwrap_or(42),
+        },
+        json_schema: extract_json_schema(&req.response_format),
+        stop_sequences: stops.clone(),
+        enable_thinking,
+    };
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let stream_mode = req.stream.unwrap_or(false);
+    let mut c_stream = match st.cohort.submit(cohort_req) {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            return (
+                StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                Json(serde_json::json!({"error": {"message": msg}})),
+            )
+                .into_response();
+        }
+    };
+
+    if !stream_mode {
+        let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<serde_json::Value> = Vec::new();
+        let mut cur_tool: Option<(String, String, String)> = None;
+        let mut done_info = (0usize, 0usize, "stop", 0.0f64, 0.0f64);
+        while let Some(ev) = c_stream.rx.recv().await {
+            match ev {
+                CohortEvent::Delta(bytes) => {
+                    for d in parser.push_bytes(&bytes) {
+                        match d {
+                            StreamDelta::Text(s) => content.push_str(&s),
+                            StreamDelta::Thinking(s) => reasoning.push_str(&s),
+                            StreamDelta::ToolCallStart { id, name } => cur_tool = Some((id, name, String::new())),
+                            StreamDelta::ToolCallArgsDelta { partial_json, .. } => {
+                                if let Some((_, _, ref mut args)) = cur_tool {
+                                    args.push_str(&partial_json);
+                                }
+                            }
+                            StreamDelta::ToolCallEnd { .. } => {
+                                if let Some((id, name, args)) = cur_tool.take() {
+                                    tool_calls.push(serde_json::json!({"id": id, "type": "function", "function": {"name": name, "arguments": args}}));
+                                }
+                            }
+                            StreamDelta::Stopped => {}
+                        }
+                    }
+                }
+                CohortEvent::Done { completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s, .. } => {
+                    for d in parser.finish() {
+                        match d {
+                            StreamDelta::Text(s) => content.push_str(&s),
+                            StreamDelta::Thinking(s) => reasoning.push_str(&s),
+                            _ => {}
+                        }
+                    }
+                    done_info = (completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s);
+                    break;
+                }
+                CohortEvent::Error(e) => {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response();
+                }
+            }
+        }
+        let (comp_len, cached, finish_reason, ttft_ms, dec_tps) = done_info;
+        let final_finish_reason = if !tool_calls.is_empty() && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let mut msg_obj = serde_json::json!({"role": "assistant", "content": content});
+        if !reasoning.is_empty() {
+            msg_obj["reasoning_content"] = serde_json::Value::String(reasoning);
+        }
+        if !tool_calls.is_empty() {
+            msg_obj["tool_calls"] = serde_json::Value::Array(tool_calls);
+        }
+        return Json(serde_json::json!({
+            "id": "chatcmpl-barekrnl-qwen4",
+            "object": "chat.completion",
+            "model": model_name,
+            "choices": [{
+                "index": 0,
+                "message": msg_obj,
+                "finish_reason": final_finish_reason
+            }],
+            "usage": {
+                "prompt_tokens": prompt_len,
+                "completion_tokens": comp_len,
+                "total_tokens": prompt_len + comp_len,
+                "prompt_tokens_details": {"cached_tokens": cached}
+            },
+            "timings": {
+                "ttft_ms": ttft_ms,
+                "decode_tok_s": dec_tps
+            }
+        }))
+        .into_response();
+    }
+
+    let sse = async_stream_gen(move |tx| async move {
+        let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
+        let mut done_info = (0usize, 0usize, "stop");
+        let mut saw_tool_call = false;
+        while let Some(ev) = c_stream.rx.recv().await {
+            match ev {
+                CohortEvent::Delta(bytes) => {
+                    for d in parser.push_bytes(&bytes) {
+                        if matches!(d, StreamDelta::ToolCallStart { .. }) {
+                            saw_tool_call = true;
+                        }
+                        if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
+                            if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+                CohortEvent::Done { completion_tokens, cached_prefix_tokens, finish_reason, .. } => {
+                    for d in parser.finish() {
+                        if matches!(d, StreamDelta::ToolCallStart { .. }) {
+                            saw_tool_call = true;
+                        }
+                        if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
+                            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        }
+                    }
+                    done_info = (completion_tokens, cached_prefix_tokens, finish_reason);
+                    break;
+                }
+                CohortEvent::Error(_) => break,
+            }
+        }
+        let (comp_len, cached, finish_reason) = done_info;
+        let final_finish_reason = if saw_tool_call && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let done_chunk = serde_json::json!({
+            "id": "chatcmpl-barekrnl-qwen4",
+            "object": "chat.completion.chunk",
+            "model": model_name,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish_reason}],
+            "usage": {
+                "prompt_tokens": prompt_len,
+                "completion_tokens": comp_len,
+                "total_tokens": prompt_len + comp_len,
+                "prompt_tokens_details": {"cached_tokens": cached}
+            }
+        });
+        let _ = tx.send(Ok(Event::default().data(done_chunk.to_string()))).await;
+        let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
+    });
+    Sse::new(sse).keep_alive(KeepAlive::default()).into_response()
+}
+
+async fn q4_handle_openai_completions(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OpenAiCompReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let prompt_tokens = st.tokenizer.encode(&req.prompt, true);
+    let prompt_len = prompt_tokens.len();
+    if prompt_tokens.is_empty() || prompt_len >= st.max_context {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
+    }
+    let max_tokens = req.max_tokens.unwrap_or(256).min(st.max_context.saturating_sub(prompt_len).max(1));
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let mut c_stream = match st.cohort.submit(CohortRequest {
+        prompt_tokens,
+        max_tokens,
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            seed: req.seed.unwrap_or(42),
+            ..SamplingParams::default()
+        },
+        json_schema: None,
+        stop_sequences: Vec::new(),
+        enable_thinking: false,
+    }) {
+        Ok(s) => s,
+        Err((c, msg)) => return (StatusCode::from_u16(c).unwrap_or(StatusCode::TOO_MANY_REQUESTS), Json(serde_json::json!({"error": msg}))).into_response(),
+    };
+    let mut bytes_out = Vec::new();
+    let mut info = (0usize, 0usize, "stop", 0.0f64, 0.0f64);
+    while let Some(ev) = c_stream.rx.recv().await {
+        match ev {
+            CohortEvent::Delta(b) => bytes_out.extend_from_slice(&b),
+            CohortEvent::Done { completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s, .. } => {
+                info = (completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s);
+                break;
+            }
+            CohortEvent::Error(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+        }
+    }
+    Json(serde_json::json!({
+        "id": "cmpl-barekrnl-qwen4",
+        "object": "text_completion",
+        "model": model_name,
+        "choices": [{"index": 0, "text": String::from_utf8_lossy(&bytes_out), "finish_reason": info.2}],
+        "usage": {"prompt_tokens": prompt_len, "completion_tokens": info.0, "total_tokens": prompt_len + info.0, "prompt_tokens_details": {"cached_tokens": info.1}},
+        "timings": {"ttft_ms": info.3, "decode_tok_s": info.4}
+    }))
+    .into_response()
+}
+
+async fn q4_handle_anthropic_count_tokens(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AnthropicMsgReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let chat_msgs = convert_anthropic_messages(&req.system, &req.messages);
+    let enable_thinking = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("type"))
+        .and_then(|s| s.as_str())
+        .map(|s| s == "enabled")
+        .unwrap_or(false);
+    let rendered = match st.templates.render(&chat_msgs, req.tools.as_deref(), true, enable_thinking) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    let toks = st.tokenizer.encode(&rendered, true);
+    Json(serde_json::json!({"input_tokens": toks.len()})).into_response()
+}
+
+async fn q4_handle_anthropic_messages(
+    State(st): State<Qwen4AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AnthropicMsgReq>,
+) -> Response {
+    if let Err(e) = check_auth(&headers, &st.api_key) {
+        return e.into_response();
+    }
+    let enable_thinking = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("type"))
+        .and_then(|s| s.as_str())
+        .map(|s| s == "enabled")
+        .unwrap_or(false);
+    let chat_msgs = convert_anthropic_messages(&req.system, &req.messages);
+    let rendered = match st.templates.render(&chat_msgs, req.tools.as_deref(), true, enable_thinking) {
+        Ok(t) => t,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    };
+    let start_in_thinking = prompt_starts_in_thinking(&rendered);
+    let prompt_tokens = st.tokenizer.encode(&rendered, true);
+    let prompt_len = prompt_tokens.len();
+    if prompt_tokens.is_empty() || prompt_len >= st.max_context {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
+    }
+    let max_tokens = req.max_tokens.min(st.max_context.saturating_sub(prompt_len).max(1));
+    let stops = req.stop_sequences.clone().unwrap_or_default();
+    let model_name = req.model.unwrap_or_else(|| st.model_id.clone());
+    let mut c_stream = match st.cohort.submit(CohortRequest {
+        prompt_tokens,
+        max_tokens,
+        sampling: SamplingParams {
+            temperature: req.temperature.unwrap_or(0.0),
+            top_p: req.top_p.unwrap_or(1.0),
+            top_k: req.top_k.unwrap_or(0),
+            ..SamplingParams::default()
+        },
+        json_schema: None,
+        stop_sequences: stops.clone(),
+        enable_thinking,
+    }) {
+        Ok(s) => s,
+        Err((c, msg)) => {
+            return (
+                StatusCode::from_u16(c).unwrap_or(StatusCode::TOO_MANY_REQUESTS),
+                Json(serde_json::json!({"error": {"type": "overloaded_error", "message": msg}})),
+            )
+                .into_response();
+        }
+    };
+
+    if !req.stream.unwrap_or(false) {
+        let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
+        let mut blocks = Vec::new();
+        let mut thinking_buf = String::new();
+        let mut text_buf = String::new();
+        let mut tool_uses: Vec<serde_json::Value> = Vec::new();
+        let mut cur_tool: Option<(String, String, String)> = None;
+        let mut done_info = (prompt_len, 0usize, 0usize, "end_turn");
+        while let Some(ev) = c_stream.rx.recv().await {
+            match ev {
+                CohortEvent::Delta(bytes) => {
+                    for d in parser.push_bytes(&bytes) {
+                        match d {
+                            StreamDelta::Thinking(s) => thinking_buf.push_str(&s),
+                            StreamDelta::Text(s) => text_buf.push_str(&s),
+                            StreamDelta::ToolCallStart { id, name } => cur_tool = Some((id, name, String::new())),
+                            StreamDelta::ToolCallArgsDelta { partial_json, .. } => {
+                                if let Some((_, _, ref mut args)) = cur_tool {
+                                    args.push_str(&partial_json);
+                                }
+                            }
+                            StreamDelta::ToolCallEnd { .. } => {
+                                if let Some((id, name, args)) = cur_tool.take() {
+                                    let input = serde_json::from_str::<serde_json::Value>(&args)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                    tool_uses.push(serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                                }
+                            }
+                            StreamDelta::Stopped => {}
+                        }
+                    }
+                }
+                CohortEvent::Done { prompt_tokens, completion_tokens, cached_prefix_tokens, finish_reason, .. } => {
+                    for d in parser.finish() {
+                        match d {
+                            StreamDelta::Thinking(s) => thinking_buf.push_str(&s),
+                            StreamDelta::Text(s) => text_buf.push_str(&s),
+                            StreamDelta::ToolCallStart { id, name } => cur_tool = Some((id, name, String::new())),
+                            StreamDelta::ToolCallArgsDelta { partial_json, .. } => {
+                                if let Some((_, _, ref mut args)) = cur_tool {
+                                    args.push_str(&partial_json);
+                                }
+                            }
+                            StreamDelta::ToolCallEnd { .. } => {
+                                if let Some((id, name, args)) = cur_tool.take() {
+                                    let input = serde_json::from_str::<serde_json::Value>(&args)
+                                        .unwrap_or_else(|_| serde_json::json!({}));
+                                    tool_uses.push(serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                                }
+                            }
+                            StreamDelta::Stopped => {}
+                        }
+                    }
+                    let sr = if finish_reason == "stop" { "end_turn" } else { "max_tokens" };
+                    done_info = (prompt_tokens, completion_tokens, cached_prefix_tokens, sr);
+                    break;
+                }
+                CohortEvent::Error(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e}))).into_response(),
+            }
+        }
+        if !thinking_buf.is_empty() {
+            blocks.push(serde_json::json!({"type": "thinking", "thinking": thinking_buf}));
+        }
+        if !text_buf.is_empty() || tool_uses.is_empty() {
+            blocks.push(serde_json::json!({"type": "text", "text": text_buf}));
+        }
+        blocks.extend(tool_uses.iter().cloned());
+        let final_stop_reason = if !tool_uses.is_empty() && done_info.3 == "end_turn" {
+            "tool_use"
+        } else {
+            done_info.3
+        };
+        return Json(serde_json::json!({
+            "id": "msg_barekrnl_qwen4",
+            "type": "message",
+            "role": "assistant",
+            "model": model_name,
+            "content": blocks,
+            "stop_reason": final_stop_reason,
+            "usage": {
+                "input_tokens": done_info.0,
+                "output_tokens": done_info.1,
+                "cache_read_input_tokens": done_info.2
+            }
+        }))
+        .into_response();
+    }
+
+    let sse_stream = async_stream_gen(move |tx| async move {
+        let start = serde_json::json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_barekrnl_qwen4",
+                "type": "message",
+                "role": "assistant",
+                "model": model_name,
+                "content": [],
+                "stop_reason": null,
+                "usage": {"input_tokens": prompt_len, "output_tokens": 0, "cache_read_input_tokens": 0}
+            }
+        });
+        let _ = tx.send(Ok(Event::default().event("message_start").data(start.to_string()))).await;
+        let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
+        let mut block_open: Option<(&'static str, usize)> = None;
+        let mut next_idx = 0usize;
+        let mut saw_tool_call = false;
+        while let Some(ev) = c_stream.rx.recv().await {
+            match ev {
+                CohortEvent::Delta(bytes) => {
+                    for d in parser.push_bytes(&bytes) {
+                        if matches!(d, StreamDelta::ToolCallStart { .. }) {
+                            saw_tool_call = true;
+                        }
+                        emit_anthropic_delta(&d, &mut block_open, &mut next_idx, &tx).await;
+                    }
+                }
+                CohortEvent::Done { completion_tokens, cached_prefix_tokens, finish_reason, .. } => {
+                    for d in parser.finish() {
+                        if matches!(d, StreamDelta::ToolCallStart { .. }) {
+                            saw_tool_call = true;
+                        }
+                        emit_anthropic_delta(&d, &mut block_open, &mut next_idx, &tx).await;
+                    }
+                    if let Some((_, idx)) = block_open.take() {
+                        let stop = serde_json::json!({"type": "content_block_stop", "index": idx});
+                        let _ = tx.send(Ok(Event::default().event("content_block_stop").data(stop.to_string()))).await;
+                    }
+                    let sr = if finish_reason == "stop" {
+                        if saw_tool_call { "tool_use" } else { "end_turn" }
+                    } else {
+                        "max_tokens"
+                    };
+                    let md = serde_json::json!({
+                        "type": "message_delta",
+                        "delta": {"stop_reason": sr},
+                        "usage": {"output_tokens": completion_tokens, "cache_read_input_tokens": cached_prefix_tokens}
+                    });
+                    let _ = tx.send(Ok(Event::default().event("message_delta").data(md.to_string()))).await;
+                    let _ = tx.send(Ok(Event::default().event("message_stop").data("{\"type\":\"message_stop\"}"))).await;
+                    break;
+                }
+                CohortEvent::Error(e) => {
+                    let err = serde_json::json!({"type": "error", "error": {"type": "api_error", "message": e}});
+                    let _ = tx.send(Ok(Event::default().event("error").data(err.to_string()))).await;
+                    break;
+                }
+            }
+        }
+    });
+    Sse::new(sse_stream).keep_alive(KeepAlive::default()).into_response()
+}

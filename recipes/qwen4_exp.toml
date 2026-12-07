@@ -1,0 +1,10 @@
+[model]
+family = "qwen4_exp"
+match_architectures = ["Qwen4ExpForConditionalGeneration", "Qwen4ExpTextForCausalLM"]
+norm = { kind = "rms_norm", fp32_accum = true }
+rope = { kind = "neox", partial_rotary_from_config = true, fp32_trig = true }
+host_tables = ["ngram_embedding"]
+
+[layers]
+pattern = ["gdn", "gdn", "gdn", "full_gqa"]
+ffn = { kind = "moe_swiglu", shared_expert = true, top_k_from_config = true }

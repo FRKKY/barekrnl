@@ -1,0 +1,8 @@
+[drafter]
+kind = "eagle3"
+tap_layers = [2, -2, -1]
+feature_fusion = "concat_linear_rms"
+tree_attention = true
+dynamic_tree = true
+default_tree_nodes = 16
+preferred_device = "gpu_wave32"

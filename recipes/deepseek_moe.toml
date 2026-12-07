@@ -1,0 +1,9 @@
+[model]
+family = "deepseek_moe"
+match_architectures = ["DeepseekV2ForCausalLM", "DeepseekV3ForCausalLM"]
+norm = { kind = "rms_norm", fp32_accum = true }
+rope = { kind = "interleaved", fp32_trig = true }
+
+[layers]
+pattern = ["mla"]
+ffn = { kind = "moe_swiglu", router = "sigmoid", shared_expert = true, correction_bias = true }

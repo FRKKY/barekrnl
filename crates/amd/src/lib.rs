@@ -1,0 +1,25 @@
+#![allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+
+pub mod causal_loader;
+pub mod gpu_runner;
+pub mod hip_ffi;
+pub mod hip_graph;
+pub mod isa;
+pub mod power;
+pub mod quant_backend;
+pub mod qwen4_model;
+pub mod roofline;
+pub mod xdna;
+
+pub use gpu_runner::{
+    Exl3GemvItem, Exl3LinJob, Exl3RepackJob, HipDevBuf, HipRuntime, MoeBatchJobMeta, SgExpertBases,
+    SgLinJob,
+};
+pub use isa::{AmdIsaFamily, IsaCapabilities};
+pub use power::GpuPptSteerer;
+pub use quant_backend::{
+    DenseLinearWeight, Exl3Backend, Exl3LinearWeight, GgufBackend, GroupedMoEWeight, QuantBackend,
+    SafeTensorsBackend, TileDenseWeight, TileGroupedMoEWeight,
+};
+pub use roofline::RooflineArbiter;
+pub use xdna::{XdnaDevice, XdnaProbeReport, probe_xdna};

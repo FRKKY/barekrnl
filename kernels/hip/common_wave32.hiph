@@ -1,0 +1,166 @@
+#pragma once
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <stdint.h>
+
+typedef unsigned int u32x4 __attribute__((ext_vector_type(4)));
+typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
+typedef short bf16x16 __attribute__((ext_vector_type(16)));
+typedef float f32x8 __attribute__((ext_vector_type(8)));
+
+// 16-byte non-temporal streaming load (preserves 32 MB MALL cache on gfx1151 for KV/activations).
+__device__ __forceinline__ uint4 load_nt_u32x4(const void* ptr) {
+#if defined(__AMDGCN__)
+    const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
+    return make_uint4(v.x, v.y, v.z, v.w);
+#else
+    return *reinterpret_cast<const uint4*>(ptr);
+#endif
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t u) {
+    return __uint_as_float(static_cast<uint32_t>(u) << 16);
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
+    uint32_t u = __float_as_uint(v);
+    uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
+    return static_cast<uint16_t>((u + rounding) >> 16);
+}
+
+__device__ __forceinline__ float f16_bits_to_f32(uint16_t u) {
+    __half h;
+    *reinterpret_cast<uint16_t*>(&h) = u;
+    return __half2float(h);
+}
+
+__device__ __forceinline__ float fp8_e4m3fn_to_f32(uint8_t b) {
+    uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    uint32_t exp = (b >> 3) & 0x0Fu;
+    uint32_t mant = b & 0x07u;
+    if (exp == 0u) {
+        float v = static_cast<float>(mant) * (1.0f / 512.0f);
+        return sign ? -v : v;
+    }
+    uint32_t f_bits = sign | ((exp - 7u + 127u) << 23) | (mant << 20);
+    return __uint_as_float(f_bits);
+}
+
+__device__ __forceinline__ float fp8_e4m3fnuz_to_f32(uint8_t b) {
+    if ((b & 0x7Fu) == 0u) return 0.0f;
+    uint32_t sign = static_cast<uint32_t>(b & 0x80u) << 24;
+    uint32_t exp = (b >> 3) & 0x0Fu;
+    uint32_t mant = b & 0x07u;
+    if (exp == 0u) {
+        float v = static_cast<float>(mant) * (1.0f / 1024.0f);
+        return sign ? -v : v;
+    }
+    uint32_t f_bits = sign | ((exp - 8u + 127u) << 23) | (mant << 20);
+    return __uint_as_float(f_bits);
+}
+
+__device__ __forceinline__ float mxfp4_nibble_to_f32(uint8_t nib) {
+    static constexpr float LUT[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return LUT[nib & 0x0Fu];
+}
+
+__device__ __forceinline__ float wave_sum_f32(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor(v, offset, 32);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float dpp_xor1_f32(float x) {
+#if defined(__AMDGCN__)
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0xB1, 0xF, 0xF, true));
+#else
+    return __shfl_xor(x, 1, 32);
+#endif
+}
+
+__device__ __forceinline__ float dpp_xor2_f32(float x) {
+#if defined(__AMDGCN__)
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), 0x4E, 0xF, 0xF, true));
+#else
+    return __shfl_xor(x, 2, 32);
+#endif
+}
+
+template <int NT>
+__device__ __forceinline__ float block_sum_f32(float v, float* shared_red) {
+    v = wave_sum_f32(v);
+    const int wave_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    __syncthreads();
+    if (lane == 0) shared_red[wave_id] = v;
+    __syncthreads();
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (NT / 32); ++i) {
+        total += shared_red[i];
+    }
+    return total;
+}
+
+// Fast Wave32 DPP Sylvester Hadamard transform (WHT-128, 4 values/lane)
+__device__ __forceinline__ void wht128_wave32(float v[4]) {
+    const int lane = threadIdx.x & 31;
+    float a0 = v[0] + v[1], a1 = v[0] - v[1];
+    float a2 = v[2] + v[3], a3 = v[2] - v[3];
+    v[0] = a0 + a2;
+    v[1] = a1 + a3;
+    v[2] = a0 - a2;
+    v[3] = a1 - a3;
+#pragma unroll
+    for (int m = 1; m < 32; m <<= 1) {
+        const float s = (lane & m) ? -1.0f : 1.0f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float o = __shfl_xor(v[i], m, 32);
+            v[i] = __builtin_fmaf(s, v[i], o);
+        }
+    }
+}
+
+// Vectorized 2x ds_load_b128 LDS load of 16 contiguous __half values (row_k0 must be 16B-aligned).
+__device__ __forceinline__ f16x16 load_f16x16_lds(const uint16_t* row_k0) {
+    const uint4 v0 = *reinterpret_cast<const uint4*>(row_k0);
+    const uint4 v1 = *reinterpret_cast<const uint4*>(row_k0 + 8);
+    f16x16 out;
+    const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint16_t lo = static_cast<uint16_t>(w[i] & 0xFFFFu);
+        const uint16_t hi = static_cast<uint16_t>(w[i] >> 16);
+        out[2 * i + 0] = *reinterpret_cast<const _Float16*>(&lo);
+        out[2 * i + 1] = *reinterpret_cast<const _Float16*>(&hi);
+    }
+    return out;
+}
+
+// L1-preserving LDS publish barrier (does not invalidate L0/L1 global read-only caches).
+__device__ __forceinline__ void lds_sync() {
+#if defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+    __syncthreads();
+#endif
+}
+
+// Intra-wavefront LDS visibility barrier (zero workgroup stalls when waves use disjoint LDS windows).
+__device__ __forceinline__ void wave_sync() {
+#if defined(__AMDGCN__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#else
+    __syncwarp();
+#endif
+}

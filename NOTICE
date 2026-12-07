@@ -1,0 +1,19 @@
+barekrnl
+Copyright (c) 2026 Contributors
+Licensed under the Apache License, Version 2.0.
+
+This project incorporates and adapts permissive open-source engineering patterns and kernels:
+
+1. jaedync/crucible-strix-halo (Apache-2.0)
+   - gfx1151 Wave32 non-temporal vector load idioms, DPP WHT-128 Hadamard transform,
+     WMMA hi/lo residual contraction pattern, and Gated DeltaNet verify-rollback structure.
+2. ggml-org/llama.cpp (MIT)
+   - GGUF binary container & K-quant / IQ-quant / MXFP4 superblock math,
+     Wave32 MMVQ dequant-GEMV and FlashAttention split-KV tiling patterns.
+3. z-lab/dflash (MIT) & lmsys/sglang (Apache-2.0)
+   - DFlash / DFlash2 block-diffusion KV-injection, grouped dynamic conv,
+     low-rank candidate selector, and per-batch EMA adaptive speculative control.
+4. guidance-ai/llguidance (MIT), mitsuhiko/minijinja (Apache-2.0),
+   EricLBuehler/mistral.rs (MIT), antonellof/frink (Apache-2.0), Xilinx/mlir-aie (Apache-2.0 WITH LLVM-exception).
+
+No copyleft (GPL/AGPL) userspace code or proprietary binary blobs are linked or redistributed.

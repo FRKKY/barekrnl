@@ -1,0 +1,35 @@
+[package]
+name = "barekrnl-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "barekrnl"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "barekrnl"
+path = "src/main.rs"
+
+[features]
+default = ["serve", "xdna", "exl3", "hipblaslt-opt"]
+serve = ["dep:axum", "dep:bytes", "dep:tokio", "dep:tokio-stream"]
+xdna = ["barekrnl-amd/xdna"]
+exl3 = ["barekrnl-core/exl3"]
+hipblaslt-opt = ["barekrnl-amd/hipblaslt-opt"]
+
+[dependencies]
+barekrnl-amd.workspace = true
+barekrnl-core.workspace = true
+barekrnl-decode.workspace = true
+axum = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+clap.workspace = true
+half.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }

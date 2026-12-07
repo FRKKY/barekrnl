@@ -1,0 +1,67 @@
+#pragma once
+#include "common_wave32.hiph"
+
+// GFX11 (RDNA 3 / 3.5) raw buffer cache-bypass policy flags:
+// bit 0 (1) = GLC, bit 1 (2) = SLC, bit 2 (4) = DLC -> 6 (SLC|DLC) bypasses L2 + 32 MiB MALL (`slc dlc`).
+static constexpr int kNtBufPolicy = 6;
+
+enum class TileFormat : uint32_t {
+    Exl3Trellis = 5,
+    Nvfp4E2m1 = 7,
+    Nvfp4PlaneH = 8,
+    Fp8E4M3 = 6,
+    Q8_64 = 3,
+    F16 = 1,
+};
+
+__device__ __forceinline__ uint4 exl3_rsrc_load_nt_b128(__amdgpu_buffer_rsrc_t rsrc, uint32_t voff, uint32_t soff) {
+#if defined(__AMDGCN__)
+    const u32x4 raw = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, soff, kNtBufPolicy);
+    return make_uint4(raw.x, raw.y, raw.z, raw.w);
+#else
+    return make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t exl3_rsrc_load_nt_b32(__amdgpu_buffer_rsrc_t rsrc, uint32_t voff, uint32_t soff) {
+#if defined(__AMDGCN__)
+    return __builtin_amdgcn_raw_buffer_load_b32(rsrc, voff, soff, kNtBufPolicy);
+#else
+    return 0u;
+#endif
+}
+
+// Templated format decoder tile for unified ModelGraph kernels (zero MALL eviction during decode).
+template <TileFormat Fmt>
+struct DequantTile;
+
+template <>
+struct DequantTile<TileFormat::F16> {
+    static __device__ __forceinline__ __half2 unpack2(uint32_t packed_u32) {
+        return *reinterpret_cast<const __half2*>(&packed_u32);
+    }
+};
+
+template <>
+struct DequantTile<TileFormat::Fp8E4M3> {
+    static __device__ __forceinline__ float decode(uint8_t b) {
+        return fp8_e4m3fn_to_f32(b);
+    }
+};
+
+template <>
+struct DequantTile<TileFormat::Nvfp4E2m1> {
+    // Packed 8 FP4 E2M1 nibbles per uint32 + shared E4M3FN block scale.
+    static __device__ __forceinline__ float decode_nibble(uint8_t nib, float blk_scale) {
+        return mxfp4_nibble_to_f32(nib) * blk_scale;
+    }
+};
+
+template <>
+struct DequantTile<TileFormat::Nvfp4PlaneH> {
+    // 2-bit Plane H adaptive decode (sign + top magnitude bit: {0, 1.5, -0, -1.5} or {0.25, 2.0}).
+    static __device__ __forceinline__ float decode_2bit(uint8_t c2, float blk_scale) {
+        static constexpr float kPlaneHLut[4] = {0.25f, 2.5f, -0.25f, -2.5f};
+        return kPlaneHLut[c2 & 3u] * blk_scale;
+    }
+};

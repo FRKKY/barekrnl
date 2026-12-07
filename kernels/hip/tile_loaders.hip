@@ -1,0 +1,331 @@
+#include "dequant_tile.hiph"
+
+// Quant-agnostic Wave32 TileLoader<Fmt> templates (zero MALL thrashing, 0 B spill).
+// Supports: GGUF (Q8_0, Q4_K, Q6_K), SafeTensors (F16, BF16, FP8_E4M3FN, FP8_E4M3FNUZ).
+
+struct __attribute__((packed)) BlockQ8_0 {
+    uint16_t d;
+    int8_t qs[32];
+};
+
+struct __attribute__((packed)) BlockQ4_K {
+    uint16_t d;
+    uint16_t dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+
+struct __attribute__((packed)) BlockQ6_K {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t sc[16];
+    uint16_t d;
+};
+
+__device__ __forceinline__ void gguf_scale_min_k4(int j, const uint8_t* scales, float& sc, float& mn) {
+    uint8_t s_u, m_u;
+    if (j < 4) {
+        s_u = scales[j] & 63u;
+        m_u = scales[j + 4] & 63u;
+    } else {
+        s_u = (scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4);
+        m_u = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+    }
+    sc = static_cast<float>(s_u);
+    mn = static_cast<float>(m_u);
+}
+
+enum class TileWeightFmt : int {
+    Q8_0 = 0,
+    Q4_K = 1,
+    Q6_K = 2,
+    F16 = 3,
+    BF16 = 4,
+    FP8E4M3FN = 5,
+    FP8E4M3FNUZ = 6,
+};
+
+template <TileWeightFmt Fmt, int MaxM>
+__device__ __forceinline__ void tile_row_dot_m(
+    const uint8_t* __restrict__ row_ptr,
+    const float* __restrict__ x_m,
+    int in_dim,
+    int M,
+    int lane,
+    float (&acc)[MaxM]
+) {
+    if constexpr (Fmt == TileWeightFmt::Q8_0) {
+        const int nb = in_dim >> 5;
+        const BlockQ8_0* __restrict__ blks = reinterpret_cast<const BlockQ8_0*>(row_ptr);
+        for (int b = 0; b < nb; ++b) {
+            const float w = static_cast<float>(blks[b].qs[lane]) * f16_bits_to_f32(blks[b].d);
+            const int k = (b << 5) + lane;
+#pragma unroll
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) acc[m] = __builtin_fmaf(w, x_m[static_cast<size_t>(m) * in_dim + k], acc[m]);
+            }
+        }
+    } else if constexpr (Fmt == TileWeightFmt::Q4_K) {
+        const int nb = in_dim >> 8;
+        const BlockQ4_K* __restrict__ blks = reinterpret_cast<const BlockQ4_K*>(row_ptr);
+        for (int b = 0; b < nb; ++b) {
+            const BlockQ4_K& blk = blks[b];
+            const float d = f16_bits_to_f32(blk.d);
+            const float dmin = f16_bits_to_f32(blk.dmin);
+            int is = 0;
+#pragma unroll
+            for (int j = 0; j < 256; j += 64) {
+                float sc1, mn1, sc2, mn2;
+                gguf_scale_min_k4(is, blk.scales, sc1, mn1);
+                gguf_scale_min_k4(is + 1, blk.scales, sc2, mn2);
+                const float d1 = d * sc1, dm1 = dmin * mn1;
+                const float d2 = d * sc2, dm2 = dmin * mn2;
+                const uint8_t q = blk.qs[(j >> 1) + lane];
+                const float w0 = __builtin_fmaf(d1, static_cast<float>(q & 0x0Fu), -dm1);
+                const float w1 = __builtin_fmaf(d2, static_cast<float>(q >> 4), -dm2);
+                const int k0 = (b << 8) + j + lane;
+                const int k1 = k0 + 32;
+#pragma unroll
+                for (int m = 0; m < MaxM; ++m) {
+                    if (m < M) {
+                        const float* xm = x_m + static_cast<size_t>(m) * in_dim;
+                        acc[m] = __builtin_fmaf(w0, xm[k0], acc[m]);
+                        acc[m] = __builtin_fmaf(w1, xm[k1], acc[m]);
+                    }
+                }
+                is += 2;
+            }
+        }
+    } else if constexpr (Fmt == TileWeightFmt::Q6_K) {
+        const int nb = in_dim >> 8;
+        const BlockQ6_K* __restrict__ blks = reinterpret_cast<const BlockQ6_K*>(row_ptr);
+        for (int b = 0; b < nb; ++b) {
+            const BlockQ6_K& blk = blks[b];
+            const float d = f16_bits_to_f32(blk.d);
+            const int is = lane >> 4;
+#pragma unroll
+            for (int n128 = 0; n128 < 2; ++n128) {
+                const uint8_t* qlp = blk.ql + n128 * 64;
+                const uint8_t* qhp = blk.qh + n128 * 32;
+                const int8_t* scp = blk.sc + n128 * 8;
+                const uint8_t qlo0 = qlp[lane];
+                const uint8_t qlo1 = qlp[lane + 32];
+                const uint8_t qh = qhp[lane];
+                const int i1 = static_cast<int>((qlo0 & 0x0Fu) | ((qh & 3u) << 4)) - 32;
+                const int i2 = static_cast<int>((qlo1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32;
+                const int i3 = static_cast<int>((qlo0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32;
+                const int i4 = static_cast<int>((qlo1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32;
+                const float w1 = d * static_cast<float>(scp[is + 0]) * static_cast<float>(i1);
+                const float w2 = d * static_cast<float>(scp[is + 2]) * static_cast<float>(i2);
+                const float w3 = d * static_cast<float>(scp[is + 4]) * static_cast<float>(i3);
+                const float w4 = d * static_cast<float>(scp[is + 6]) * static_cast<float>(i4);
+                const int base_k = (b << 8) + n128 * 128 + lane;
+#pragma unroll
+                for (int m = 0; m < MaxM; ++m) {
+                    if (m < M) {
+                        const float* xm = x_m + static_cast<size_t>(m) * in_dim;
+                        acc[m] = __builtin_fmaf(w1, xm[base_k + 0], acc[m]);
+                        acc[m] = __builtin_fmaf(w2, xm[base_k + 32], acc[m]);
+                        acc[m] = __builtin_fmaf(w3, xm[base_k + 64], acc[m]);
+                        acc[m] = __builtin_fmaf(w4, xm[base_k + 96], acc[m]);
+                    }
+                }
+            }
+        }
+    } else if constexpr (Fmt == TileWeightFmt::F16 || Fmt == TileWeightFmt::BF16) {
+        const uint16_t* __restrict__ w16 = reinterpret_cast<const uint16_t*>(row_ptr);
+        for (int k = lane * 8; k + 7 < in_dim; k += 256) {
+            const uint4 raw = load_nt_u32x4(w16 + k);
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+            float wv[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint16_t lo = static_cast<uint16_t>(words[i] & 0xFFFFu);
+                const uint16_t hi = static_cast<uint16_t>(words[i] >> 16);
+                if constexpr (Fmt == TileWeightFmt::F16) {
+                    wv[2 * i + 0] = f16_bits_to_f32(lo);
+                    wv[2 * i + 1] = f16_bits_to_f32(hi);
+                } else {
+                    wv[2 * i + 0] = bf16_to_f32(lo);
+                    wv[2 * i + 1] = bf16_to_f32(hi);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) {
+                    const float4 x0 = *reinterpret_cast<const float4*>(x_m + static_cast<size_t>(m) * in_dim + k);
+                    const float4 x1 = *reinterpret_cast<const float4*>(x_m + static_cast<size_t>(m) * in_dim + k + 4);
+                    acc[m] = __builtin_fmaf(wv[0], x0.x, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[1], x0.y, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[2], x0.z, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[3], x0.w, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[4], x1.x, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[5], x1.y, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[6], x1.z, acc[m]);
+                    acc[m] = __builtin_fmaf(wv[7], x1.w, acc[m]);
+                }
+            }
+        }
+        const int tail0 = (in_dim & ~255) + lane;
+        for (int k = tail0; k < in_dim; k += 32) {
+            const float w = (Fmt == TileWeightFmt::F16) ? f16_bits_to_f32(w16[k]) : bf16_to_f32(w16[k]);
+#pragma unroll
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) acc[m] = __builtin_fmaf(w, x_m[static_cast<size_t>(m) * in_dim + k], acc[m]);
+            }
+        }
+    } else {
+        for (int k = lane * 16; k + 15 < in_dim; k += 512) {
+            const uint4 raw = load_nt_u32x4(row_ptr + k);
+            const uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
+            float wv[16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t u = words[i];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint8_t byte = static_cast<uint8_t>((u >> (8 * b)) & 0xFFu);
+                    wv[i * 4 + b] = (Fmt == TileWeightFmt::FP8E4M3FN)
+                        ? fp8_e4m3fn_to_f32(byte)
+                        : fp8_e4m3fnuz_to_f32(byte);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) {
+                    const float* xm = x_m + static_cast<size_t>(m) * in_dim + k;
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        const float4 xv = *reinterpret_cast<const float4*>(xm + g * 4);
+                        acc[m] = __builtin_fmaf(wv[g * 4 + 0], xv.x, acc[m]);
+                        acc[m] = __builtin_fmaf(wv[g * 4 + 1], xv.y, acc[m]);
+                        acc[m] = __builtin_fmaf(wv[g * 4 + 2], xv.z, acc[m]);
+                        acc[m] = __builtin_fmaf(wv[g * 4 + 3], xv.w, acc[m]);
+                    }
+                }
+            }
+        }
+        const int tail0 = (in_dim & ~511) + lane;
+        for (int k = tail0; k < in_dim; k += 32) {
+            const float w = (Fmt == TileWeightFmt::FP8E4M3FN)
+                ? fp8_e4m3fn_to_f32(row_ptr[k])
+                : fp8_e4m3fnuz_to_f32(row_ptr[k]);
+#pragma unroll
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) acc[m] = __builtin_fmaf(w, x_m[static_cast<size_t>(m) * in_dim + k], acc[m]);
+            }
+        }
+    }
+}
+
+template <TileWeightFmt Fmt, int MaxM>
+__device__ __forceinline__ void tile_gemm_m_core(
+    const uint8_t* __restrict__ w_bytes,
+    const float* __restrict__ x_m,
+    float* __restrict__ y_m,
+    int out_dim,
+    int in_dim,
+    int row_stride_bytes,
+    int M
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wave;
+    if (row >= out_dim) return;
+
+    float acc[MaxM] = {};
+    const uint8_t* row_ptr = w_bytes + static_cast<size_t>(row) * row_stride_bytes;
+    tile_row_dot_m<Fmt, MaxM>(row_ptr, x_m, in_dim, M, lane, acc);
+
+#pragma unroll
+    for (int m = 0; m < MaxM; ++m) {
+        if (m < M) {
+            const float sum = wave_sum_f32(acc[m]);
+            if (lane == 0) y_m[static_cast<size_t>(m) * out_dim + row] = sum;
+        }
+    }
+}
+
+#define DEFINE_TILE_GEMM_KERNEL(NAME, FMT, MAXM) \
+extern "C" __global__ __launch_bounds__(256) \
+void NAME( \
+    const uint8_t* __restrict__ w_bytes, \
+    const float* __restrict__ x_m, \
+    float* __restrict__ y_m, \
+    int out_dim, \
+    int in_dim, \
+    int row_stride_bytes, \
+    int M \
+) { \
+    tile_gemm_m_core<FMT, MAXM>(w_bytes, x_m, y_m, out_dim, in_dim, row_stride_bytes, M); \
+}
+
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_q8_0_f32, TileWeightFmt::Q8_0, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_q4_k_f32, TileWeightFmt::Q4_K, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_q6_k_f32, TileWeightFmt::Q6_K, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_f16_f32, TileWeightFmt::F16, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_bf16_f32, TileWeightFmt::BF16, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_fp8_fn_f32, TileWeightFmt::FP8E4M3FN, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_fp8_fnuz_f32, TileWeightFmt::FP8E4M3FNUZ, 8)
+
+template <TileWeightFmt Fmt>
+__device__ __forceinline__ void tile_moe_grouped_core(
+    const uint64_t* __restrict__ expert_ptrs,
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ expert_weights,
+    const int* __restrict__ tok_ids,
+    const float* __restrict__ x_m,
+    float* __restrict__ y_out_m,
+    int out_dim,
+    int in_dim,
+    int row_stride_bytes,
+    int n_pairs
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + wave;
+    const int pair = static_cast<int>(blockIdx.y);
+    if (row >= out_dim || pair >= n_pairs) return;
+
+    const int ex = expert_ids[pair];
+    if (ex < 0) return;
+    const int tok = tok_ids[pair];
+    const float wt = expert_weights[pair];
+    const uint8_t* w_base = reinterpret_cast<const uint8_t*>(expert_ptrs[ex]);
+    const uint8_t* row_ptr = w_base + static_cast<size_t>(row) * row_stride_bytes;
+    const float* x_tok = x_m + static_cast<size_t>(tok) * in_dim;
+
+    float acc[1] = {0.0f};
+    tile_row_dot_m<Fmt, 1>(row_ptr, x_tok, in_dim, 1, lane, acc);
+    const float sum = wave_sum_f32(acc[0]);
+    if (lane == 0) {
+        atomicAdd(&y_out_m[static_cast<size_t>(tok) * out_dim + row], sum * wt);
+    }
+}
+
+#define DEFINE_TILE_MOE_KERNEL(NAME, FMT) \
+extern "C" __global__ __launch_bounds__(256) \
+void NAME( \
+    const uint64_t* __restrict__ expert_ptrs, \
+    const int* __restrict__ expert_ids, \
+    const float* __restrict__ expert_weights, \
+    const int* __restrict__ tok_ids, \
+    const float* __restrict__ x_m, \
+    float* __restrict__ y_out_m, \
+    int out_dim, \
+    int in_dim, \
+    int row_stride_bytes, \
+    int n_pairs \
+) { \
+    tile_moe_grouped_core<FMT>(expert_ptrs, expert_ids, expert_weights, tok_ids, x_m, y_out_m, out_dim, in_dim, row_stride_bytes, n_pairs); \
+}
+
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_q8_0_f32, TileWeightFmt::Q8_0)
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_q4_k_f32, TileWeightFmt::Q4_K)
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_q6_k_f32, TileWeightFmt::Q6_K)
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_f16_f32, TileWeightFmt::F16)
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_bf16_f32, TileWeightFmt::BF16)
+DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_fp8_fn_f32, TileWeightFmt::FP8E4M3FN)
+

@@ -1,0 +1,9 @@
+[drafter]
+kind = "dflash2"
+tap_layers = [1, 9, 17, 25, 33]
+kv_injection = true
+grouped_dynamic_conv = true
+low_rank_selector = true
+causal = false
+default_block_len = 12
+preferred_device = "gpu_wave32"
