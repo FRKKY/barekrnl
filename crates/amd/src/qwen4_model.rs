@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::raw::c_void;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -308,7 +308,7 @@ pub struct Qwen4GpuModel {
     pub embed_tokens_bf16: Arc<HipDevBuf>,
     pub final_hc: GpuHcMixer,
     pub lm_head: GpuExl3Weight,
-    pub ple_table: Option<PleNgramTable>,
+    ple_table: RwLock<Option<Arc<PleNgramTable>>>,
     pub ple_weights: Option<GpuPleWeights>,
     pub layers: Vec<Qwen4Layer>,
     pub mtp: Option<Qwen4MtpWeights>,
@@ -333,6 +333,16 @@ impl Drop for Qwen4GpuModel {
 }
 
 impl Qwen4GpuModel {
+    pub fn ple_table(&self) -> Option<Arc<PleNgramTable>> {
+        self.ple_table.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_ple_table(&self, next: Option<Arc<PleNgramTable>>) {
+        if let Ok(mut g) = self.ple_table.write() {
+            *g = next;
+        }
+    }
+
     #[inline]
     pub fn is_all_experts_ready(&self) -> bool {
         self.expert_readiness.all_done.load(std::sync::atomic::Ordering::Acquire)
@@ -1953,7 +1963,11 @@ impl Qwen4GpuModel {
             });
             let ready_ms = t0.elapsed().as_secs_f64() * 1e3;
             let ngram_path = dir.join("ngram_embedding.safetensors");
-            let ple_table = if ngram_path.exists() { Some(PleNgramTable::open(&ngram_path)?) } else { None };
+            let ple_table = RwLock::new(if ngram_path.exists() {
+                Some(Arc::new(PleNgramTable::open(&ngram_path)?))
+            } else {
+                None
+            });
             return Ok(Self {
                 cfg,
                 arena,
@@ -2312,11 +2326,11 @@ impl Qwen4GpuModel {
         });
 
         let ngram_path = dir.join("ngram_embedding.safetensors");
-        let ple_table = if ngram_path.exists() {
-            Some(PleNgramTable::open(&ngram_path)?)
+        let ple_table = RwLock::new(if ngram_path.exists() {
+            Some(Arc::new(PleNgramTable::open(&ngram_path)?))
         } else {
             None
-        };
+        });
 
         Ok(Self {
             cfg,

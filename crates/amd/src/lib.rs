@@ -7,6 +7,7 @@ pub mod hip_graph;
 pub mod isa;
 pub mod power;
 pub mod quant_backend;
+pub mod qwen4_addons;
 pub mod qwen4_model;
 pub mod roofline;
 pub mod xdna;

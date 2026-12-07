@@ -1,5 +1,8 @@
 use barekrnl_amd::hip_ffi::{HipEvent, HipStream};
 use barekrnl_amd::hip_graph::GraphKey;
+use barekrnl_amd::qwen4_addons::{
+    ActiveAddonPlan, AddonRegistry, LoraTarget, SteeringHook,
+};
 use barekrnl_amd::qwen4_model::{
     GpuExl3Weight, GpuHcMixer, GpuPackedExperts, Qwen4AttnWeights, Qwen4GpuModel,
 };
@@ -7,7 +10,7 @@ use barekrnl_amd::{Exl3GemvItem, Exl3LinJob, HipDevBuf, HipRuntime, SgExpertBase
 use barekrnl_core::mem::uma::UmaSlab;
 use barekrnl_core::traits::UnifiedBuffer;
 use std::os::raw::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 pub(crate) struct GdnLayerState {
@@ -305,6 +308,7 @@ pub struct Qwen4Session {
     pub pos: usize,
     pub token_history: Vec<u32>,
     pub(crate) resident_tokens: Vec<u32>,
+    pub(crate) resident_addon_hash: u64,
     pub(crate) dense_graph_key: GraphKey,
 
     // Mapped UMA I/O buffers (zero H2D/D2H copy overhead across graph launches)
@@ -355,6 +359,8 @@ pub struct Qwen4Session {
     pub(crate) layer_ring_qkv: Vec<Option<DenseRingGroup>>,
     pub(crate) layer_ring_z: Vec<Option<DenseRingGroup>>,
     pub(crate) layer_ring_out: Vec<Option<DenseRingGroup>>,
+    pub(crate) layer_ring_out_nohc: Vec<Option<DenseRingGroup>>,
+    pub(crate) layer_ring_out_nohc_noz: Vec<Option<DenseRingGroup>>,
     pub(crate) lm_head_ring: Option<DenseRingGroup>,
     pub(crate) ev_qkv: HipEvent,
     pub(crate) ev_gdn: HipEvent,
@@ -394,6 +400,9 @@ pub struct Qwen4Session {
     pub(crate) attn_states: Vec<AttnState>,
     pub(crate) spec: Option<crate::qwen4_spec::BatchedVerifyState>,
     pub(crate) prefill: Option<Box<crate::qwen4_prefill::PrefillWorkspace>>,
+    pub addons: Arc<RwLock<AddonRegistry>>,
+    pub active_addons: ActiveAddonPlan,
+    pub(crate) lora_tmp_buf: HipDevBuf,
 }
 
 impl Drop for Qwen4Session {
@@ -524,6 +533,8 @@ impl Qwen4Session {
         let mut layer_ring_qkv = Vec::with_capacity(model.layers.len());
         let mut layer_ring_z = Vec::with_capacity(model.layers.len());
         let mut layer_ring_out = Vec::with_capacity(model.layers.len());
+        let mut layer_ring_out_nohc = Vec::with_capacity(model.layers.len());
+        let mut layer_ring_out_nohc_noz = Vec::with_capacity(model.layers.len());
         for layer in &model.layers {
             match &layer.attn {
                 Qwen4AttnWeights::Gdn { in_proj_qkv, in_proj_z, out_proj, .. } => {
@@ -568,6 +579,22 @@ impl Qwen4Session {
                         &ring_partial,
                         &ring_done,
                     )?);
+                    layer_ring_out_nohc.push(build_dense_ring_group(
+                        &rt,
+                        &[(out_proj, attn_out_buf.ptr, y_buf.ptr)],
+                        None,
+                        if use_dual_z_gate { z_buf.ptr } else { 0 },
+                        &ring_partial,
+                        &ring_done,
+                    )?);
+                    layer_ring_out_nohc_noz.push(build_dense_ring_group(
+                        &rt,
+                        &[(out_proj, attn_out_buf.ptr, y_buf.ptr)],
+                        None,
+                        0,
+                        &ring_partial,
+                        &ring_done,
+                    )?);
                 }
                 Qwen4AttnWeights::Qsa { q_proj, k_proj, v_proj, indexer_qk_proj, o_proj, .. } => {
                     layer_ring_in.push(build_dense_ring_group(
@@ -593,6 +620,15 @@ impl Qwen4Session {
                         &ring_partial,
                         &ring_done,
                     )?);
+                    layer_ring_out_nohc.push(build_dense_ring_group(
+                        &rt,
+                        &[(o_proj, attn_out_buf.ptr, y_buf.ptr)],
+                        None,
+                        0,
+                        &ring_partial,
+                        &ring_done,
+                    )?);
+                    layer_ring_out_nohc_noz.push(None);
                 }
             }
         }
@@ -748,6 +784,8 @@ impl Qwen4Session {
         )?;
         hc_w2_scratch.zero()?;
 
+        let addons = Arc::new(RwLock::new(AddonRegistry::new(rt.api.clone(), &model.cfg)));
+        let lora_tmp_buf = HipDevBuf::alloc(rt.api.clone(), 512 * 256 * 4)?;
         let mut sess = Self {
             model: model.clone(),
             model_graph,
@@ -758,6 +796,7 @@ impl Qwen4Session {
             pos: 0,
             token_history: Vec::with_capacity(kv_init_cap),
             resident_tokens: Vec::with_capacity(kv_init_cap),
+            resident_addon_hash: 0,
             dense_graph_key,
             step_meta_uma: rt.alloc_mapped_uma_slab(256)?,
             ple_e_uma: rt.alloc_mapped_uma_slab(d * 4)?,
@@ -801,6 +840,8 @@ impl Qwen4Session {
             layer_ring_qkv,
             layer_ring_z,
             layer_ring_out,
+            layer_ring_out_nohc,
+            layer_ring_out_nohc_noz,
             lm_head_ring,
             ev_qkv,
             ev_gdn,
@@ -835,6 +876,9 @@ impl Qwen4Session {
             attn_states,
             spec: None,
             prefill: None,
+            addons,
+            active_addons: ActiveAddonPlan::default(),
+            lora_tmp_buf,
             rt,
         };
         if max_seq >= 64 && std::env::var_os("BAREKRNL_NO_WARMUP").is_none() {
@@ -849,6 +893,256 @@ impl Qwen4Session {
         if let Ok(mut cache) = self.rt.graphs.lock() {
             cache.invalidate(self.dense_graph_key);
         }
+    }
+
+    pub fn set_addons_registry(&mut self, registry: Arc<RwLock<AddonRegistry>>) {
+        self.addons = registry;
+        self.invalidate_spec_graphs();
+    }
+
+    pub fn set_active_addons(&mut self, plan: ActiveAddonPlan) -> Result<(), String> {
+        let need = 512usize.saturating_mul(plan.max_lora_rank.max(1)).saturating_mul(4);
+        if need > self.lora_tmp_buf.bytes {
+            self.lora_tmp_buf = HipDevBuf::alloc(self.rt.api.clone(), need)?;
+        }
+        self.active_addons = plan;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn has_attn_out_mod(&self, layer: usize) -> bool {
+        if !self.active_addons.has_forward_mods() {
+            return false;
+        }
+        self.addons
+            .read()
+            .map(|r| r.plan_has_attn_out_mod(&self.active_addons, layer))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn has_layer_target(&self, layer: usize, target: LoraTarget) -> bool {
+        if self.active_addons.lora_active.is_empty() {
+            return false;
+        }
+        self.addons
+            .read()
+            .map(|r| r.plan_has_layer_target(&self.active_addons, layer, target))
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub(crate) fn has_gdn_pre_mod(&self, layer: usize) -> bool {
+        self.has_layer_target(layer, LoraTarget::GdnQkv)
+            || self.has_layer_target(layer, LoraTarget::GdnZ)
+            || self.has_layer_target(layer, LoraTarget::GdnA)
+            || self.has_layer_target(layer, LoraTarget::GdnB)
+            || self.has_layer_target(layer, LoraTarget::GdnOut)
+    }
+
+    pub(crate) fn apply_steering_on(
+        &self,
+        layer: usize,
+        hook: SteeringHook,
+        hc_f32_msd: u64,
+        hc_f16_smd: u64,
+        m: usize,
+        s: usize,
+        m_pitch: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        if m == 0 || s == 0 || self.active_addons.steering_active.is_empty() {
+            return Ok(());
+        }
+        let reg = self.addons.read().map_err(|_| "addons rwlock poisoned")?;
+        let d = self.model.cfg.hidden_size;
+        for &(st_idx, req_scale) in &self.active_addons.steering_active {
+            if req_scale == 0.0 {
+                continue;
+            }
+            let Some(st) = reg.steering(st_idx) else {
+                continue;
+            };
+            if st.hook != hook {
+                continue;
+            }
+            let Some(Some(sl)) = st.layers.get(layer) else {
+                continue;
+            };
+            let eff_scale = req_scale * sl.strength;
+            if eff_scale == 0.0 {
+                continue;
+            }
+            let mut basis_ptr = sl.basis_gpu.ptr;
+            let mut es = eff_scale;
+            let mut mode_i = st.mode as i32;
+            let mut rank_i = sl.rank as i32;
+            let mut m_i = m as i32;
+            let mut s_i = s as i32;
+            let mut d_i = d as i32;
+            if hc_f32_msd != 0 {
+                let mut h_ptr = hc_f32_msd;
+                let mut args = [
+                    &mut h_ptr as *mut _ as *mut c_void,
+                    &mut basis_ptr as *mut _ as *mut c_void,
+                    &mut es as *mut _ as *mut c_void,
+                    &mut mode_i as *mut _ as *mut c_void,
+                    &mut rank_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut s_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "steering_apply_hc_f32",
+                    (m as u32, s as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            } else if hc_f16_smd != 0 {
+                let mut h_ptr = hc_f16_smd;
+                let mut mp_i = m_pitch as i32;
+                let mut args = [
+                    &mut h_ptr as *mut _ as *mut c_void,
+                    &mut basis_ptr as *mut _ as *mut c_void,
+                    &mut es as *mut _ as *mut c_void,
+                    &mut mode_i as *mut _ as *mut c_void,
+                    &mut rank_i as *mut _ as *mut c_void,
+                    &mut m_i as *mut _ as *mut c_void,
+                    &mut s_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut mp_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "steering_apply_hc_f16",
+                    (m as u32, s as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut args,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_lora_on(
+        &self,
+        layer: Option<usize>,
+        target: LoraTarget,
+        x_f16_opt: u64,
+        x_f32_opt: u64,
+        y_f32_opt: u64,
+        y_f16_opt: u64,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        self.apply_lora_on_strided(layer, target, x_f16_opt, x_f32_opt, y_f32_opt, y_f16_opt, m, 0, 0, stream)
+    }
+
+    pub(crate) fn apply_lora_on_strided(
+        &self,
+        layer: Option<usize>,
+        target: LoraTarget,
+        x_f16_opt: u64,
+        x_f32_opt: u64,
+        y_f32_opt: u64,
+        y_f16_opt: u64,
+        m: usize,
+        y_row_stride: usize,
+        y_col_off: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        if m == 0 || self.active_addons.lora_active.is_empty() {
+            return Ok(());
+        }
+        let reg = self.addons.read().map_err(|_| "addons rwlock poisoned")?;
+        for &(lora_idx, req_scale) in &self.active_addons.lora_active {
+            if req_scale == 0.0 {
+                continue;
+            }
+            let Some(lr) = reg.lora(lora_idx) else {
+                continue;
+            };
+            let pair = match layer {
+                None => {
+                    if target == LoraTarget::LmHead {
+                        lr.lm_head.as_ref()
+                    } else {
+                        None
+                    }
+                }
+                Some(l) => lr.layer_pair(l, target),
+            };
+            let Some(pair) = pair else {
+                continue;
+            };
+            let eff_scale = req_scale * pair.alpha_over_rank;
+            if eff_scale == 0.0 || pair.rank == 0 {
+                continue;
+            }
+            let tmp_need = m * pair.rank * 4;
+            if tmp_need > self.lora_tmp_buf.bytes {
+                return Err(format!(
+                    "lora_tmp_buf too small: need {tmp_need} B, have {} B",
+                    self.lora_tmp_buf.bytes
+                ));
+            }
+            let mut xf16 = x_f16_opt;
+            let mut xf32 = x_f32_opt;
+            let mut ap = pair.a_f16_gpu.ptr;
+            let mut tp = self.lora_tmp_buf.ptr;
+            let mut m_i = m as i32;
+            let mut k_i = pair.in_dim as i32;
+            let mut r_i = pair.rank as i32;
+            let mut a_args = [
+                &mut xf16 as *mut _ as *mut c_void,
+                &mut xf32 as *mut _ as *mut c_void,
+                &mut ap as *mut _ as *mut c_void,
+                &mut tp as *mut _ as *mut c_void,
+                &mut m_i as *mut _ as *mut c_void,
+                &mut k_i as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "lora_a_f16_f32",
+                (pair.rank as u32, m as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut a_args,
+            )?;
+
+            let mut bp = pair.b_f16_gpu.ptr;
+            let mut yf32 = y_f32_opt;
+            let mut yf16 = y_f16_opt;
+            let mut es = eff_scale;
+            let mut n_i = pair.out_dim as i32;
+            let mut yrs_i = y_row_stride as i32;
+            let mut yco_i = y_col_off as i32;
+            let mut b_args = [
+                &mut tp as *mut _ as *mut c_void,
+                &mut bp as *mut _ as *mut c_void,
+                &mut yf32 as *mut _ as *mut c_void,
+                &mut yf16 as *mut _ as *mut c_void,
+                &mut es as *mut _ as *mut c_void,
+                &mut m_i as *mut _ as *mut c_void,
+                &mut n_i as *mut _ as *mut c_void,
+                &mut r_i as *mut _ as *mut c_void,
+                &mut yrs_i as *mut _ as *mut c_void,
+                &mut yco_i as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "lora_b_add_f16_f32",
+                ((pair.out_dim as u32).div_ceil(256), m as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut b_args,
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_kv_capacity(&mut self, needed_seq: usize) -> Result<(), String> {
@@ -1794,7 +2088,11 @@ impl Qwen4Session {
 
         self.run_packed_gate_up_on(&moe.experts_gate, &moe.experts_up, stream)?;
 
-        let fast_shared = moe.shared_gate_proj.is_front
+        let has_shared_lora = self.has_layer_target(layer_idx, LoraTarget::SharedGate)
+            || self.has_layer_target(layer_idx, LoraTarget::SharedUp)
+            || self.has_layer_target(layer_idx, LoraTarget::SharedDown);
+        let fast_shared = !has_shared_lora
+            && moe.shared_gate_proj.is_front
             && moe.shared_up_proj.is_front
             && moe.shared_gate_proj.cb_id == 0
             && moe.shared_up_proj.cb_id == 0
@@ -1917,7 +2215,9 @@ impl Qwen4Session {
             Ok(false)
         } else {
             self.exl3_linear_on(&moe.shared_gate_proj, self.x_buf.ptr, self.shared_gate_out.ptr, stream)?;
+            self.apply_lora_on(Some(layer_idx), LoraTarget::SharedGate, 0, self.x_buf.ptr, self.shared_gate_out.ptr, 0, 1, stream)?;
             self.exl3_linear_on(&moe.shared_up_proj, self.x_buf.ptr, self.shared_up_out.ptr, stream)?;
+            self.apply_lora_on(Some(layer_idx), LoraTarget::SharedUp, 0, self.x_buf.ptr, self.shared_up_out.ptr, 0, 1, stream)?;
             self.rt.launch_swiglu_f32(
                 self.shared_gate_out.ptr,
                 self.shared_up_out.ptr,
@@ -1926,6 +2226,7 @@ impl Qwen4Session {
                 stream,
             )?;
             self.exl3_linear_on(&moe.shared_down_proj, self.shared_gate_out.ptr, self.shared_down_out.ptr, stream)?;
+            self.apply_lora_on(Some(layer_idx), LoraTarget::SharedDown, 0, self.shared_gate_out.ptr, self.shared_down_out.ptr, 0, 1, stream)?;
 
             let mut gp = self.moe_gate_part.ptr;
             let mut up = self.moe_up_part.ptr;
@@ -2089,11 +2390,19 @@ impl Qwen4Session {
                 &mut rows as *mut _ as *mut c_void,
                 &mut cols as *mut _ as *mut c_void,
             ];
-            self.rt.launch_kernel("gemv_f16_part_f32", (((2 * v_heads) as u32).div_ceil(16), 8, 1), (256, 1, 1), 0, stream, &mut args)
+            self.rt.launch_kernel("gemv_f16_part_f32", (((2 * v_heads) as u32).div_ceil(16), 8, 1), (256, 1, 1), 0, stream, &mut args)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnA, 0, self.x_buf.ptr, self.ab_part_buf.ptr, 0, 1, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnB, 0, self.x_buf.ptr, self.ab_part_buf.ptr + (v_heads * 4) as u64, 0, 1, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnQkv, 0, self.x_buf.ptr, self.qkv_raw_buf.ptr, 0, 1, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnZ, 0, self.x_buf.ptr, self.z_buf.ptr, 0, 1, stream)
         } else {
             let a_bytes = (v_heads * d * 2) as u64;
             self.f16_linear_on(in_proj_ab_f16.ptr, self.x_buf.ptr, self.a_log_buf.ptr, v_heads, d, stream)?;
-            self.f16_linear_on(in_proj_ab_f16.ptr + a_bytes, self.x_buf.ptr, self.b_log_buf.ptr, v_heads, d, stream)
+            self.apply_lora_on(Some(l), LoraTarget::GdnA, 0, self.x_buf.ptr, self.a_log_buf.ptr, 0, 1, stream)?;
+            self.f16_linear_on(in_proj_ab_f16.ptr + a_bytes, self.x_buf.ptr, self.b_log_buf.ptr, v_heads, d, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnB, 0, self.x_buf.ptr, self.b_log_buf.ptr, 0, 1, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnQkv, 0, self.x_buf.ptr, self.qkv_raw_buf.ptr, 0, 1, stream)?;
+            self.apply_lora_on(Some(l), LoraTarget::GdnZ, 0, self.x_buf.ptr, self.z_buf.ptr, 0, 1, stream)
         }
     }
 
@@ -2188,8 +2497,11 @@ impl Qwen4Session {
         let k_heads = cfg.linear_num_key_heads;
         let dk = cfg.linear_key_head_dim;
         let dv = cfg.linear_value_head_dim;
-        if let (
-            Some(rqkv),
+        let has_gdn_pre_mod = self.has_gdn_pre_mod(l);
+        let attn_out_mod = self.has_attn_out_mod(l);
+        if !has_gdn_pre_mod
+            && let (
+                Some(rqkv),
             Some(rz),
             Some(rout),
             Qwen4AttnWeights::Gdn {
@@ -2386,6 +2698,18 @@ impl Qwen4Session {
 
             // Join aux_stream before out_proj reads attn_out_buf * sigmoid(z_buf) + writes HC
             self.rt.stream_wait_event(stream, self.ev_gdn)?;
+            if attn_out_mod {
+                let out_rg = self.layer_ring_out_nohc[l].as_ref().unwrap_or(rout);
+                self.rt.launch_exl3_ring_flow(
+                    out_rg.jobs_dev.ptr,
+                    out_rg.items_dev.ptr,
+                    out_rg.n_items,
+                    out_rg.xs_words,
+                    out_rg.grid_x,
+                    stream,
+                )?;
+                return self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream);
+            }
             return self.rt.launch_exl3_ring_flow(
                 rout.jobs_dev.ptr,
                 rout.items_dev.ptr,
@@ -2401,7 +2725,13 @@ impl Qwen4Session {
         let Qwen4AttnWeights::Gdn { out_proj, .. } = &self.model.layers[l].attn else {
             return Err("not gdn layer".into());
         };
-        self.run_attn_out_proj_on(l, out_proj, stream)
+        if let Some(rg) = &self.layer_ring_out_nohc_noz[l] {
+            self.rt.launch_exl3_ring_flow(rg.jobs_dev.ptr, rg.items_dev.ptr, rg.n_items, rg.xs_words, rg.grid_x, stream)?;
+        } else {
+            self.exl3_linear_on(out_proj, self.attn_out_buf.ptr, self.y_buf.ptr, stream)?;
+        }
+        self.apply_lora_on(Some(l), LoraTarget::GdnOut, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+        self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)
     }
 
     fn run_qsa_proj_on(&self, l: usize, stream: HipStream) -> Result<(), String> {
@@ -2411,7 +2741,7 @@ impl Qwen4Session {
             return Err("not qsa layer".into());
         };
         if let Some(rg) = &self.layer_ring_in[l] {
-            self.rt.launch_exl3_ring_flow(rg.jobs_dev.ptr, rg.items_dev.ptr, rg.n_items, rg.xs_words, rg.grid_x, stream)
+            self.rt.launch_exl3_ring_flow(rg.jobs_dev.ptr, rg.items_dev.ptr, rg.n_items, rg.xs_words, rg.grid_x, stream)?;
         } else {
             let stride = (d * 2) as u64;
             let slots = [
@@ -2424,8 +2754,11 @@ impl Qwen4Session {
             self.exl3_gemv_and_out_on(q_proj, slots[0].1, self.exl3_partial.ptr, self.q_proj_buf.ptr, true, stream)?;
             self.exl3_gemv_and_out_on(k_proj, slots[1].1, self.exl3_partial.ptr, self.k_raw_buf.ptr, true, stream)?;
             self.exl3_gemv_and_out_on(v_proj, slots[2].1, self.exl3_partial.ptr, self.v_raw_buf.ptr, true, stream)?;
-            self.exl3_gemv_and_out_on(indexer_qk_proj, slots[3].1, self.exl3_partial.ptr, self.idx_qk_buf.ptr, true, stream)
+            self.exl3_gemv_and_out_on(indexer_qk_proj, slots[3].1, self.exl3_partial.ptr, self.idx_qk_buf.ptr, true, stream)?;
         }
+        self.apply_lora_on(Some(l), LoraTarget::QsaQ, 0, self.x_buf.ptr, self.q_proj_buf.ptr, 0, 1, stream)?;
+        self.apply_lora_on(Some(l), LoraTarget::QsaK, 0, self.x_buf.ptr, self.k_raw_buf.ptr, 0, 1, stream)?;
+        self.apply_lora_on(Some(l), LoraTarget::QsaV, 0, self.x_buf.ptr, self.v_raw_buf.ptr, 0, 1, stream)
     }
 
     fn run_qsa_prep_on(&self, l: usize, stream: HipStream) -> Result<(), String> {
@@ -2586,7 +2919,12 @@ impl Qwen4Session {
     }
 
     fn run_attn_out_proj_on(&self, l: usize, w: &GpuExl3Weight, stream: HipStream) -> Result<(), String> {
-        if let Some(rg) = &self.layer_ring_out[l] {
+        let rg_opt = if self.has_attn_out_mod(l) {
+            &self.layer_ring_out_nohc[l]
+        } else {
+            &self.layer_ring_out[l]
+        };
+        if let Some(rg) = rg_opt {
             self.rt.launch_exl3_ring_flow(rg.jobs_dev.ptr, rg.items_dev.ptr, rg.n_items, rg.xs_words, rg.grid_x, stream)
         } else {
             self.exl3_linear_on(w, self.attn_out_buf.ptr, self.y_buf.ptr, stream)
@@ -2600,6 +2938,7 @@ impl Qwen4Session {
         } else {
             self.exl3_linear_on(&self.model.lm_head, self.x_buf.ptr, self.logits_buf.ptr, stream)?;
         }
+        self.apply_lora_on(None, LoraTarget::LmHead, 0, self.x_buf.ptr, self.logits_buf.ptr, 0, 1, stream)?;
         let mut lp = self.logits_buf.ptr;
         let mut pvp = self.argmax_part_vals.ptr;
         let mut pip = self.argmax_part_ids.ptr;
@@ -2639,14 +2978,29 @@ impl Qwen4Session {
                     self.run_qsa_prep_on(l, stream)?;
                     self.run_qsa_attend_on(l, 0, 1, stream)?;
                     self.run_attn_out_proj_on(l, o_proj, stream)?;
+                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
                 }
             }
-            if self.layer_ring_out[l].is_none() {
+            if self.layer_ring_out[l].is_none()
+                || self.has_attn_out_mod(l)
+                || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
+            {
                 self.run_hc_write_on(self.y_buf.ptr, stream)?;
             }
             if !self.run_moe_compute_on(l, stream)? {
                 self.run_hc_write_on(self.moe_out.ptr, stream)?;
             }
+            self.apply_steering_on(
+                l,
+                SteeringHook::PostLayerHc,
+                self.h_buf.ptr,
+                0,
+                1,
+                self.model.cfg.hc_count,
+                1,
+                stream,
+            )?;
         }
         self.run_final_head_argmax_on(stream)
     }
@@ -2666,7 +3020,7 @@ impl Qwen4Session {
                 6,
             );
         }
-        if let (Some(_), Some(ptbl)) = (&self.model.ple_weights, &self.model.ple_table) {
+        if let (Some(_), Some(ptbl)) = (&self.model.ple_weights, self.model.ple_table()) {
             let eos = self.model.cfg.eos_token_id;
             let u0 = token;
             let u1 = if pos == 0 || self.token_history[pos - 1] == eos {
@@ -2760,15 +3114,30 @@ impl Qwen4Session {
                         self.run_qsa_attend_on(l, 0, 1, stream)?;
                     }
                     self.run_attn_out_proj_on(l, o_proj, stream)?;
+                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
                 }
                 _ => return Err("attention layer weights/state mismatch".into()),
             }
-            if self.layer_ring_out[l].is_none() {
+            if self.layer_ring_out[l].is_none()
+                || self.has_attn_out_mod(l)
+                || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
+            {
                 self.run_hc_write_on(self.y_buf.ptr, stream)?;
             }
             if !self.run_moe_compute_on(l, stream)? {
                 self.run_hc_write_on(self.moe_out.ptr, stream)?;
             }
+            self.apply_steering_on(
+                l,
+                SteeringHook::PostLayerHc,
+                self.h_buf.ptr,
+                0,
+                1,
+                self.model.cfg.hc_count,
+                1,
+                stream,
+            )?;
         }
         self.run_final_head_argmax_on(stream)
     }
@@ -2781,18 +3150,25 @@ impl Qwen4Session {
         }
         self.ensure_kv_capacity(pos + 1)?;
         self.sync_spec_bank0_if_needed()?;
+        if pos == 0 {
+            self.resident_addon_hash = self.active_addons.addon_hash;
+        }
         self.token_history.push(token);
         self.resident_tokens.truncate(pos);
         self.resident_tokens.push(token);
         self.write_step_meta_and_ple(token, pos);
 
         if self.model.is_all_experts_ready() {
-            let exec = {
-                let mut cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
-                cache.get_or_capture(self.dense_graph_key, self.rt.stream, |st| self.enqueue_dense_step(st))?
-            };
-            let cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
-            cache.launch(exec, self.rt.stream)?;
+            if self.active_addons.has_forward_mods() {
+                self.enqueue_dense_step(self.rt.stream)?;
+            } else {
+                let exec = {
+                    let mut cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
+                    cache.get_or_capture(self.dense_graph_key, self.rt.stream, |st| self.enqueue_dense_step(st))?
+                };
+                let cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
+                cache.launch(exec, self.rt.stream)?;
+            }
         } else {
             self.eager_sparse_step(pos, self.rt.stream)?;
         }
@@ -3004,9 +3380,11 @@ impl Qwen4Session {
                     self.run_qsa_prep_on(l, stream)?;
                     self.run_qsa_attend_on(l, 0, 1, stream)?;
                     self.run_attn_out_proj_on(l, o_proj, stream)?;
+                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
                 }
             }
-            if self.layer_ring_out[l].is_none() {
+            if self.layer_ring_out[l].is_none() || self.has_attn_out_mod(l) || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l)) {
                 self.run_hc_write_on(self.y_buf.ptr, stream)?;
             }
             self.rt.sync_stream_fast()?;

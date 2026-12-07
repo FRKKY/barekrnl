@@ -8,6 +8,7 @@ use crate::qwen4_spec::{
 };
 use barekrnl_amd::HipDevBuf;
 use barekrnl_amd::hip_ffi::HIP_MEMCPY_DEVICE_TO_DEVICE;
+use barekrnl_amd::qwen4_addons::{ActiveAddonPlan, AddonRegistry};
 use barekrnl_amd::qwen4_model::Qwen4AttnWeights;
 use barekrnl_core::traits::UnifiedBuffer;
 use barekrnl_decode::spec::SsdL3Drafter;
@@ -16,7 +17,7 @@ use barekrnl_decode::{
 };
 use std::collections::VecDeque;
 use std::os::raw::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
@@ -32,6 +33,7 @@ pub(crate) struct SessionSlot {
     pub(crate) pos: usize,
     pub(crate) token_history: Vec<u32>,
     pub(crate) resident_tokens: Vec<u32>,
+    pub(crate) resident_addon_hash: u64,
     pub(crate) mtp_qsa_state: Option<QsaLayerState>,
     pub(crate) mtp_h_trunk_last: Option<HipDevBuf>,
     pub(crate) mtp_pos: usize,
@@ -69,6 +71,7 @@ impl SessionSlot {
             pos: 0,
             token_history: Vec::with_capacity(1024),
             resident_tokens: Vec::new(),
+            resident_addon_hash: 0,
             mtp_qsa_state,
             mtp_h_trunk_last,
             mtp_pos: 0,
@@ -139,6 +142,7 @@ impl SessionSlot {
         std::mem::swap(&mut self.pos, &mut sess.pos);
         std::mem::swap(&mut self.token_history, &mut sess.token_history);
         std::mem::swap(&mut self.resident_tokens, &mut sess.resident_tokens);
+        std::mem::swap(&mut self.resident_addon_hash, &mut sess.resident_addon_hash);
         sess.invalidate_spec_graphs();
         if let Ok(mut cache) = sess.rt.graphs.lock() {
             cache.invalidate(sess.dense_graph_key);
@@ -638,7 +642,7 @@ impl Qwen4Session {
         for (dst, &src) in tok_slice.iter_mut().zip(flat_tokens.iter()) {
             *dst = src as i32;
         }
-        if let Some(ref ptbl) = self.model.ple_table {
+        if let Some(ptbl) = self.model.ple_table() {
             let eos = cfg.eos_token_id;
             let ple_host = unsafe {
                 std::slice::from_raw_parts_mut(sp.ple_e_m_uma.host_ptr() as *mut f32, m_toks * d)
@@ -1468,6 +1472,7 @@ pub struct CohortRequest {
     pub json_schema: Option<serde_json::Value>,
     pub stop_sequences: Vec<String>,
     pub enable_thinking: bool,
+    pub addon_plan: ActiveAddonPlan,
 }
 
 pub struct CohortStream {
@@ -1575,8 +1580,9 @@ fn release_job_slot(
             && session.pos >= RADIX_CKPT_STRIDE
             && job.generated.len() > 16;
         if should_capture && let Ok(ckpt) = session.capture_hybrid_checkpoint() {
-            radix.insert_checkpoint(&session.token_history, ckpt);
+            radix.insert_checkpoint_for(job.req.addon_plan.addon_hash, &session.token_history, ckpt);
         }
+        let _ = session.set_active_addons(ActiveAddonPlan::default());
         let _ = session.reset_state();
         job.slot_in_session = false;
         reset_session = true;
@@ -1679,9 +1685,18 @@ pub struct CohortScheduler {
     queued_sessions: Arc<AtomicU64>,
     total_requests: Arc<AtomicU64>,
     total_tokens: Arc<AtomicU64>,
+    addons: Option<Arc<RwLock<AddonRegistry>>>,
+    invalidate_epoch: Arc<AtomicU64>,
 }
 
 impl CohortScheduler {
+    pub fn addons(&self) -> Option<&Arc<RwLock<AddonRegistry>>> {
+        self.addons.as_ref()
+    }
+
+    pub fn invalidate_caches(&self) {
+        self.invalidate_epoch.fetch_add(1, Ordering::Release);
+    }
     pub fn spawn(
         session: Qwen4Session,
         tokenizer: Arc<Tokenizer>,
@@ -1704,11 +1719,14 @@ impl CohortScheduler {
         let queued_sessions = Arc::new(AtomicU64::new(0));
         let total_requests = Arc::new(AtomicU64::new(0));
         let total_tokens = Arc::new(AtomicU64::new(0));
+        let addons = session.addons.clone();
+        let invalidate_epoch = Arc::new(AtomicU64::new(0));
 
         let a_cnt = active_sessions.clone();
         let q_cnt = queued_sessions.clone();
         let tr_cnt = total_requests.clone();
         let tt_cnt = total_tokens.clone();
+        let inv_ep = invalidate_epoch.clone();
 
         struct SendSession(Qwen4Session);
         // Safety: Qwen4Session owns HIP device buffers/streams and is moved exclusively
@@ -1751,6 +1769,7 @@ impl CohortScheduler {
                     q_cnt,
                     tr_cnt,
                     tt_cnt,
+                    inv_ep,
                 );
             })
             .expect("spawn qwen4 cohort worker thread");
@@ -1768,6 +1787,8 @@ impl CohortScheduler {
             queued_sessions,
             total_requests,
             total_tokens,
+            addons: Some(addons),
+            invalidate_epoch,
         })
     }
 
@@ -2017,6 +2038,8 @@ impl CohortScheduler {
             })
             .expect("spawn edge0 cohort worker thread");
 
+        let invalidate_epoch = Arc::new(AtomicU64::new(0));
+
         Arc::new(Self {
             submit_tx,
             max_sessions: max_s,
@@ -2024,6 +2047,8 @@ impl CohortScheduler {
             queued_sessions,
             total_requests,
             total_tokens,
+            addons: None,
+            invalidate_epoch,
         })
     }
 
@@ -2077,6 +2102,7 @@ impl CohortScheduler {
         queued_cnt: Arc<AtomicU64>,
         total_reqs: Arc<AtomicU64>,
         total_toks: Arc<AtomicU64>,
+        invalidate_epoch: Arc<AtomicU64>,
     ) {
         let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
@@ -2100,8 +2126,15 @@ impl CohortScheduler {
         }
         let mut draft_cal = DraftCalibration::new();
         let mut session_clean = true;
+        let mut seen_invalidate = invalidate_epoch.load(Ordering::Acquire);
 
         loop {
+            let cur_inv = invalidate_epoch.load(Ordering::Acquire);
+            if cur_inv != seen_invalidate {
+                seen_invalidate = cur_inv;
+                radix.clear();
+                session.invalidate_spec_graphs();
+            }
             while let Ok(sub) = submit_rx.try_recv() {
                 queued_cnt.fetch_sub(1, Ordering::Relaxed);
                 pending.push_back(sub);
@@ -2188,13 +2221,17 @@ impl CohortScheduler {
                 active.push(job);
                 // Match radix prefix eagerly for concurrent requests; solo requests hit `prefill_chunked`.
                 if (active.len() > 1 || !pending.is_empty())
-                    && let Some(ckpt) = radix.match_prefix_any(&active[cur_idx].req.prompt_tokens)
+                    && let Some(ckpt) = radix.match_prefix_any_for(
+                        active[cur_idx].req.addon_plan.addon_hash,
+                        &active[cur_idx].req.prompt_tokens,
+                    )
                 {
                     let safe_len = ckpt
                         .kv_len
                         .min(active[cur_idx].req.prompt_tokens.len().saturating_sub(1));
                     if safe_len > 0
                         && ensure_idx_in_session(&mut active, &mut pool, cur_idx, session, &mut session_clean).is_ok()
+                        && session.set_active_addons(active[cur_idx].req.addon_plan.clone()).is_ok()
                         && session.restore_hybrid_checkpoint(&ckpt).is_ok()
                     {
                         active[cur_idx].prefill_cursor = safe_len;
@@ -2236,9 +2273,12 @@ impl CohortScheduler {
                 let res = (|| -> Result<(), String> {
                     ensure_idx_in_session(&mut active, &mut pool, pf_idx, session, &mut session_clean)?;
                     let job = &mut active[pf_idx];
+                    session.set_active_addons(job.req.addon_plan.clone())?;
+                    let has_addon_mods = job.req.addon_plan.has_forward_mods();
                     let plen = job.req.prompt_tokens.len();
                     let (is_last, mut next_tok) = if solo_now && job.prefill_cursor == 0 {
-                        let want_mtp = spec_mode != "none"
+                        let want_mtp = !has_addon_mods
+                            && spec_mode != "none"
                             && job.req.max_tokens > 1
                             && session.model.mtp.is_some()
                             && session.spec.is_some();
@@ -2255,7 +2295,10 @@ impl CohortScheduler {
                         (true, ftok)
                     } else {
                         if job.prefill_cursor == 0
-                            && let Some(ckpt) = radix.match_prefix_any(&job.req.prompt_tokens)
+                            && let Some(ckpt) = radix.match_prefix_any_for(
+                                job.req.addon_plan.addon_hash,
+                                &job.req.prompt_tokens,
+                            )
                         {
                             let safe_len = ckpt.kv_len.min(plen.saturating_sub(1));
                             if safe_len > 0 && session.restore_hybrid_checkpoint(&ckpt).is_ok() {
@@ -2266,7 +2309,8 @@ impl CohortScheduler {
                         let cur = job.prefill_cursor;
                         let end = (cur + PREFILL_INTERLEAVE_CHUNK).min(plen);
                         let is_last = end == plen;
-                        let want_mtp_interleave = spec_mode != "none"
+                        let want_mtp_interleave = !has_addon_mods
+                            && spec_mode != "none"
                             && job.req.max_tokens > 1
                             && job.cached_prefix == 0
                             && session.model.mtp.is_some()
@@ -2315,7 +2359,11 @@ impl CohortScheduler {
                         if end.is_multiple_of(RADIX_CKPT_STRIDE)
                             && let Ok(ckpt) = session.capture_hybrid_checkpoint()
                         {
-                            radix.insert_checkpoint(&job.req.prompt_tokens[..end], ckpt);
+                            radix.insert_checkpoint_for(
+                                job.req.addon_plan.addon_hash,
+                                &job.req.prompt_tokens[..end],
+                                ckpt,
+                            );
                         }
                         (is_last, ftok)
                     };
@@ -2383,6 +2431,7 @@ impl CohortScheduler {
                 && active[0].prefill_done
                 && active[0].finish_reason.is_none()
                 && spec_mode != "none"
+                && !active[0].req.addon_plan.has_forward_mods()
             {
                 if !active[0].slot_in_session
                     && let Err(e) = ensure_idx_in_session(&mut active, &mut pool, 0, session, &mut session_clean)
@@ -2570,7 +2619,7 @@ impl CohortScheduler {
                 }
             }
 
-            // 3. Multi-session (or solo sampling/grammar/interleaved) batched cohort decode step.
+            // 3. Multi-session (or solo sampling/grammar/interleaved/addon) decode step.
             let decode_indices: Vec<usize> = active
                 .iter()
                 .enumerate()
@@ -2580,6 +2629,73 @@ impl CohortScheduler {
             if decode_indices.is_empty() {
                 continue;
             }
+
+            if decode_indices.iter().any(|&i| active[i].req.addon_plan.has_forward_mods()) {
+                for &job_idx in &decode_indices {
+                    if let Err(e) = ensure_idx_in_session(&mut active, &mut pool, job_idx, session, &mut session_clean) {
+                        let _ = active[job_idx].tx.blocking_send(CohortEvent::Error(e));
+                        active[job_idx].finish_reason = Some("stop");
+                        continue;
+                    }
+                    let plan = active[job_idx].req.addon_plan.clone();
+                    if let Err(e) = session.set_active_addons(plan) {
+                        let _ = active[job_idx].tx.blocking_send(CohortEvent::Error(e));
+                        active[job_idx].finish_reason = Some("stop");
+                        continue;
+                    }
+                    let is_greedy = active[job_idx].is_greedy_no_grammar();
+                    let last_tok = active[job_idx].last_tok;
+                    let step_tok = if is_greedy {
+                        session.forward_token_fast(last_tok).map(|(t, _)| t)
+                    } else {
+                        match session.forward_token(last_tok) {
+                            Ok(logits) => {
+                                let logits_vec = logits.to_vec();
+                                let job = &mut active[job_idx];
+                                let mask = job.grammar.as_mut().and_then(|g| g.next_mask().ok());
+                                let sampled = canonical_sample(
+                                    &logits_vec,
+                                    &session.token_history,
+                                    &job.req.sampling,
+                                    mask.as_ref(),
+                                    job.generated.len() as u64,
+                                    0,
+                                );
+                                if let Some(ref mut g) = job.grammar {
+                                    let _ = g.commit_token(sampled.token_id);
+                                }
+                                Ok(sampled.token_id)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    };
+                    let _ = session.set_active_addons(ActiveAddonPlan::default());
+                    let job = &mut active[job_idx];
+                    match step_tok {
+                        Ok(t) => {
+                            job.last_tok = t;
+                            if eos_ids.contains(&t) {
+                                job.finish_reason = Some("stop");
+                            } else {
+                                job.generated.push(t);
+                                job.ssd.ingest(&[t]);
+                                if job.grammar.as_ref().is_some_and(|g| g.is_stopped()) {
+                                    job.finish_reason = Some("stop");
+                                } else if job.generated.len() >= job.req.max_tokens {
+                                    job.finish_reason = Some("length");
+                                }
+                            }
+                            emit_utf8_delta(job, tok, job.finish_reason.is_some());
+                        }
+                        Err(e) => {
+                            let _ = job.tx.blocking_send(CohortEvent::Error(e));
+                            job.finish_reason = Some("stop");
+                        }
+                    }
+                }
+                continue;
+            }
+            let _ = session.set_active_addons(ActiveAddonPlan::default());
 
             let greedy_only = decode_indices
                 .iter()

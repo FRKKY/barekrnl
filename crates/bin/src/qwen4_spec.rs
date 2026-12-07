@@ -3052,7 +3052,7 @@ impl Qwen4Session {
         meta_slice[4] = branch_b_start as i32;
         meta_slice[5] = sp.pending_gdn_start as i32;
 
-        if let Some(ref ptbl) = self.model.ple_table {
+        if let Some(ptbl) = self.model.ple_table() {
             let eos = cfg.eos_token_id;
             let ple_host = unsafe {
                 std::slice::from_raw_parts_mut(sp.ple_e_m_uma.host_ptr() as *mut f32, m_toks * d)
