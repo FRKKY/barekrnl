@@ -7153,13 +7153,10 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
     const int qkv_stride = 2 * qk_dim + v_heads * 128;
     const size_t bank_stride = static_cast<size_t>(8) * v_heads * 260;
 
-    float S[128];
-    const int j = (wave - 4) * 32 + lane;
-    // Also silence unused parameter warning on gdn_verify_fused_load_col:
-    // nontemporal kept in signature for minimal diff.
+    const int j = tid;
 
-    // Phase A (zero barriers): waves 4..7 stream active state column j; waves 0..3 prepare replay + current inputs.
-    if (wave < 4) {
+    // Phase A (inner scope frees conv/ab VGPRs before `float S[128]` for 0B spill @ 128t/block, 2 blk/CU).
+    {
         for (int k = 0; k < pn; ++k) {
             const int src_m = (pn_start > 0 && k > 0) ? (pn_start + k - 1) : k;
             const float* pslot = pending_bank_base + static_cast<size_t>(prev_b) * bank_stride
@@ -7247,7 +7244,7 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
                     }
                 }
             }
-            // All 4 row waves (128 threads) compute in_proj_ab using the exact 8 split-K slices of gemv_f16_part_f32.
+            // All 4 waves (128 threads) compute in_proj_ab using the exact 8 split-K slices of gemv_f16_part_f32.
             const uint16_t* w_a = in_proj_ab_f16 + static_cast<size_t>(h) * hidden;
             const uint16_t* w_b = in_proj_ab_f16 + static_cast<size_t>(v_heads + h) * hidden;
             const int n_blk = hidden >> 3;
@@ -7292,12 +7289,10 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
                 }
             }
         }
-    } else {
-        gdn_verify_fused_load_col<UseF16State>(state_active, S, h, j, true);
     }
 
     __syncthreads();
-    if (tid < M) {
+    if (M > 0 && tid < M) {
         const float a_exp = expf(bf16_to_f32(a_log_bf16[h]));
         const float dt_b = bf16_to_f32(dt_bias_bf16[h]);
         float a_val = 0.0f;
@@ -7312,20 +7307,22 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
         s_dec[pn + tid][0] = expf(-a_exp * sp_val);
         s_dec[pn + tid][1] = 1.0f / (1.0f + expf(-b_val));
     }
+
+    float S[128];
+    gdn_verify_fused_load_col<UseF16State>(state_active, S, h, j, true);
     __syncthreads();
 
-    // Phase B (zero barriers): waves 4..7 run replay + verify state recurrence in ONE loop; waves 0..3 persist pending inputs.
-    if (wave < 4) {
-        if (pending_bank_base) {
-            for (int m = 0; m < M; ++m) {
-                float* cslot = pending_bank_base + static_cast<size_t>(cur_b) * bank_stride
-                    + (static_cast<size_t>(m) * v_heads + h) * 260;
-                cslot[tid] = s_k[pn + m][tid];
-                cslot[128 + tid] = s_v[pn + m][tid];
-                if (tid < 2) cslot[256 + tid] = s_dec[pn + m][tid];
-            }
+    // Phase B: persist pending inputs and run replay + verify state recurrence on all 128 threads.
+    if (pending_bank_base && M > 0) {
+        for (int m = 0; m < M; ++m) {
+            float* cslot = pending_bank_base + static_cast<size_t>(cur_b) * bank_stride
+                + (static_cast<size_t>(m) * v_heads + h) * 260;
+            cslot[tid] = s_k[pn + m][tid];
+            cslot[128 + tid] = s_v[pn + m][tid];
+            if (tid < 2) cslot[256 + tid] = s_dec[pn + m][tid];
         }
-    } else {
+    }
+    {
         const int tot = pn + M;
         for (int step = 0; step < tot; ++step) {
             if (pn > 0 && step == pn) {
@@ -7424,8 +7421,8 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
 
     __syncthreads();
 
-    // Phase C (zero barriers): waves 0..3 apply RMS norm + z-gate + out_suh + WHT128 directly to xh_out_m(__half).
-    if (wave < 4 && M > 0) {
+    // Phase C (zero barriers): all 4 waves apply RMS norm + z-gate + out_suh + WHT128 directly to xh_out_m(__half).
+    if (M > 0) {
         const int c4 = lane * 4;
         float nw[4];
 #pragma unroll
@@ -7480,7 +7477,7 @@ __device__ __forceinline__ void gdn_verify_fused_m_core(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 1)
+extern "C" __global__ __launch_bounds__(128, 2)
 void gdn_verify_fused_m_f32(
     const float* __restrict__ raw_qkv_m,
     const float* __restrict__ x_m,
@@ -7516,7 +7513,7 @@ void gdn_verify_fused_m_f32(
     );
 }
 
-extern "C" __global__ __launch_bounds__(256, 1)
+extern "C" __global__ __launch_bounds__(128, 2)
 void gdn_verify_fused_m_f16state_f32(
     const float* __restrict__ raw_qkv_m,
     const float* __restrict__ x_m,
@@ -8568,6 +8565,147 @@ void hc_down_frag_wmma_m8_f32(
     }
 }
 
+// High-half-only variant of `hc_down_frag_wmma_m8_f32` (halves H LDS + stores, skips residual low half).
+// Grid: `(112, 1, 1)`, Block: `(128, 1, 1)`, Dynamic LDS: `M * 656 * 2 B`.
+extern "C" __global__ __launch_bounds__(128)
+void hc_down_frag_wmma_hi_m8_f32(
+    const uint8_t* __restrict__ fn_frag,
+    const uint16_t* __restrict__ fn_sc,
+    const float* __restrict__ H_m,
+    float* __restrict__ sc_part,
+    float* __restrict__ sc_pss,
+    int num_rows,
+    int M
+) {
+    constexpr int kD = 2560;
+    constexpr int kS = 4;
+    constexpr int kW = 10240;
+    constexpr int kKC = 640;
+    constexpr int kSteps = 40;
+    constexpr int kPF = 8;
+    constexpr int kLD = 656;
+    constexpr int kGT = 3;
+    constexpr int kNGR = 7;
+    constexpr int kPadRows = 336;
+
+    extern __shared__ unsigned char smem[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+    const int half = lane >> 4;
+    const int blk = static_cast<int>(blockIdx.x);
+    const int Mu = __builtin_amdgcn_readfirstlane(M);
+
+    _Float16* const ahi = reinterpret_cast<_Float16*>(smem);
+
+    const int ntg = blk % kNGR;
+    const int s = (blk / kNGR) % kS;
+    const int kc = blk / (kNGR * kS);
+    const int nt = ntg * kGT + wave;
+    const bool work = (wave < kGT) && (nt * 16 < num_rows);
+
+    const uint4* const qp = reinterpret_cast<const uint4*>(fn_frag)
+        + (static_cast<size_t>(nt) * (kW >> 4) + static_cast<size_t>(s) * 160 + static_cast<size_t>(kc) * kSteps) * 16
+        + r16;
+    uint4 ring[kPF];
+    uint16_t sv[10];
+    if (work) {
+        const int sc_row = (nt * 16 + r16 < num_rows) ? (nt * 16 + r16) : (num_rows - 1);
+        const uint16_t* const sp = fn_sc + static_cast<size_t>(sc_row) * 160 + static_cast<size_t>(s) * 40 + static_cast<size_t>(kc) * 10;
+#pragma unroll
+        for (int f = 0; f < kPF; ++f) {
+            ring[f] = qp[static_cast<size_t>(f) * 16];
+        }
+#pragma unroll
+        for (int g = 0; g < 10; ++g) {
+            sv[g] = sp[g];
+        }
+    }
+
+    const float* const hs = H_m + static_cast<size_t>(s) * kD + static_cast<size_t>(kc) * kKC;
+    {
+        constexpr int V = kKC / 4;
+        const int total_h = Mu * V;
+        for (int idx = tid; idx < total_h; idx += 128) {
+            const int r = idx / V;
+            const int k4 = idx - r * V;
+            const float4 v = *reinterpret_cast<const float4*>(hs + static_cast<size_t>(r) * kW + k4 * 4);
+            typedef _Float16 h4_t __attribute__((ext_vector_type(4)));
+            const h4_t hi4 = {
+                static_cast<_Float16>(v.x),
+                static_cast<_Float16>(v.y),
+                static_cast<_Float16>(v.z),
+                static_cast<_Float16>(v.w)
+            };
+            *reinterpret_cast<h4_t*>(&ahi[static_cast<size_t>(r) * kLD + k4 * 4]) = hi4;
+        }
+    }
+    if (ntg == 0 && wave == 3) {
+        const int l = lane & 15;
+        const int half_w = lane >> 4;
+        for (int r = half_w; r < Mu; r += 2) {
+            float4 v[10];
+#pragma unroll
+            for (int j = 0; j < 10; ++j) {
+                v[j] = *reinterpret_cast<const float4*>(hs + static_cast<size_t>(r) * kW + (l + 16 * j) * 4);
+            }
+            float sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 10; ++j) {
+                sq = __builtin_fmaf(v[j].x, v[j].x, sq);
+                sq = __builtin_fmaf(v[j].y, v[j].y, sq);
+                sq = __builtin_fmaf(v[j].z, v[j].z, sq);
+                sq = __builtin_fmaf(v[j].w, v[j].w, sq);
+            }
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) {
+                sq += __shfl_xor(sq, o);
+            }
+            if (l == 0) {
+                sc_pss[(static_cast<size_t>(kc) * kS + s) * 8 + r] = sq;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (work) {
+        const bool live = (r16 < Mu);
+        const _Float16* const ar = ahi + static_cast<size_t>(live ? r16 : 0) * kLD;
+        f32x8 acc = {};
+#pragma unroll
+        for (int st0 = 0; st0 < kSteps; st0 += kPF) {
+#pragma unroll
+            for (int f = 0; f < kPF; ++f) {
+                const int st = st0 + f;
+                const f16x16 b_frag = hc8_dequant_u4_h16(ring[f], sv[st >> 2]);
+                f16x16 a_frag = {};
+                if (live) {
+                    a_frag = *reinterpret_cast<const f16x16*>(ar + st * 16);
+                }
+#if defined(__AMDGCN__)
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, b_frag, acc);
+#endif
+                if (st + kPF < kSteps) {
+                    ring[f] = qp[static_cast<size_t>(st + kPF) * 16];
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        const int out_col = nt * 16 + r16;
+        if (out_col < num_rows) {
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int r = 2 * z + half;
+                if (r < Mu) {
+                    sc_part[(static_cast<size_t>(kc * kS + s) * 8 + r) * kPadRows + out_col] = acc[z];
+                }
+            }
+        }
+    }
+}
+
 // S2d Step 2: Reduce K-chunks & streams, compute SiLU(t) hi/lo + block_inject gates.
 // Grid: `(4, 1, 1)`, Block: `(256, 1, 1)`, Zero atomics.
 extern "C" __global__ __launch_bounds__(256)
@@ -8723,6 +8861,106 @@ void hc_up_frag_wmma_m8_f32(
         const int r = 2 * z + half;
         if (r < Mu) {
             g_lds[((kh * 4 + s) * Mu + r) * 17 + r16] = acc[z] + acc[z + 4] * kInvResScale;
+        }
+    }
+    __syncthreads();
+
+    const int er = tid >> 4;
+    if (er < Mu) {
+        const int ec = tid & 15;
+        const int d_e = d0 + ec;
+        float mix = 0.0f;
+#pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const float gs = g_lds[(st * Mu + er) * 17 + ec] + g_lds[((4 + st) * Mu + er) * 17 + ec];
+            const float nrm = 1.0f + f16_bits_to_f32(norm_f16[static_cast<size_t>(st) * kD + d_e]);
+            const float hv = H_m[(static_cast<size_t>(er) * kS + st) * kD + d_e];
+            const float iv = sc_inv[er * kS + st];
+            mix += (1.0f / (1.0f + expf(-gs))) * hv * iv * nrm;
+        }
+        x_out_m[static_cast<size_t>(er) * kD + d_e] = f16_round_f32(mix * 0.25f);
+    }
+}
+
+// High-half-only variant of `hc_up_frag_wmma_m8_f32` (halves `t` LDS, ignores `sc_tlo`).
+// Grid: `(160, 1, 1)`, Block: `(256, 1, 1)`, Dynamic LDS: `M * (20 * 32 + 8 * 17 * 4) B`.
+extern "C" __global__ __launch_bounds__(256)
+void hc_up_frag_wmma_hi_m8_f32(
+    const uint8_t* __restrict__ up_frag,
+    const uint16_t* __restrict__ up_sc,
+    const uint16_t* __restrict__ norm_f16,
+    const float* __restrict__ H_m,
+    const float* __restrict__ sc_inv,
+    const _Float16* __restrict__ sc_thi,
+    const _Float16* __restrict__ sc_tlo,
+    float* __restrict__ x_out_m,
+    int M
+) {
+    constexpr int kD = 2560;
+    constexpr int kS = 4;
+    (void)sc_tlo;
+
+    extern __shared__ unsigned char smem[];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wave = tid >> 5;
+    const int lane = tid & 31;
+    const int r16 = lane & 15;
+    const int half = lane >> 4;
+    const int b = static_cast<int>(blockIdx.x);
+    const int Mu = __builtin_amdgcn_readfirstlane(M);
+
+    const int d0 = b * 16;
+    const int s = wave & 3;
+    const int kh = wave >> 2;
+    const size_t urow_tile = (static_cast<size_t>(s) * kD + d0) >> 4;
+    const int d_w = d0 + r16;
+
+    const uint4* const uqp = reinterpret_cast<const uint4*>(up_frag) + (urow_tile * 20 + kh * 10) * 16 + r16;
+    uint4 q_ring[4];
+    uint16_t sc_reg[5];
+#pragma unroll
+    for (int f = 0; f < 4; ++f) {
+        q_ring[f] = uqp[static_cast<size_t>(f) * 16];
+    }
+#pragma unroll
+    for (int gg = 0; gg < 5; ++gg) {
+        sc_reg[gg] = up_sc[(static_cast<size_t>(s) * 10 + kh * 5 + gg) * kD + d_w];
+    }
+
+    f16x16* const ts = reinterpret_cast<f16x16*>(smem);
+    float* const g_lds = reinterpret_cast<float*>(ts + static_cast<size_t>(Mu) * 20);
+
+    const int total_ts = Mu * 20;
+    for (int i = tid; i < total_ts; i += 256) {
+        ts[i] = *reinterpret_cast<const f16x16*>(sc_thi + static_cast<size_t>(i) * 16);
+    }
+    __syncthreads();
+
+    const bool live = (r16 < Mu);
+    const f16x16* const ar = ts + static_cast<size_t>(live ? r16 : 0) * 20 + kh * 10;
+    f32x8 acc = {};
+#pragma unroll
+    for (int st = 0; st < 10; ++st) {
+        const f16x16 bw = hc8_dequant_u4_h16(q_ring[st & 3], sc_reg[st >> 1]);
+        f16x16 a_frag = {};
+        if (live) {
+            a_frag = ar[st];
+        }
+#if defined(__AMDGCN__)
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag, bw, acc);
+#endif
+        if (st + 4 < 10) {
+            q_ring[st & 3] = uqp[static_cast<size_t>(st + 4) * 16];
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+        const int r = 2 * z + half;
+        if (r < Mu) {
+            g_lds[((kh * 4 + s) * Mu + r) * 17 + r16] = acc[z];
         }
     }
     __syncthreads();

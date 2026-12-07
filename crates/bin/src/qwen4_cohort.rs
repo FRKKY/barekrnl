@@ -247,7 +247,7 @@ impl Qwen4Session {
 
         let ple_target_layer = cfg.ple_layer_ids.first().map(|id| id.saturating_sub(1));
         let mut gdn_idx = 0usize;
-        let use_f16_state = self.adaptive.enabled && self.adaptive.gdn_f16;
+        let use_f16_state = self.adaptive.gdn_f16;
         let gdn_fused_k = if use_f16_state {
             "gdn_verify_fused_m_f16state_f32"
         } else {
@@ -469,7 +469,7 @@ impl Qwen4Session {
                         self.rt.launch_kernel(
                             gdn_fused_k,
                             (v_heads as u32, 1, 1),
-                            (256, 1, 1),
+                            (128, 1, 1),
                             0,
                             stream,
                             &mut gf_args,
@@ -770,7 +770,7 @@ impl Qwen4Session {
                         self.rt.launch_kernel(
                             gdn_fused_k,
                             (v_heads as u32, 1, 1),
-                            (256, 1, 1),
+                            (128, 1, 1),
                             0,
                             stream,
                             &mut cf_args,

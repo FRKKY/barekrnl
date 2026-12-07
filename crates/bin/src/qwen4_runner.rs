@@ -159,7 +159,7 @@ impl AdaptiveConfig {
         let active = enabled || std::env::var_os("BAREKRNL_ADAPTIVE").is_some();
         let mut cfg = Self {
             enabled: active,
-            gdn_f16: active,
+            gdn_f16: std::env::var_os("BAREKRNL_NO_GDN_F16").is_none(),
             ..Self::default()
         };
         if let Ok(v) = std::env::var("BAREKRNL_ADAPTIVE_TAU")
@@ -869,7 +869,7 @@ impl Qwen4Session {
             && s == 4
             && l == 320
             && m <= 336
-            && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
+            && std::env::var_os("BAREKRNL_HC_W2").is_some()
         {
             let mut f_frag = frag.ptr;
             let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1877,7 +1877,7 @@ impl Qwen4Session {
                 &mut ab_sk as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
             ];
-            let kname = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+            let kname = if self.adaptive.gdn_f16 {
                 "gdn_step_full_v2_f16state_f32"
             } else {
                 "gdn_step_full_v2_f32"
@@ -1978,7 +1978,7 @@ impl Qwen4Session {
             let aux = self.rt.aux_stream;
             self.rt.stream_wait_event(aux, self.ev_qkv)?;
             if use_fused {
-                let gdn_fused_k = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+                let gdn_fused_k = if self.adaptive.gdn_f16 {
                     "gdn_verify_fused_m_f16state_f32"
                 } else {
                     "gdn_verify_fused_m_f32"
@@ -2038,7 +2038,7 @@ impl Qwen4Session {
                 self.rt.launch_kernel(
                     gdn_fused_k,
                     (v_heads as u32, 1, 1),
-                    (256, 1, 1),
+                    (128, 1, 1),
                     0,
                     aux,
                     &mut f_args,

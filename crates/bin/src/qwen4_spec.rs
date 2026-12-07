@@ -318,7 +318,7 @@ fn ring_grid_max() -> u32 {
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .map(|v| v.max(1))
-            .unwrap_or(120)
+            .unwrap_or(80)
     })
 }
 
@@ -329,8 +329,10 @@ fn moe_sg_grid(m_toks: usize) -> u32 {
     {
         return v.clamp(20, 160);
     }
-    if m_toks <= 8 {
+    if m_toks <= 4 {
         40
+    } else if m_toks <= 8 {
+        60
     } else {
         120
     }
@@ -354,7 +356,7 @@ fn ssd_min_match() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|v| v.max(1))
-            .unwrap_or(3)
+            .unwrap_or(2)
     })
 }
 
@@ -1275,7 +1277,7 @@ fn run_hc_read_m_from(
         && s == 4
         && l == 320
         && hc.fn_q8.rows <= 336
-        && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
+        && std::env::var_os("BAREKRNL_HC_W2").is_some()
     {
         let mut f_frag = frag.ptr;
         let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1336,6 +1338,7 @@ fn run_hc_read_m_from(
         && hc.fn_q8.rows <= 336
         && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
     {
+        let use_hi_only = std::env::var_os("BAREKRNL_NO_HC_MIX_HI").is_none();
         let sc_base = sp.hc_w2_scratch.ptr;
         let mut f_frag = frag.ptr;
         let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1354,10 +1357,14 @@ fn run_hc_read_m_from(
             &mut mi as *mut _ as *mut c_void,
         ];
         session.rt.launch_kernel(
-            "hc_down_frag_wmma_m8_f32",
+            if use_hi_only {
+                "hc_down_frag_wmma_hi_m8_f32"
+            } else {
+                "hc_down_frag_wmma_m8_f32"
+            },
             (112, 1, 1),
             (128, 1, 1),
-            (2 * m_toks * 656 * 2) as u32,
+            ((if use_hi_only { 1 } else { 2 }) * m_toks * 656 * 2) as u32,
             stream,
             &mut dn_args,
         )?;
@@ -1411,10 +1418,14 @@ fn run_hc_read_m_from(
                 &mut mi as *mut _ as *mut c_void,
             ];
             session.rt.launch_kernel(
-                "hc_up_frag_wmma_m8_f32",
+                if use_hi_only {
+                    "hc_up_frag_wmma_hi_m8_f32"
+                } else {
+                    "hc_up_frag_wmma_m8_f32"
+                },
                 (160, 1, 1),
                 (256, 1, 1),
-                (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
+                (m_toks * ((if use_hi_only { 1 } else { 2 }) * 20 * 32 + 8 * 17 * 4)) as u32,
                 stream,
                 &mut up_args,
             )?;
@@ -1549,6 +1560,7 @@ fn run_hc_read_m_from(
         && hc.fn_q8.rows <= 336
         && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
     {
+        let use_hi_only = std::env::var_os("BAREKRNL_NO_HC_MIX_HI").is_none();
         let sc_base = sp.hc_w2_scratch.ptr;
         let mut f_frag = frag.ptr;
         let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1567,10 +1579,14 @@ fn run_hc_read_m_from(
             &mut mi as *mut _ as *mut c_void,
         ];
         session.rt.launch_kernel(
-            "hc_down_frag_wmma_m8_f32",
+            if use_hi_only {
+                "hc_down_frag_wmma_hi_m8_f32"
+            } else {
+                "hc_down_frag_wmma_m8_f32"
+            },
             (112, 1, 1),
             (128, 1, 1),
-            (2 * m_toks * 656 * 2) as u32,
+            ((if use_hi_only { 1 } else { 2 }) * m_toks * 656 * 2) as u32,
             stream,
             &mut dn_args,
         )?;
@@ -1624,10 +1640,14 @@ fn run_hc_read_m_from(
                 &mut mi as *mut _ as *mut c_void,
             ];
             session.rt.launch_kernel(
-                "hc_up_frag_wmma_m8_f32",
+                if use_hi_only {
+                    "hc_up_frag_wmma_hi_m8_f32"
+                } else {
+                    "hc_up_frag_wmma_m8_f32"
+                },
                 (160, 1, 1),
                 (256, 1, 1),
-                (m_toks * (2 * 20 * 32 + 8 * 17 * 4)) as u32,
+                (m_toks * ((if use_hi_only { 1 } else { 2 }) * 20 * 32 + 8 * 17 * 4)) as u32,
                 stream,
                 &mut up_args,
             )?;
@@ -2472,7 +2492,7 @@ pub(crate) fn run_moe_layer_m(
     } else {
         0.0f32
     };
-    let ak_opt = if adaptive_enabled && session.adaptive.enabled {
+    let ak_opt = if mtp_kmin.is_some_and(|mk| mk < top_k) || (adaptive_enabled && session.adaptive.enabled) {
         sp.active_k_m.ptr
     } else {
         0
@@ -2662,7 +2682,7 @@ impl Qwen4Session {
         let prev_bank = sp.gdn_io_bank ^ 1;
         let cur_bank = sp.gdn_io_bank;
         let is_fused = sp.pending_gdn_fused;
-        let use_f16_state = adaptive.enabled && adaptive.gdn_f16;
+        let use_f16_state = adaptive.gdn_f16;
         let cfg = &model.cfg;
         let mut hidden_i = cfg.hidden_size as i32;
         let mut khi = cfg.linear_num_key_heads as i32;
@@ -2743,7 +2763,7 @@ impl Qwen4Session {
                     rt.launch_kernel(
                         kname,
                         (cfg.linear_num_value_heads as u32, 1, 1),
-                        (256, 1, 1),
+                        (128, 1, 1),
                         0,
                         stream,
                         &mut f_args,
@@ -2986,7 +3006,6 @@ impl Qwen4Session {
 
         self.rt.sync_stream_fast()?;
         let will_use_fused_gdn = m_toks <= 8
-            && std::env::var_os("BAREKRNL_GDN_FUSED").is_some()
             && std::env::var_os("BAREKRNL_GDN_UNFUSED").is_none()
             && std::env::var_os("BAREKRNL_NO_GDN_FUSED").is_none();
         {
@@ -3549,7 +3568,7 @@ impl Qwen4Session {
                         && std::env::var_os("BAREKRNL_NO_GDN_FUSED").is_none();
                     if use_fused_gdn {
                         prof_mark(&mut gpu_prof, 2)?;
-                        let gdn_fused_k = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+                        let gdn_fused_k = if self.adaptive.gdn_f16 {
                             "gdn_verify_fused_m_f16state_f32"
                         } else {
                             "gdn_verify_fused_m_f32"
@@ -3608,7 +3627,7 @@ impl Qwen4Session {
                         self.rt.launch_kernel(
                             gdn_fused_k,
                             (v_heads as u32, 1, 1),
-                            (256, 1, 1),
+                            (128, 1, 1),
                             0,
                             gdn_stream,
                             &mut f_args,
@@ -3772,7 +3791,7 @@ impl Qwen4Session {
                             &mut mi as *mut _ as *mut c_void,
                             &mut eps as *mut _ as *mut c_void,
                         ];
-                        let gdn_k = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+                        let gdn_k = if self.adaptive.gdn_f16 {
                             "gdn_step_verify_deferred_m_f16state_f32"
                         } else {
                             "gdn_step_verify_deferred_m_f32"
@@ -5981,7 +6000,7 @@ impl Qwen4Session {
                 GRAPH_MTP_CAPTURE_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             }
 
-            let conf_mode = std::env::var_os("BAREKRNL_MTP_CONF").is_some();
+            let conf_mode = std::env::var_os("BAREKRNL_MTP_NO_CONF").is_none();
             if conf_mode {
                 let tau: f32 = std::env::var("BAREKRNL_MTP_TAU")
                     .ok()
@@ -5990,11 +6009,11 @@ impl Qwen4Session {
                 let tau_step: f32 = std::env::var("BAREKRNL_MTP_TAU_STEP")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.20);
+                    .unwrap_or(0.35);
                 let min_k: usize = std::env::var("BAREKRNL_MTP_MIN_K")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1)
+                    .unwrap_or(2)
                     .min(k_steps);
                 let cum_p_thresh: Option<f32> = std::env::var("BAREKRNL_MTP_CUM_P")
                     .ok()
@@ -6559,7 +6578,7 @@ impl Qwen4Session {
         let meta_dev = sp.batch_meta_uma.dev_ptr();
         self.rt.sync_stream_fast()?;
 
-        let m_hi = max_m.clamp(1, VERIFY_MAX_M.min(9));
+        let m_hi = max_m.clamp(1, VERIFY_MAX_M.min(8));
         for m in 1..=m_hi {
             if self.pos + m > self.max_seq {
                 break;
@@ -6671,27 +6690,27 @@ impl Qwen4Session {
             GRAPH_MTP_CAPTURES.store(0, std::sync::atomic::Ordering::Relaxed);
             GRAPH_MTP_CAPTURE_NS.store(0, std::sync::atomic::Ordering::Relaxed);
         }
-        let conf_mode = std::env::var_os("BAREKRNL_MTP_CONF").is_some();
+        let conf_mode = std::env::var_os("BAREKRNL_MTP_NO_CONF").is_none();
         let max_mtp_env = std::env::var("BAREKRNL_MTP_MAX_K")
             .ok()
             .and_then(|s| s.parse::<usize>().ok());
         let max_mtp_cap = if let Some(explicit) = max_mtp_env {
             explicit.clamp(1, (VERIFY_MAX_M - 1).min(12))
         } else if conf_mode {
-            draft_k.clamp(1, (VERIFY_MAX_M - 1).min(12))
+            draft_k.clamp(1, 5)
         } else {
-            draft_k.clamp(1, 4)
+            draft_k.clamp(1, 6)
         };
         let max_ssd_k = if conf_mode {
-            draft_k.clamp(1, VERIFY_MAX_M - 1)
+            draft_k.clamp(1, 7)
         } else {
             max_mtp_cap
         };
         let min_mtp_k = 2usize.min(max_mtp_cap);
         let mut cur_mtp_k = if conf_mode {
-            max_mtp_cap.min(8.max(min_mtp_k))
+            max_mtp_cap.min(5.max(min_mtp_k))
         } else {
-            max_mtp_cap.clamp(min_mtp_k, 4.max(min_mtp_k))
+            max_mtp_cap
         };
         let mut total_proposed = 0usize;
         let mut total_accepted_drafts = 0usize;

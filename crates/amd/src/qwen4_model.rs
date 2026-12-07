@@ -688,7 +688,7 @@ fn alloc_hc_up_q8(
     let scales_f16 = Arc::new(HipDevBuf::alloc_from_arena(api.clone(), arena.clone(), rows * (cols / scale_grp) * 2, 256)?);
     *total_bytes += data_i8.bytes + scales_f16.bytes;
     let use_frag_hc = std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
-        || std::env::var_os("BAREKRNL_NO_HC_W2").is_none();
+        || std::env::var_os("BAREKRNL_HC_W2").is_some();
     let up_q8_frag = if !use_q4 && packed && use_frag_hc {
         let frag = Arc::new(HipDevBuf::alloc_from_arena(api.clone(), arena.clone(), rows * cols, 256)?);
         *total_bytes += frag.bytes;
@@ -772,7 +772,7 @@ fn alloc_hc_mixer(
     let scales_f16 = Arc::new(HipDevBuf::alloc_from_arena(api.clone(), arena.clone(), fn_rows * (w_dim / 64) * 2, 256)?);
     *total_bytes += data_i8.bytes + scales_f16.bytes;
     let use_frag_hc = std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
-        || std::env::var_os("BAREKRNL_NO_HC_W2").is_none();
+        || std::env::var_os("BAREKRNL_HC_W2").is_some();
     let fn_q8_frag = if !use_q4 && w_dim.is_multiple_of(64) && d_dim.is_multiple_of(64) && use_frag_hc {
         let frag = Arc::new(HipDevBuf::alloc_from_arena(
             api.clone(),
@@ -1292,7 +1292,7 @@ impl Qwen4GpuModel {
         let t_p2 = Instant::now();
         // Account for slab alignment transitions (~32 slabs * 4 MiB max padding) and fragment-order HC buffers.
         let frag_pad = if std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
-            || std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
+            || std::env::var_os("BAREKRNL_HC_W2").is_some()
         {
             1408 * 1024 * 1024
         } else {

@@ -923,13 +923,13 @@ fn prefill_iu4_layer_enabled(layer_idx: usize, num_layers: usize) -> bool {
     let skip_first = std::env::var("BAREKRNL_IU4_SKIP_FIRST")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(1);
+        .unwrap_or(0);
     layer_idx >= skip_first && layer_idx + 1 < num_layers
 }
 
 #[inline]
 fn prefill_iu4_true_g128() -> bool {
-    std::env::var_os("BAREKRNL_IU4_G128").is_some()
+    std::env::var_os("BAREKRNL_NO_IU4_G128").is_none()
 }
 
 #[allow(dead_code)]
@@ -2751,8 +2751,7 @@ fn run_moe_prefill(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0)
                 .min((b_toks * top_k) / 192);
-            let use_nb_192 = (b_toks <= 256 && std::env::var_os("BAREKRNL_MOE_192_OLD").is_none())
-                || std::env::var_os("BAREKRNL_MOE_192_NB").is_some();
+            let use_nb_192 = std::env::var_os("BAREKRNL_MOE_192_OLD").is_none();
             let (g192_k, u192_k, d192_k) = if use_nb_192 {
                 (
                     "exl3_wmma_moe_gate_192_nb_k4_k",
@@ -5411,11 +5410,10 @@ impl Qwen4Session {
                         && pf.moe_xh_u.bytes >= 2 * wy_wu_bytes
                         && pf.y_moe.bytes >= wy_m_bytes + wy_gl_bytes;
                     let use_scan_vt = !ref_gdn && !can_wy && b_toks > 64 && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
-                    let use_f16_gdn_state = self.adaptive.enabled && self.adaptive.gdn_f16;
+                    let use_f16_gdn_state = self.adaptive.gdn_f16;
                     let use_gdn_f16io = b_toks > 64
                         && !ref_gdn
                         && !can_wy
-                        && !use_f16_gdn_state
                         && use_scan_vt
                         && self.rt.api.has_hipblaslt()
                         && std::env::var_os("BAREKRNL_GDN_FP32").is_none();
@@ -5539,7 +5537,7 @@ impl Qwen4Session {
                             &mut bi as *mut _ as *mut c_void,
                             &mut eps as *mut _ as *mut c_void,
                         ];
-                        let gdn_k = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+                        let gdn_k = if self.adaptive.gdn_f16 {
                             "gdn_step_verify_m_f16state_f32"
                         } else {
                             "gdn_step_verify_m_f32"
@@ -5592,7 +5590,7 @@ impl Qwen4Session {
                                 &mut vhi as *mut _ as *mut c_void,
                                 &mut bi as *mut _ as *mut c_void,
                             ];
-                            let recur_k = if self.adaptive.enabled && self.adaptive.gdn_f16 {
+                            let recur_k = if self.adaptive.gdn_f16 {
                                 "gdn_wy_recur_chunk_f16state_f32"
                             } else {
                                 "gdn_wy_recur_chunk_f32"
@@ -5663,6 +5661,7 @@ impl Qwen4Session {
                             )?;
                         } else {
                             let use_gdn_f32qk = use_gdn_f16io
+                                && !use_f16_gdn_state
                                 && std::env::var_os("BAREKRNL_GDN_F32QK").is_some();
                             let mut v_t_zero = 0u64;
                             let prep_gx = (kh + 1) as u32;
@@ -5723,14 +5722,17 @@ impl Qwen4Session {
                             let (scan_k, scan_gx, scan_bx) = if use_gdn_f32qk {
                                 ("gdn_scan_prefill_f32qk_f16vo_k", (vh * 4) as u32, 128u32)
                             } else if use_gdn_f16io
+                                && !use_f16_gdn_state
                                 && std::env::var_os("BAREKRNL_GDN_V2").is_some()
                                 && std::env::var_os("BAREKRNL_GDN_WMMA16").is_none()
                             {
                                 ("gdn_scan_prefill_f16io_v2_k", (vh * 8) as u32, 64u32)
-                            } else if use_gdn_f16io && std::env::var_os("BAREKRNL_GDN_WMMA16").is_some() {
+                            } else if use_gdn_f16io && !use_f16_gdn_state && std::env::var_os("BAREKRNL_GDN_WMMA16").is_some() {
                                 ("gdn_scan_wmma16_f16io_f32", (vh * 4) as u32, 64u32)
-                            } else if use_gdn_f16io && std::env::var_os("BAREKRNL_GDN_W32").is_some() {
+                            } else if use_gdn_f16io && !use_f16_gdn_state && std::env::var_os("BAREKRNL_GDN_W32").is_some() {
                                 ("gdn_scan_prefill_f16io_w32_k", (vh * 16) as u32, 32u32)
+                            } else if use_gdn_f16io && use_f16_gdn_state {
+                                ("gdn_scan_prefill_f16io_f16state_f32", (vh * 4) as u32, 128u32)
                             } else if use_gdn_f16io {
                                 ("gdn_scan_prefill_f16io_f32", (vh * 4) as u32, 128u32)
                             } else if use_f16_gdn_state {
@@ -5740,6 +5742,7 @@ impl Qwen4Session {
                             };
                             if scan_k == "gdn_scan_prefill_f32qk_f16vo_k"
                                 || scan_k == "gdn_scan_prefill_f16io_f32"
+                                || scan_k == "gdn_scan_prefill_f16io_f16state_f32"
                                 || scan_k == "gdn_scan_prefill_f16io_w32_k"
                                 || scan_k == "gdn_scan_prefill_f16io_v2_k"
                                 || scan_k == "gdn_scan_wmma16_f16io_f32"
@@ -7254,7 +7257,6 @@ impl Qwen4Session {
                 && raw_end > aligned_penult
                 && (raw_end - cur) > 64
                 && (aligned_penult - cur).is_multiple_of(128)
-                && (!self.adaptive.enabled || !self.adaptive.gdn_f16)
                 && self.rt.api.has_hipblaslt()
                 && std::env::var_os("BAREKRNL_GDN_WY").is_none()
                 && std::env::var_os("BAREKRNL_PF_REF_GDN").is_none()

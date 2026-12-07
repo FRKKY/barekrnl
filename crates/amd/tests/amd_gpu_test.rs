@@ -4615,7 +4615,7 @@ fn test_gdn_verify_fused_parity() {
             rt.launch_kernel(
                 "gdn_verify_fused_m_f32",
                 (vh as u32, 1, 1),
-                (256, 1, 1),
+                (128, 1, 1),
                 0,
                 st,
                 &mut fa0,
@@ -4887,7 +4887,7 @@ fn test_gdn_verify_fused_parity() {
         rt.launch_kernel(
             "gdn_verify_fused_m_f32",
             (vh as u32, 1, 1),
-            (256, 1, 1),
+            (128, 1, 1),
             0,
             st,
             &mut fa,
