@@ -49,6 +49,8 @@ enum Cmd {
         addons: Vec<String>,
         #[arg(long = "addons-dir")]
         addons_dir: Option<PathBuf>,
+        #[arg(long = "draft-model")]
+        draft_model: Option<PathBuf>,
     },
     /// Run live GPU roofline bandwidth & end-to-end tok/s benchmark
     Bench {
@@ -121,6 +123,8 @@ enum Cmd {
         addons: Vec<String>,
         #[arg(long = "addons-dir")]
         addons_dir: Option<PathBuf>,
+        #[arg(long = "draft-model")]
+        draft_model: Option<PathBuf>,
     },
     /// Sweep per-layer adaptive routing thresholds (tau / k_min / gdn_f16 / hc_q4) for KLD < 5e-4
     Calibrate {
@@ -359,13 +363,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             gate_all,
             addons,
             addons_dir,
+            draft_model,
         } => {
             let rt = HipRuntime::init(None)?;
             let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive);
             let hc_q4 = std::env::var_os("BAREKRNL_NO_HC_Q4").is_none()
                 && (std::env::var_os("BAREKRNL_HC_Q4").is_some()
                     || (acfg.enabled && std::env::var_os("BAREKRNL_ADAPTIVE_HC_Q4").is_some()));
-            let load_mtp = speculative && spec_mode != "ssd";
+            let has_dflash = draft_model.is_some() || addons_contain_dflash(&addons, addons_dir.as_ref());
+            let load_mtp = speculative && !has_dflash && spec_mode != "ssd" && spec_mode != "dflash";
             let q4 = std::sync::Arc::new(barekrnl_amd::qwen4_model::Qwen4GpuModel::load_with_options(
                 &model,
                 rt.clone(),
@@ -389,7 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 expand_len + max_tokens + 64,
                 acfg,
             )?;
-            if let Some(plan) = load_startup_addons(&addons, addons_dir.as_ref(), &model, &mut sess)? {
+            if let Some(plan) = load_startup_addons(&addons, addons_dir.as_ref(), draft_model.as_deref(), &model, &mut sess)? {
                 sess.set_active_addons(plan)?;
             }
             let make_tokens = |n: usize| -> Vec<u32> {
@@ -673,6 +679,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             adaptive,
             addons,
             addons_dir,
+            draft_model,
         } => {
             let is_strata = !no_hip && barekrnl_core::formats::strata::is_strata_pack(&model);
             let is_qwen4 = !no_hip
@@ -720,7 +727,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else if is_qwen4 {
                 let rt = HipRuntime::init(None)?;
                 let acfg = barekrnl::qwen4_runner::AdaptiveConfig::from_flag(adaptive || !strict);
-                let load_mtp = spec.as_deref().is_none_or(|s| s == "auto" || s == "mtp");
+                let has_dflash = draft_model.is_some() || addons_contain_dflash(&addons, addons_dir.as_ref());
+                let load_mtp = spec.as_deref().is_none_or(|s| {
+                    s == "auto" || s == "mtp" || (s != "ssd" && s != "dflash" && !has_dflash)
+                });
                 let q4 = std::sync::Arc::new(barekrnl_amd::qwen4_model::Qwen4GpuModel::load_with_options(
                     &model,
                     rt.clone(),
@@ -737,7 +747,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
                 let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4.clone(), max_ctx, acfg)?;
-                let _ = load_startup_addons(&addons, addons_dir.as_ref(), &model, &mut sess)?;
+                let _ = load_startup_addons(&addons, addons_dir.as_ref(), draft_model.as_deref(), &model, &mut sess)?;
                 sess.ensure_spec_state()?;
                 sess.ensure_prefill_workspace(512)?;
                 let mid = model_id.unwrap_or_else(|| {
@@ -783,16 +793,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn addons_contain_dflash(specs_raw: &[String], addons_dir: Option<&PathBuf>) -> bool {
+    use barekrnl_amd::qwen4_dflash::is_dflash2_dir;
+    if let Some(dir) = addons_dir
+        && let Ok(rd) = std::fs::read_dir(dir)
+        && rd.flatten().any(|e| is_dflash2_dir(&e.path()))
+    {
+        return true;
+    }
+    for raw in specs_raw {
+        for part in raw.split(',') {
+            let p = std::path::Path::new(part.trim());
+            if is_dflash2_dir(p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn load_startup_addons(
     specs_raw: &[String],
     addons_dir: Option<&PathBuf>,
+    draft_model: Option<&std::path::Path>,
     model_dir: &std::path::Path,
     sess: &mut barekrnl::qwen4_runner::Qwen4Session,
 ) -> Result<Option<barekrnl_amd::qwen4_addons::ActiveAddonPlan>, Box<dyn std::error::Error>> {
     use barekrnl_amd::qwen4_addons::{AddonKind, AddonSpec, LoadedOutcome, RequestAddonOverrides};
+    use barekrnl_amd::qwen4_dflash::{DFlash2Model, is_dflash2_dir};
 
+    let mut dflash_dir: Option<PathBuf> = draft_model.map(|p| p.to_path_buf());
     let init_ple = model_dir.join("ngram_embedding.safetensors");
-    {
+    let plan = {
         let mut reg = sess.addons.write().map_err(|_| "addons rwlock poisoned")?;
         if init_ple.is_file() {
             reg.set_initial_ple(&init_ple);
@@ -805,6 +837,12 @@ fn load_startup_addons(
             for p in entries {
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if fname.starts_with('.') {
+                    continue;
+                }
+                if is_dflash2_dir(&p) {
+                    if dflash_dir.is_none() {
+                        dflash_dir = Some(p);
+                    }
                     continue;
                 }
                 if p.is_dir() || fname.ends_with(".gguf") || fname.ends_with(".safetensors") || fname.ends_with(".f32") {
@@ -823,6 +861,13 @@ fn load_startup_addons(
             }
         }
         for raw in specs_raw {
+            let p_direct = PathBuf::from(raw.trim());
+            if is_dflash2_dir(&p_direct) {
+                if dflash_dir.is_none() {
+                    dflash_dir = Some(p_direct);
+                }
+                continue;
+            }
             for spec in AddonSpec::parse_list(raw)? {
                 match reg.load_spec(&spec)? {
                     LoadedOutcome::Ple { table, .. } => {
@@ -834,21 +879,36 @@ fn load_startup_addons(
                     LoadedOutcome::Lora(n) => {
                         eprintln!("[barekrnl] loaded LoRA addon `{n}`");
                     }
+                    LoadedOutcome::Loop(n) => {
+                        eprintln!("[barekrnl] loaded Loop adapter `{n}`");
+                    }
                 }
             }
         }
         let snap = reg.snapshot();
-        if !snap.steering.is_empty() || !snap.loras.is_empty() {
+        if !snap.steering.is_empty() || !snap.loras.is_empty() || !snap.loops.is_empty() {
             eprintln!(
-                "[barekrnl] active addon registry: {} steering, {} loras, ple={}",
+                "[barekrnl] active addon registry: {} steering, {} loras, {} loops, ple={}",
                 snap.steering.len(),
                 snap.loras.len(),
+                snap.loops.len(),
                 snap.ple.is_some()
             );
         }
-        let plan = reg.resolve_request_plan(&RequestAddonOverrides::default())?;
-        Ok(Some(plan))
+        reg.resolve_request_plan(&RequestAddonOverrides::default())?
+    };
+    if let Some(df_path) = dflash_dir {
+        let df_model = std::sync::Arc::new(DFlash2Model::load(sess.rt.api.clone(), &df_path)?);
+        eprintln!(
+            "[barekrnl] loaded DFlash2 drafter `{}` (layers={}, block={}, tap={})",
+            df_path.display(),
+            df_model.cfg.num_hidden_layers,
+            df_model.cfg.block_size,
+            df_model.tap_mode.as_str()
+        );
+        sess.attach_dflash2(df_model)?;
     }
+    Ok(Some(plan))
 }
 
 #[cfg(test)]

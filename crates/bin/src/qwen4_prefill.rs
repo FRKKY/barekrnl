@@ -4926,14 +4926,16 @@ impl Qwen4Session {
         Ok(())
     }
 
-    pub(crate) fn run_prefill_chunk_with_ckpt_mode(
+    pub(crate) fn run_prefill_chunk_with_ckpt_mode_ex(
         &mut self,
         tokens: &[u32],
         compute_last_logits: bool,
         mid_ckpt_offset: Option<usize>,
         keep_all_h: bool,
+        want_dflash: bool,
     ) -> Result<(u32, f32), String> {
-        self.run_prefill_chunk_diag_ex(tokens, compute_last_logits, None, mid_ckpt_offset, keep_all_h)
+        let df_from = if want_dflash { Some(0) } else { None };
+        self.run_prefill_chunk_diag_ex(tokens, compute_last_logits, None, mid_ckpt_offset, keep_all_h, df_from)
     }
 
     fn run_prefill_chunk_diag(
@@ -4943,7 +4945,7 @@ impl Qwen4Session {
         diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
         mid_ckpt_offset: Option<usize>,
     ) -> Result<(u32, f32), String> {
-        self.run_prefill_chunk_diag_ex(tokens, compute_last_logits, diag_out, mid_ckpt_offset, false)
+        self.run_prefill_chunk_diag_ex(tokens, compute_last_logits, diag_out, mid_ckpt_offset, false, Some(0))
     }
 
     fn run_prefill_chunk_diag_ex(
@@ -4953,6 +4955,7 @@ impl Qwen4Session {
         mut diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
         mid_ckpt_offset: Option<usize>,
         keep_all_h: bool,
+        dflash_from_pos: Option<usize>,
     ) -> Result<(u32, f32), String> {
         let trace = std::env::var_os("BAREKRNL_PREFILL_TRACE").is_some();
         let b_toks = tokens.len();
@@ -4965,6 +4968,14 @@ impl Qwen4Session {
         }
         let needed_blocks = (pos0 + b_toks).div_ceil(self.model.cfg.indexer_compress_ratio.max(1));
         self.ensure_kv_capacity(pos0 + b_toks)?;
+        self.ensure_loop_workspace(b_toks)?;
+        if dflash_from_pos.is_some()
+            && let Some(ref df_model) = self.dflash_model
+            && !self.active_addons.has_forward_mods()
+            && let Some(ref mut df_st) = self.dflash_state
+        {
+            df_st.ensure_aux_cap(&self.rt, df_model, b_toks)?;
+        }
         if let Some(ref mut pf_mut) = self.prefill {
             pf_mut.ensure_idx_scores_blocks(&self.rt, needed_blocks)?;
         }
@@ -5157,10 +5168,61 @@ impl Qwen4Session {
         };
         dump_last_h("embed".into(), false, &mut diag_out)?;
 
-        let mut gdn_idx = 0usize;
         let n_layers = self.model.layers.len();
+        let gdn_index_of: Vec<usize> = {
+            let mut v = Vec::with_capacity(n_layers);
+            let mut gc = 0usize;
+            for ly in &self.model.layers {
+                v.push(gc);
+                if matches!(ly.attn, Qwen4AttnWeights::Gdn { .. }) {
+                    gc += 1;
+                }
+            }
+            v
+        };
+        let loop_geom = self.loop_geometry();
+        let mut sched: Vec<(Option<usize>, usize)> = Vec::with_capacity(n_layers + 24);
+        if let Some((_, l_start, l_stop, passes, _)) = loop_geom {
+            for ll in 0..l_start {
+                sched.push((None, ll));
+            }
+            for p in 0..passes {
+                for ll in l_start..l_stop {
+                    sched.push((Some(p), ll));
+                }
+            }
+            for ll in l_stop..n_layers {
+                sched.push((None, ll));
+            }
+        } else {
+            for ll in 0..n_layers {
+                sched.push((None, ll));
+            }
+        }
+        struct LoopPassResetGuard<'a>(&'a std::cell::Cell<usize>);
+        impl Drop for LoopPassResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(0);
+            }
+        }
+        let loop_pass_guard = LoopPassResetGuard(&self.loop_pass_cur);
+        if let Some((_, l_start, _, _, _)) = loop_geom {
+            self.loop_start_cur.set(l_start);
+        }
+        let dflash_taps = if dflash_from_pos.is_some() && !self.active_addons.has_forward_mods() {
+            self.dflash_model
+                .as_ref()
+                .zip(self.dflash_state.as_ref())
+                .map(|(m, st)| (m.tap_mode, &m.cfg.target_layer_ids, st.aux_buf_f32.ptr))
+        } else {
+            None
+        };
         let mut hc_prepacked = false;
-        let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() { 0u64 } else { pf.x_chunk.ptr };
+        let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() {
+            0u64
+        } else {
+            pf.x_chunk.ptr
+        };
         let prepack_next = b_toks > 64
             && self.rt.api.has_hipblaslt()
             && !self.active_addons.has_forward_mods();
@@ -5187,7 +5249,23 @@ impl Qwen4Session {
         }
         let mut t_stage = Instant::now();
         let mut last_h_in_hbuf = false;
-        for l in 0..n_layers {
+        for (pass_opt, l) in sched {
+            self.loop_pass_cur.set(pass_opt.unwrap_or(0));
+            if let Some((lp_idx, l_start, _, _, _)) = loop_geom
+                && let Some(p) = pass_opt
+                && l == l_start
+            {
+                if p == 0 {
+                    let anchor_ptr = self.loop_anchor_buf.as_ref().ok_or("missing loop_anchor_buf")?.ptr;
+                    self.copy_h_dtod(anchor_ptr, pf.h_chunk.ptr, b_toks, stream)?;
+                } else {
+                    if p == 1 {
+                        let exit_ptr = self.loop_exit_buf.as_ref().ok_or("missing loop_exit_buf")?.ptr;
+                        self.copy_h_dtod(exit_ptr, pf.h_chunk.ptr, b_toks, stream)?;
+                    }
+                    self.run_loop_enter_on(lp_idx, pf.h_chunk.ptr, b_toks, stream)?;
+                }
+            }
             let mut l47_row0_ready = false;
             let h_f16_active = use_h_f16 && l >= min_hf16_layer;
             let layer = &self.model.layers[l];
@@ -5431,7 +5509,14 @@ impl Qwen4Session {
                 dump_last_h(format!("l{l}_ple"), false, &mut diag_out)?;
             }
 
-            run_hc_read_prefill(self, pf, &layer.attn_hc, x_chunk_opt, b_toks, hc_prepacked, stream)?;
+            let x_chunk_layer = if pass_opt.unwrap_or(0) == 0
+                && dflash_taps.is_some_and(|(tm, tids, _)| tm.match_tap(tids, l, false).is_some())
+            {
+                pf.x_chunk.ptr
+            } else {
+                x_chunk_opt
+            };
+            run_hc_read_prefill(self, pf, &layer.attn_hc, x_chunk_layer, b_toks, hc_prepacked, stream)?;
             if stage_prof {
                 self.rt.sync_stream_fast()?;
                 let dt = t_stage.elapsed().as_nanos() as u64;
@@ -5439,8 +5524,37 @@ impl Qwen4Session {
                 t_stage = Instant::now();
             }
             trace_sync(&self.rt, trace, format!("L{l} attn_hc"))?;
+            if pass_opt.unwrap_or(0) == 0
+                && let Some((tm, tids, aux_ptr)) = dflash_taps
+                && let Some(tap_idx) = tm.match_tap(tids, l, false)
+            {
+                let (mut xp, mut ap, mut bi_i, mut d_i, mut kt_i, mut ti_i) = (
+                    pf.x_chunk.ptr,
+                    aux_ptr,
+                    b_toks as i32,
+                    d as i32,
+                    tids.len() as i32,
+                    tap_idx as i32,
+                );
+                let mut t_args = [
+                    &mut xp as *mut _ as *mut c_void,
+                    &mut ap as *mut _ as *mut c_void,
+                    &mut bi_i as *mut _ as *mut c_void,
+                    &mut d_i as *mut _ as *mut c_void,
+                    &mut kt_i as *mut _ as *mut c_void,
+                    &mut ti_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "dflash_tap_copy_f32",
+                    (b_toks as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut t_args,
+                )?;
+            }
 
-            match (&layer.attn, &self.attn_states[l]) {
+            match (&layer.attn, self.attn_state(l)) {
                 (
                     Qwen4AttnWeights::Gdn {
                         in_proj_qkv,
@@ -5820,7 +5934,7 @@ impl Qwen4Session {
                     );
                     let (mut ck_hist_ptr, mut ck_hist_len) = if use_gdn_f16io {
                         if let Some(ck) = mid_ckpt_offset {
-                            (pf.ckpt_conv_hists[gdn_idx].ptr, ck as i32)
+                            (pf.ckpt_conv_hists[gdn_index_of[l]].ptr, ck as i32)
                         } else {
                             (0u64, 0i32)
                         }
@@ -6002,7 +6116,7 @@ impl Qwen4Session {
 
                             let mut out_hb_flag = 1i32;
                             let (mut ck_state_ptr, mut ck_state_len) = if let Some(ck) = mid_ckpt_offset {
-                                (pf.ckpt_gdn_states[gdn_idx].ptr, ck as i32)
+                                (pf.ckpt_gdn_states[gdn_index_of[l]].ptr, ck as i32)
                             } else {
                                 (0u64, 0i32)
                             };
@@ -6082,7 +6196,7 @@ impl Qwen4Session {
                             };
                             let (mut ck_state_ptr, mut ck_state_len) = if use_gdn_f16io {
                                 if let Some(ck) = mid_ckpt_offset {
-                                    (pf.ckpt_gdn_states[gdn_idx].ptr, ck as i32)
+                                    (pf.ckpt_gdn_states[gdn_index_of[l]].ptr, ck as i32)
                                 } else {
                                     (0u64, 0i32)
                                 }
@@ -6493,7 +6607,6 @@ impl Qwen4Session {
                         gdn_ns += dt;
                         t_stage = Instant::now();
                     }
-                    gdn_idx += 1;
                 }
                 (
                     Qwen4AttnWeights::Qsa {
@@ -7681,6 +7794,65 @@ impl Qwen4Session {
                 }
                 t_stage = Instant::now();
             }
+            if let Some((lp_idx, l_start, l_stop, passes, exit_str)) = loop_geom
+                && let Some(p) = pass_opt
+            {
+                if (l - l_start) % 4 == 3 {
+                    let tap = (l - l_start) / 4;
+                    if p == 0 {
+                        let tptr = self.loop_taps_bufs[tap].ptr;
+                        self.copy_h_dtod(tptr, pf.h_chunk.ptr, b_toks, stream)?;
+                    } else {
+                        self.run_loop_mix_on(lp_idx, tap, pf.h_chunk.ptr, b_toks, stream)?;
+                    }
+                }
+                if p + 1 == passes && l + 1 == l_stop {
+                    self.loop_pass_cur.set(0);
+                    if (exit_str - 1.0).abs() > 1e-6 {
+                        self.run_loop_blend_exit_on(pf.h_chunk.ptr, b_toks, exit_str, stream)?;
+                    }
+                }
+            }
+            if pass_opt.unwrap_or(0) == 0
+                && let Some((tm, tids, aux_ptr)) = dflash_taps
+                && let Some(tap_idx) = tm.match_tap(tids, l, true)
+            {
+                let (mut h32, mut h16) = if last_h_in_hbuf {
+                    (self.h_buf.ptr, 0u64)
+                } else if h_f16_active {
+                    (0u64, pf.hc_up_logits_f16.ptr)
+                } else {
+                    (pf.h_chunk.ptr, 0u64)
+                };
+                let (mut ap, mut mi_i, mut si_i, mut di_i, mut mp_i, mut kt_i, mut ti_i) = (
+                    aux_ptr,
+                    if last_h_in_hbuf { 1 } else { b_toks as i32 },
+                    s as i32,
+                    d as i32,
+                    b_toks as i32,
+                    tids.len() as i32,
+                    tap_idx as i32,
+                );
+                let mut m_args = [
+                    &mut h32 as *mut _ as *mut c_void,
+                    &mut h16 as *mut _ as *mut c_void,
+                    &mut ap as *mut _ as *mut c_void,
+                    &mut mi_i as *mut _ as *mut c_void,
+                    &mut si_i as *mut _ as *mut c_void,
+                    &mut di_i as *mut _ as *mut c_void,
+                    &mut mp_i as *mut _ as *mut c_void,
+                    &mut kt_i as *mut _ as *mut c_void,
+                    &mut ti_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "dflash_tap_hc_mean_f32",
+                    (mi_i as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut m_args,
+                )?;
+            }
             hc_prepacked = prepack_after_moe;
             if last_h_in_hbuf {
                 if let Some(vec) = diag_out.as_deref_mut() {
@@ -7694,7 +7866,8 @@ impl Qwen4Session {
                 dump_last_h(format!("l{l}_moe"), h_f16_active, &mut diag_out)?;
             }
         }
-        let _ = gdn_idx;
+        drop(loop_pass_guard);
+        self.loop_pass_cur.set(0);
         let t_fin0 = Instant::now();
 
         if keep_all_h && use_h_f16 && n_layers > min_hf16_layer {
@@ -7809,6 +7982,17 @@ impl Qwen4Session {
         self.resident_tokens.truncate(pos0);
         self.resident_tokens.extend_from_slice(tokens);
         self.pos += b_toks;
+        if let (Some(tail_pos), Some(df_model), Some(df_st)) =
+            (dflash_from_pos, self.dflash_model.as_ref(), self.dflash_state.as_mut())
+            && !self.active_addons.has_forward_mods()
+        {
+            let skip = tail_pos.saturating_sub(pos0).min(b_toks);
+            let n_ing = b_toks - skip;
+            let p_ing = pos0 + skip;
+            if n_ing > 0 && df_st.ctx_len <= p_ing {
+                df_st.ingest_target_context_slice(&self.rt, df_model, skip, n_ing, p_ing, stream)?;
+            }
+        }
 
         if compute_last_logits {
             let res = unsafe { std::slice::from_raw_parts(self.argmax_out_uma.host_ptr() as *const u32, 2) };
@@ -7831,9 +8015,20 @@ impl Qwen4Session {
     pub fn prefill_chunked_with_mtp_mode(
         &mut self,
         tokens: &[u32],
+        cache: Option<&mut HybridRadixCache>,
+        warm_mtp_now: bool,
+        defer_single_chunk_mtp: bool,
+    ) -> Result<(u32, usize, f64), String> {
+        self.prefill_chunked_with_mtp_mode_dflash(tokens, cache, warm_mtp_now, defer_single_chunk_mtp, true)
+    }
+
+    pub fn prefill_chunked_with_mtp_mode_dflash(
+        &mut self,
+        tokens: &[u32],
         mut cache: Option<&mut HybridRadixCache>,
         warm_mtp_now: bool,
         defer_single_chunk_mtp: bool,
+        want_dflash: bool,
     ) -> Result<(u32, usize, f64), String> {
         if tokens.is_empty() {
             return Err("empty prompt for prefill_chunked".into());
@@ -7848,7 +8043,9 @@ impl Qwen4Session {
 
         let mut start = 0usize;
         let addon_hash = self.active_addons.addon_hash;
-        if let Some(ref mut c) = cache
+        let allow_radix = self.active_addons.loop_active.is_none();
+        if allow_radix
+            && let Some(ref mut c) = cache
             && let Some(ckpt) = c.match_prefix_any_for(addon_hash, tokens)
         {
             self.restore_hybrid_checkpoint(&ckpt)?;
@@ -7909,8 +8106,15 @@ impl Qwen4Session {
                 + self.model.cfg.indexer_head_dim * 4
                 + (self.model.cfg.indexer_head_dim * 4) / cr);
         let est_ckpt_bytes = tokens.len() * qsa_bytes_per_tok + 64 * 1024 * 1024;
+        let df_swa = self.dflash_model.as_ref().map_or(0, |m| m.cfg.sliding_window);
+        let df_tail_pos = if want_dflash && !self.active_addons.has_forward_mods() && df_swa > 0 {
+            Some(tokens.len().saturating_sub(df_swa))
+        } else {
+            None
+        };
         let mut next_tok = 0u32;
-        if let Some(c) = cache
+        if allow_radix
+            && let Some(c) = cache
             && tokens.len() >= RADIX_CKPT_STRIDE
             && est_ckpt_bytes <= c.budget_bytes() / 4
         {
@@ -7922,11 +8126,14 @@ impl Qwen4Session {
                 let mut cur = start;
                 while cur < penult {
                     let end = (cur + chunk_cap).min(penult);
-                    let _ = self.run_prefill_chunk_with_ckpt_mode(
+                    let chunk_df = df_tail_pos.filter(|&tp| end > tp);
+                    let _ = self.run_prefill_chunk_diag_ex(
                         &tokens[cur..end],
                         false,
                         None,
+                        None,
                         keep_all_h,
+                        chunk_df,
                     )?;
                     if warm_mtp && end > cur {
                         let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
@@ -7936,7 +8143,12 @@ impl Qwen4Session {
                 }
                 let ckpt = self.capture_hybrid_checkpoint()?;
                 c.insert_checkpoint_for(addon_hash, &tokens[..penult], ckpt);
-                let (tok_id, _) = self.forward_token_fast(tokens[penult])?;
+                let tok_id = if df_tail_pos.is_some() {
+                    self.run_prefill_chunk_diag_ex(&tokens[penult..], true, None, None, false, df_tail_pos)?
+                        .0
+                } else {
+                    self.forward_token_fast(tokens[penult])?.0
+                };
                 next_tok = tok_id;
                 if warm_mtp || (defer_single_chunk_mtp && single_chunk && mtp_enabled) {
                     let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
@@ -7967,11 +8179,14 @@ impl Qwen4Session {
             while cur < tokens.len() {
                 let end = (cur + chunk_cap).min(tokens.len());
                 let is_last = end == tokens.len();
-                let (tok_id, _val) = self.run_prefill_chunk_with_ckpt_mode(
+                let chunk_df = df_tail_pos.filter(|&tp| end > tp);
+                let (tok_id, _val) = self.run_prefill_chunk_diag_ex(
                     &tokens[cur..end],
                     is_last,
                     None,
+                    None,
                     keep_all_h,
+                    chunk_df,
                 )?;
                 if is_last {
                     next_tok = tok_id;

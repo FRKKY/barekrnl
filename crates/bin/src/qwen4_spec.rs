@@ -759,6 +759,7 @@ pub(crate) struct BatchedVerifyState {
     pub(crate) mtp_pos: usize,
     pub(crate) mtp_lm_q2_data: Option<HipDevBuf>,
     pub(crate) mtp_lm_q2_sc: Option<HipDevBuf>,
+    pub(crate) dflash_aux_m: HipDevBuf,
     pub(crate) lookahead_rt: Arc<HipRuntime>,
     pub(crate) lookahead_state: Option<HipDevBuf>,
     pub(crate) lookahead_stream: Option<HipStream>,
@@ -1370,6 +1371,7 @@ impl BatchedVerifyState {
             mtp_pos: 0,
             mtp_lm_q2_data,
             mtp_lm_q2_sc,
+            dflash_aux_m: HipDevBuf::alloc(rt.api.clone(), m * 8 * d * 4)?,
             lookahead_rt: rt.clone(),
             lookahead_state,
             lookahead_stream,
@@ -2886,9 +2888,21 @@ impl Qwen4Session {
             let _ = self.prefill_chunked(&warm_toks, None)?;
             self.reset_state()?;
         }
+        if let (Some(df_model), Some(df_st)) = (self.dflash_model.as_ref(), self.dflash_state.as_mut()) {
+            df_st.warmup_plans(&self.rt, df_model, self.rt.stream)?;
+        }
         let warm_lg: Vec<u32> = (1u32..=72).collect();
         let _ = self.prefill_chunked(&warm_lg, None)?;
         let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+        if let Some(saved) = self.dflash_state.as_ref().map(|s| s.ctx_len) {
+            if let Some(ref mut df_st) = self.dflash_state {
+                df_st.ctx_len = 0;
+            }
+            let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+            if let Some(ref mut df_st) = self.dflash_state {
+                df_st.ctx_len = saved;
+            }
+        }
         self.calibrate_draft_costs_if_needed(&warm_lg)?;
         let _ = self.verify_and_commit_greedy_tree(
             4,
@@ -3006,7 +3020,7 @@ impl Qwen4Session {
         };
         let bucket = sp.h_m.ptr as usize;
         for m_toks in 1..=VERIFY_MAX_M {
-            for flags in 0u8..32 {
+            for flags in 0u8..64 {
                 for base_kind in [0xB0u8, 0xD0u8] {
                     cache.invalidate(GraphKey {
                         batch_tokens: m_toks,
@@ -3246,9 +3260,11 @@ impl Qwen4Session {
         {
             let sp = self.spec.as_ref().unwrap();
             let overlap_mtp = self.can_overlap_mtp(m_toks, with_verify, tree_mode);
+            let dflash_flag = if self.dflash_ready() { 32u8 } else { 0u8 };
             let flags = if self.adaptive.enabled { 4u8 } else { 0u8 }
                 | if with_verify { 8u8 } else { 0u8 }
-                | if overlap_mtp { 16u8 } else { 0u8 };
+                | if overlap_mtp { 16u8 } else { 0u8 }
+                | dflash_flag;
             let key = GraphKey {
                 batch_tokens: m_toks,
                 proposal_kind: (if tree_mode { 0xD0 } else { 0xB0 }) | flags,
@@ -3614,6 +3630,35 @@ impl Qwen4Session {
 
             run_hc_read_m(self, sp, &layer.attn_hc, sp.x_m.ptr, m_toks, stream)?;
             prof_mark(&mut gpu_prof, 1)?;
+            if self.dflash_ready()
+                && let Some(ref df_model) = self.dflash_model
+                && let Some(tap_idx) = df_model.tap_mode.match_tap(&df_model.cfg.target_layer_ids, l, false)
+            {
+                let (mut xp, mut ap, mut mi, mut di, mut kt_i, mut ti_i) = (
+                    sp.x_m.ptr,
+                    sp.dflash_aux_m.ptr,
+                    m_toks as i32,
+                    d as i32,
+                    df_model.cfg.target_layer_ids.len() as i32,
+                    tap_idx as i32,
+                );
+                let mut t_args = [
+                    &mut xp as *mut _ as *mut c_void,
+                    &mut ap as *mut _ as *mut c_void,
+                    &mut mi as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut kt_i as *mut _ as *mut c_void,
+                    &mut ti_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "dflash_tap_copy_f32",
+                    (m_toks as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut t_args,
+                )?;
+            }
 
             match (&layer.attn, &self.attn_states[l]) {
                 (
@@ -4074,6 +4119,41 @@ impl Qwen4Session {
             }
             if let Some((ref mut tr, pm)) = trace {
                 tr.push((format!("l{l}_moe"), dump_hm(sp.h_m.ptr, pm)?));
+            }
+            if self.dflash_ready()
+                && let Some(ref df_model) = self.dflash_model
+                && let Some(tap_idx) = df_model.tap_mode.match_tap(&df_model.cfg.target_layer_ids, l, true)
+            {
+                let (mut h32, mut h16, mut ap, mut mi, mut si, mut di, mut mp_i, mut kt_i, mut ti_i) = (
+                    sp.h_m.ptr,
+                    0u64,
+                    sp.dflash_aux_m.ptr,
+                    m_toks as i32,
+                    s as i32,
+                    d as i32,
+                    m_toks as i32,
+                    df_model.cfg.target_layer_ids.len() as i32,
+                    tap_idx as i32,
+                );
+                let mut m_args = [
+                    &mut h32 as *mut _ as *mut c_void,
+                    &mut h16 as *mut _ as *mut c_void,
+                    &mut ap as *mut _ as *mut c_void,
+                    &mut mi as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut mp_i as *mut _ as *mut c_void,
+                    &mut kt_i as *mut _ as *mut c_void,
+                    &mut ti_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "dflash_tap_hc_mean_f32",
+                    (m_toks as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut m_args,
+                )?;
             }
         }
 
@@ -4713,10 +4793,126 @@ impl Qwen4Session {
         !verify_stage_prof_enabled()
             && with_verify
             && !tree_mode
+            && !self.dflash_ready()
             && self.model.mtp.is_some()
             && (2..=VERIFY_MAX_M).contains(&m_toks)
             && !self.rt.aux_stream.is_null()
             && std::env::var_os("BAREKRNL_NO_ASYNC_HEAD").is_none()
+    }
+
+    pub(crate) fn dflash_draft_block(
+        &mut self,
+        anchor_tok: u32,
+        max_d: usize,
+        temperature: f32,
+        seed: u64,
+        step_counter: u64,
+    ) -> Result<(Vec<u32>, Vec<Vec<(u32, f32)>>), String> {
+        if max_d == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.ensure_spec_state()?;
+        let df_model = self
+            .dflash_model
+            .as_ref()
+            .ok_or_else(|| "DFlash2 model not attached".to_string())?;
+        let df_st = self
+            .dflash_state
+            .as_mut()
+            .ok_or_else(|| "DFlash2 state not initialized".to_string())?;
+        let sp = self.spec.as_ref().unwrap();
+        let d = self.model.cfg.hidden_size;
+        let b_prop = (df_model.cfg.block_size - 1).min(VERIFY_MAX_M);
+        let stream = self.rt.stream;
+
+        df_st.draft_block_hidden(
+            &self.rt,
+            df_model,
+            self.model.embed_tokens_bf16.ptr,
+            anchor_tok,
+            sp.x_m.ptr,
+            stream,
+        )?;
+
+        let lm_slots = [(
+            self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
+            sp.xh_lm_m.ptr,
+        )];
+        self.rt
+            .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, b_prop, stream)?;
+        if ((9..=16).contains(&b_prop) || sp.lm_head_ring_m.is_none())
+            && self.model.lm_head.out_dim.is_multiple_of(128)
+        {
+            launch_exl3_wmma_m16(
+                &self.rt,
+                &self.model.lm_head,
+                sp.xh_lm_m.ptr,
+                sp.logits_m.ptr,
+                0,
+                0,
+                b_prop,
+                0,
+                stream,
+            )?;
+        } else {
+            let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
+            self.rt.launch_exl3_ring_flow_m(
+                rg_lm.jobs_dev.ptr,
+                rg_lm.items_dev.ptr,
+                rg_lm.n_items,
+                b_prop as i32,
+                rg_lm.grid_x,
+                stream,
+            )?;
+        }
+
+        let rng_u = if temperature > 0.0 {
+            let mut v = Vec::with_capacity(b_prop);
+            for p in 0..b_prop {
+                let r = philox4x32_10(
+                    [step_counter as u32, p as u32, 0xDF1A_0001, b_prop as u32],
+                    [seed as u32, (seed >> 32) as u32],
+                );
+                v.push(u32_to_uniform01(r[0]));
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        let (mut toks, mut q_probs) = df_st.select_candidates(
+            &self.rt,
+            df_model,
+            sp.logits_m.ptr,
+            anchor_tok,
+            temperature,
+            rng_u.as_deref(),
+            stream,
+        )?;
+        let cap = max_d.min(toks.len());
+        toks.truncate(cap);
+        q_probs.truncate(cap);
+        Ok((toks, q_probs))
+    }
+
+    pub(crate) fn dflash_commit_accepted(
+        &mut self,
+        accepted_len: usize,
+        base_pos: usize,
+    ) -> Result<(), String> {
+        if accepted_len == 0 || self.active_addons.has_forward_mods() {
+            return Ok(());
+        }
+        let (Some(df_model), Some(df_st), Some(sp)) = (
+            self.dflash_model.as_ref(),
+            self.dflash_state.as_mut(),
+            self.spec.as_ref(),
+        ) else {
+            return Ok(());
+        };
+        let stream = self.rt.stream;
+        df_st.copy_aux_from_ptr(&self.rt, df_model, sp.dflash_aux_m.ptr, accepted_len, stream)?;
+        df_st.ingest_target_context(&self.rt, df_model, accepted_len, base_pos, stream)
     }
 
     pub(crate) fn verify_and_commit_greedy_tree(
@@ -7006,7 +7202,8 @@ impl Qwen4Session {
             let cfg_s = self.model.cfg.hc_count;
             let cfg_d = self.model.cfg.hidden_size;
             let stream = self.rt.stream;
-            let mtp_has_weights = self.model.mtp.is_some();
+            let mtp_has_weights = self.model.mtp.is_some()
+                && !(self.dflash_model.is_some() && !self.active_addons.has_forward_mods());
             if mtp_has_weights {
                 if p_idx > 0 {
                     self.rt.api.check(
@@ -7041,6 +7238,9 @@ impl Qwen4Session {
             // Commit trunk state (copies untouched sp.h_m[chunk - 1] -> mtp_h_trunk_last) BEFORE MTP runs.
             self.commit_verify_batch(sub, chunk)?;
             self.flush_pending_gdn_commit()?;
+            if self.dflash_model.is_some() && !self.active_addons.has_forward_mods() {
+                self.dflash_commit_accepted(chunk, p_idx)?;
+            }
             if mtp_has_weights {
                 if p_idx > 0 {
                     self.sync_mtp_batch(h_feed_ptr, sub, p_idx - 1)?;
@@ -7087,9 +7287,11 @@ impl Qwen4Session {
                 break;
             }
             let overlap_m = self.can_overlap_mtp(m, true, false);
+            let dflash_flag = if self.dflash_ready() { 32u8 } else { 0u8 };
             let flags_m = (if self.adaptive.enabled { 4u8 } else { 0u8 })
                 | 8u8
-                | if overlap_m { 16u8 } else { 0u8 };
+                | if overlap_m { 16u8 } else { 0u8 }
+                | dflash_flag;
             let key = GraphKey {
                 batch_tokens: m,
                 proposal_kind: 0xB0 | flags_m,
@@ -7222,6 +7424,8 @@ impl Qwen4Session {
         let mut ema_accept = 0.7f32;
         let mut ssd_hits = 0usize;
         let mut mtp_calls = 0usize;
+        let mut dflash_calls = 0usize;
+        let mut dflash_accepted_toks = 0usize;
         let mut tree_forks = 0usize;
         let mut branch_b_wins = 0usize;
         let mut draft_ms = 0.0f64;
@@ -7233,8 +7437,16 @@ impl Qwen4Session {
             let rem = max_tokens - out_tokens.len();
             let max_ssd_d = max_ssd_k.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
             let max_mtp_d = cur_mtp_k.min(rem.saturating_sub(1)).min(VERIFY_MAX_M - 1);
+            let dflash_max_d = self
+                .dflash_model
+                .as_ref()
+                .map_or(0, |m| m.cfg.block_size.saturating_sub(1))
+                .min(rem.saturating_sub(1))
+                .min(VERIFY_MAX_M - 1);
+            let use_dflash_mode = (spec_mode == "dflash" || spec_mode == "auto") && self.dflash_ready();
             let td0 = Instant::now();
             let mut used_mtp = false;
+            let mut used_dflash = false;
             let plan: DraftPlan = if rem <= 1 {
                 DraftPlan {
                     tokens: Vec::new(),
@@ -7246,6 +7458,29 @@ impl Qwen4Session {
                     tokens: ssd.propose(max_ssd_d, 2, true),
                     branch_b_start: 0,
                     margin_buckets: Vec::new(),
+                }
+            } else if use_dflash_mode && dflash_max_d > 0 {
+                let sam_df = if spec_mode == "auto" {
+                    ssd.propose(max_ssd_d, 3, false)
+                } else {
+                    Vec::new()
+                };
+                if spec_mode == "auto" && sam_df.len() >= 6 {
+                    ssd_hits += 1;
+                    DraftPlan {
+                        tokens: sam_df,
+                        branch_b_start: 0,
+                        margin_buckets: Vec::new(),
+                    }
+                } else {
+                    used_dflash = true;
+                    dflash_calls += 1;
+                    let (dtoks, _) = self.dflash_draft_block(next_tok, dflash_max_d, 0.0, 42, 0)?;
+                    DraftPlan {
+                        tokens: dtoks,
+                        branch_b_start: 0,
+                        margin_buckets: Vec::new(),
+                    }
                 }
             } else if spec_mode == "mtp" {
                 used_mtp = true;
@@ -7336,7 +7571,18 @@ impl Qwen4Session {
                 }
             }
 
-            if self.model.mtp.is_some() && accepted.len() >= 2 && !(did_overlap_mtp && !b_won) {
+            if self.dflash_model.is_some()
+                && !self.active_addons.has_forward_mods()
+                && self
+                    .dflash_state
+                    .as_ref()
+                    .is_some_and(|st| st.ctx_len + accepted.len() == self.pos)
+            {
+                self.dflash_commit_accepted(accepted.len(), self.pos - accepted.len())?;
+                if used_dflash {
+                    dflash_accepted_toks += accepted.len();
+                }
+            } else if self.model.mtp.is_some() && accepted.len() >= 2 && !(did_overlap_mtp && !b_won) {
                 let ts0 = Instant::now();
                 let n_sync = accepted.len() - 1;
                 let base_p = self.pos - accepted.len();
@@ -7390,8 +7636,9 @@ impl Qwen4Session {
         };
         let watts = ppt.read_watts().unwrap_or(0.0);
         eprintln!(
-            "SPEC_METRICS: mode={spec_mode} verify_calls={verify_calls} proposed={total_proposed} accepted_drafts={total_accepted_drafts} mean_acc_tok={:.2} ssd_hits={ssd_hits} mtp_calls={mtp_calls} tree_forks={tree_forks} branch_b_wins={branch_b_wins} ssd_mem_mib={:.2} gpu_w={watts:.1} draft_ms={draft_ms:.1} verify_ms={verify_ms:.1} mtp_sync_ms={mtp_sync_ms:.1} draft_len_hist={:?}",
+            "SPEC_METRICS: mode={spec_mode} verify_calls={verify_calls} proposed={total_proposed} accepted_drafts={total_accepted_drafts} mean_acc_tok={:.2} ssd_hits={ssd_hits} mtp_calls={mtp_calls} dflash_calls={dflash_calls} dflash_al={:.2} tree_forks={tree_forks} branch_b_wins={branch_b_wins} ssd_mem_mib={:.2} gpu_w={watts:.1} draft_ms={draft_ms:.1} verify_ms={verify_ms:.1} mtp_sync_ms={mtp_sync_ms:.1} draft_len_hist={:?}",
             (gen_n as f64) / (verify_calls.max(1) as f64),
+            if dflash_calls > 0 { dflash_accepted_toks as f64 / dflash_calls as f64 } else { 0.0 },
             (ssd.memory_bytes_estimate() as f64) / (1024.0 * 1024.0),
             &draft_len_hist[..=max_mtp_cap.max(max_ssd_k).min(12)],
         );

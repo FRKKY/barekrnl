@@ -3,6 +3,7 @@ use barekrnl_amd::hip_graph::GraphKey;
 use barekrnl_amd::qwen4_addons::{
     ActiveAddonPlan, AddonRegistry, LoraTarget, SteeringHook,
 };
+use barekrnl_amd::qwen4_dflash::{DFlash2Model, DFlash2State};
 use barekrnl_amd::qwen4_model::{
     GpuExl3Weight, GpuHcMixer, GpuPackedExperts, Qwen4AttnWeights, Qwen4GpuModel,
 };
@@ -398,7 +399,15 @@ pub struct Qwen4Session {
     host_logits_raw: Vec<u8>,
 
     pub(crate) attn_states: Vec<AttnState>,
+    pub(crate) loop_pass_states: Vec<Vec<AttnState>>,
+    pub(crate) loop_pass_cur: std::cell::Cell<usize>,
+    pub(crate) loop_start_cur: std::cell::Cell<usize>,
+    pub(crate) loop_anchor_buf: Option<HipDevBuf>,
+    pub(crate) loop_exit_buf: Option<HipDevBuf>,
+    pub(crate) loop_taps_bufs: Vec<HipDevBuf>,
     pub(crate) spec: Option<crate::qwen4_spec::BatchedVerifyState>,
+    pub(crate) dflash_model: Option<Arc<DFlash2Model>>,
+    pub(crate) dflash_state: Option<DFlash2State>,
     pub(crate) prefill: Option<Box<crate::qwen4_prefill::PrefillWorkspace>>,
     pub addons: Arc<RwLock<AddonRegistry>>,
     pub active_addons: ActiveAddonPlan,
@@ -418,9 +427,11 @@ impl Drop for Qwen4Session {
     }
 }
 
-pub(crate) fn alloc_attn_states(
+pub(crate) fn alloc_attn_states_range(
     rt: &Arc<HipRuntime>,
     model: &Qwen4GpuModel,
+    start: usize,
+    stop: usize,
     max_seq: usize,
     qsa_kv_f16: bool,
 ) -> Result<Vec<AttnState>, String> {
@@ -428,8 +439,8 @@ pub(crate) fn alloc_attn_states(
     let qk_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
     let v_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim;
     let qkv_dim = 2 * qk_dim + v_dim;
-    let mut attn_states = Vec::with_capacity(model.layers.len());
-    for layer in &model.layers {
+    let mut attn_states = Vec::with_capacity(stop - start);
+    for layer in &model.layers[start..stop] {
         match &layer.attn {
             Qwen4AttnWeights::Gdn { .. } => {
                 let conv_hist = HipDevBuf::alloc(rt.api.clone(), 3 * qkv_dim * 4)?;
@@ -448,6 +459,15 @@ pub(crate) fn alloc_attn_states(
         }
     }
     Ok(attn_states)
+}
+
+pub(crate) fn alloc_attn_states(
+    rt: &Arc<HipRuntime>,
+    model: &Qwen4GpuModel,
+    max_seq: usize,
+    qsa_kv_f16: bool,
+) -> Result<Vec<AttnState>, String> {
+    alloc_attn_states_range(rt, model, 0, model.layers.len(), max_seq, qsa_kv_f16)
 }
 
 pub(crate) fn reset_attn_states_on(states: &[AttnState], stream: HipStream) -> Result<(), String> {
@@ -874,7 +894,15 @@ impl Qwen4Session {
             host_logits: vec![0.0f32; cfg.vocab_size],
             host_logits_raw: vec![0u8; cfg.vocab_size * 4],
             attn_states,
+            loop_pass_states: Vec::new(),
+            loop_pass_cur: std::cell::Cell::new(0),
+            loop_start_cur: std::cell::Cell::new(0),
+            loop_anchor_buf: None,
+            loop_exit_buf: None,
+            loop_taps_bufs: Vec::new(),
             spec: None,
+            dflash_model: None,
+            dflash_state: None,
             prefill: None,
             addons,
             active_addons: ActiveAddonPlan::default(),
@@ -900,6 +928,28 @@ impl Qwen4Session {
         self.invalidate_spec_graphs();
     }
 
+    pub fn attach_dflash2(&mut self, model: Arc<DFlash2Model>) -> Result<(), String> {
+        let state = DFlash2State::alloc(&self.rt, &model, 512)?;
+        self.dflash_model = Some(model);
+        self.dflash_state = Some(state);
+        self.invalidate_spec_graphs();
+        Ok(())
+    }
+
+    #[inline]
+    pub fn dflash_ready(&self) -> bool {
+        !self.active_addons.has_forward_mods()
+            && self.dflash_model.is_some()
+            && self.dflash_state.as_ref().is_some_and(|st| st.ctx_len == self.pos)
+    }
+
+    #[inline]
+    pub fn dflash_tap_needs_x(&self) -> bool {
+        self.dflash_model
+            .as_ref()
+            .is_some_and(|m| !m.tap_mode.is_post_layer())
+    }
+
     pub fn set_active_addons(&mut self, plan: ActiveAddonPlan) -> Result<(), String> {
         let need = 512usize.saturating_mul(plan.max_lora_rank.max(1)).saturating_mul(4);
         if need > self.lora_tmp_buf.bytes {
@@ -907,6 +957,206 @@ impl Qwen4Session {
         }
         self.active_addons = plan;
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn attn_state(&self, l: usize) -> &AttnState {
+        let p = self.loop_pass_cur.get();
+        if p == 0 {
+            &self.attn_states[l]
+        } else {
+            &self.loop_pass_states[p - 1][l - self.loop_start_cur.get()]
+        }
+    }
+
+    pub(crate) fn loop_geometry(&self) -> Option<(usize, usize, usize, usize, f32)> {
+        let (lp_idx, passes, exit_str) = self.active_addons.loop_active?;
+        let reg = self.addons.read().ok()?;
+        let lp = reg.loop_adapter(lp_idx)?;
+        Some((lp_idx, lp.start, lp.stop, passes, exit_str))
+    }
+
+    pub(crate) fn ensure_loop_workspace(&mut self, max_m: usize) -> Result<(), String> {
+        let Some((_, start, stop, passes, _)) = self.loop_geometry() else {
+            return Ok(());
+        };
+        let need_pass_slots = passes.saturating_sub(1);
+        let mut cur_cap = self.kv_init_cap.max(self.pos.max(1));
+        for st in &self.attn_states {
+            if let AttnState::Qsa(q) = st {
+                cur_cap = cur_cap.max(q.capacity);
+            }
+        }
+        let expected_len = stop - start;
+        if self.loop_pass_states.iter().any(|v| v.len() != expected_len) {
+            self.loop_pass_states.clear();
+        }
+        while self.loop_pass_states.len() < need_pass_slots {
+            self.loop_pass_states.push(alloc_attn_states_range(
+                &self.rt,
+                &self.model,
+                start,
+                stop,
+                cur_cap,
+                self.qsa_kv_f16,
+            )?);
+        }
+        let stream = self.rt.stream;
+        let cfg = &self.model.cfg;
+        for pass_vec in &mut self.loop_pass_states {
+            for st in pass_vec {
+                if let AttnState::Qsa(q) = st {
+                    let _ = q.grow_to(&self.rt, cfg, cur_cap, self.max_seq, self.pos, stream)?;
+                }
+            }
+        }
+        let w_bytes = max_m.max(1) * cfg.hc_count * cfg.hidden_size * 4;
+        if self.loop_anchor_buf.as_ref().is_none_or(|b| b.bytes < w_bytes) {
+            self.loop_anchor_buf = Some(HipDevBuf::alloc(self.rt.api.clone(), w_bytes)?);
+        }
+        if self.loop_exit_buf.as_ref().is_none_or(|b| b.bytes < w_bytes) {
+            self.loop_exit_buf = Some(HipDevBuf::alloc(self.rt.api.clone(), w_bytes)?);
+        }
+        let n_taps = (stop - start) / 4;
+        if self.loop_taps_bufs.len() < n_taps || self.loop_taps_bufs.iter().any(|b| b.bytes < w_bytes) {
+            self.loop_taps_bufs.clear();
+            for _ in 0..n_taps {
+                self.loop_taps_bufs.push(HipDevBuf::alloc(self.rt.api.clone(), w_bytes)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_h_dtod(&self, dst: u64, src: u64, m: usize, stream: HipStream) -> Result<(), String> {
+        let bytes = m * self.model.cfg.hc_count * self.model.cfg.hidden_size * 4;
+        self.rt.api.check(
+            unsafe {
+                (self.rt.api.hip_memcpy_async)(
+                    dst as *mut c_void,
+                    src as *const c_void,
+                    bytes,
+                    barekrnl_amd::hip_ffi::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    stream,
+                )
+            },
+            "copy_h_dtod",
+        )
+    }
+
+    pub(crate) fn run_loop_enter_on(
+        &self,
+        loop_idx: usize,
+        h_ptr: u64,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let reg = self.addons.read().map_err(|_| "addons rwlock poisoned")?;
+        let lp = reg.loop_adapter(loop_idx).ok_or_else(|| "missing loop adapter")?;
+        let anchor = self.loop_anchor_buf.as_ref().ok_or("missing loop_anchor_buf")?;
+        let mut ap = anchor.ptr;
+        let mut pp = h_ptr;
+        let mut cp = lp.carry_tanh_gpu.ptr;
+        let mut dp = lp.entry.down_srd_gpu.ptr;
+        let mut up = lp.entry.up_srd_gpu.ptr;
+        let mut op = h_ptr;
+        let (mut mi, mut si, mut di, mut ri) = (
+            m as i32,
+            lp.streams as i32,
+            lp.hidden_size as i32,
+            lp.rank as i32,
+        );
+        let mut args = [
+            &mut ap as *mut _ as *mut c_void,
+            &mut pp as *mut _ as *mut c_void,
+            &mut cp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut up as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut si as *mut _ as *mut c_void,
+            &mut di as *mut _ as *mut c_void,
+            &mut ri as *mut _ as *mut c_void,
+        ];
+        self.rt.launch_kernel(
+            "loop_enter_f32",
+            (m as u32, lp.streams as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
+    }
+
+    pub(crate) fn run_loop_mix_on(
+        &self,
+        loop_idx: usize,
+        tap: usize,
+        h_ptr: u64,
+        m: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let reg = self.addons.read().map_err(|_| "addons rwlock poisoned")?;
+        let lp = reg.loop_adapter(loop_idx).ok_or_else(|| "missing loop adapter")?;
+        let mx = lp.mixers.get(tap).ok_or_else(|| format!("missing loop mixer tap {tap}"))?;
+        let prev_tap = self.loop_taps_bufs.get(tap).ok_or("missing loop_taps_buf")?;
+        let mut hp = h_ptr;
+        let mut ptp = prev_tap.ptr;
+        let mut dp = mx.down_srd_gpu.ptr;
+        let mut up = mx.up_srd_gpu.ptr;
+        let (mut mi, mut si, mut di, mut ri) = (
+            m as i32,
+            lp.streams as i32,
+            lp.hidden_size as i32,
+            lp.rank as i32,
+        );
+        let mut args = [
+            &mut hp as *mut _ as *mut c_void,
+            &mut ptp as *mut _ as *mut c_void,
+            &mut dp as *mut _ as *mut c_void,
+            &mut up as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+            &mut si as *mut _ as *mut c_void,
+            &mut di as *mut _ as *mut c_void,
+            &mut ri as *mut _ as *mut c_void,
+        ];
+        self.rt.launch_kernel(
+            "loop_mix_f32",
+            (m as u32, lp.streams as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )?;
+        self.copy_h_dtod(prev_tap.ptr, h_ptr, m, stream)
+    }
+
+    pub(crate) fn run_loop_blend_exit_on(
+        &self,
+        h_ptr: u64,
+        m: usize,
+        weight: f32,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let stock = self.loop_exit_buf.as_ref().ok_or("missing loop_exit_buf")?;
+        let total = (m * self.model.cfg.hc_count * self.model.cfg.hidden_size) as i32;
+        let mut sp = stock.ptr;
+        let mut hp = h_ptr;
+        let mut wi = weight;
+        let mut ti = total;
+        let mut args = [
+            &mut sp as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut wi as *mut _ as *mut c_void,
+            &mut ti as *mut _ as *mut c_void,
+        ];
+        self.rt.launch_kernel(
+            "loop_blend_exit_f32",
+            ((total as u32).div_ceil(256), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut args,
+        )
     }
 
     #[inline]
@@ -1165,6 +1415,16 @@ impl Qwen4Session {
                 max_cap = max_cap.max(q.capacity);
             }
         }
+        for pass_vec in &mut self.loop_pass_states {
+            for st in pass_vec {
+                if let AttnState::Qsa(q) = st {
+                    if q.grow_to(&self.rt, cfg, needed_seq, self.max_seq, self.pos, stream)? {
+                        grew = true;
+                    }
+                    max_cap = max_cap.max(q.capacity);
+                }
+            }
+        }
         if let Some(ref mut sp) = self.spec {
             let mtp_pos = sp.mtp_pos;
             if let Some(ref mut mq) = sp.mtp_qsa_state {
@@ -1229,6 +1489,13 @@ impl Qwen4Session {
         self.h_buf.zero_async(stream)?;
         self.ple_hist.zero_async(stream)?;
         reset_attn_states_on(&self.attn_states, stream)?;
+        for pass_vec in &self.loop_pass_states {
+            reset_attn_states_on(pass_vec, stream)?;
+        }
+        self.loop_pass_cur.set(0);
+        if let Some(ref mut df_st) = self.dflash_state {
+            df_st.reset();
+        }
         if let Some(ref mut sp) = self.spec {
             sp.reset_caches_on(stream)?;
         }
@@ -1240,6 +1507,15 @@ impl Qwen4Session {
                 && q.shrink_to(&self.rt, cfg, target_cap)?
             {
                 shrank = true;
+            }
+        }
+        for pass_vec in &mut self.loop_pass_states {
+            for st in pass_vec {
+                if let AttnState::Qsa(q) = st
+                    && q.shrink_to(&self.rt, cfg, target_cap)?
+                {
+                    shrank = true;
+                }
             }
         }
         if let Some(ref mut sp) = self.spec
@@ -2413,7 +2689,7 @@ impl Qwen4Session {
         let dk = cfg.linear_key_head_dim;
         let dv = cfg.linear_value_head_dim;
         let (Qwen4AttnWeights::Gdn { a_log_bf16, dt_bias_bf16, conv1d_bf16, norm_bf16, in_proj_qkv, .. }, AttnState::Gdn(st)) =
-            (&self.model.layers[l].attn, &self.attn_states[l])
+            (&self.model.layers[l].attn, self.attn_state(l))
         else {
             return Err("not gdn layer".into());
         };
@@ -2519,7 +2795,7 @@ impl Qwen4Session {
             &self.layer_ring_z[l],
             &self.layer_ring_out[l],
             &self.model.layers[l].attn,
-            &self.attn_states[l],
+            self.attn_state(l),
         ) && dk == 128
             && dv == 128
             && (std::env::var_os("BAREKRNL_NO_GDN_FUSED").is_none()
@@ -2764,7 +3040,7 @@ impl Qwen4Session {
     fn run_qsa_prep_on(&self, l: usize, stream: HipStream) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let (Qwen4AttnWeights::Qsa { q_norm_bf16, k_norm_bf16, indexer_q_norm_bf16, indexer_k_norm_bf16, .. }, AttnState::Qsa(st)) =
-            (&self.model.layers[l].attn, &self.attn_states[l])
+            (&self.model.layers[l].attn, self.attn_state(l))
         else {
             return Err("not qsa layer".into());
         };
@@ -2838,7 +3114,7 @@ impl Qwen4Session {
 
     fn run_qsa_attend_on(&self, l: usize, sel_len: i32, full_attn: i32, stream: HipStream) -> Result<(), String> {
         let cfg = &self.model.cfg;
-        let AttnState::Qsa(st) = &self.attn_states[l] else {
+        let AttnState::Qsa(st) = self.attn_state(l) else {
             return Err("not qsa layer".into());
         };
         let mut meta_ptr = self.step_meta_uma.dev_ptr();
@@ -2962,45 +3238,96 @@ impl Qwen4Session {
         self.rt.launch_kernel("argmax_final_f32", (1, 1, 1), (128, 1, 1), 0, stream, &mut af_args)
     }
 
+    fn run_dense_layer_on(&self, l: usize, stream: HipStream) -> Result<(), String> {
+        let layer = &self.model.layers[l];
+        let _ = self.run_ple_if_target_on(l, stream)?;
+        self.run_hc_read_body_on(&layer.attn_hc, self.x_buf.ptr, stream)?;
+
+        match &layer.attn {
+            Qwen4AttnWeights::Gdn { .. } => {
+                self.run_gdn_dual_queue_on(l, stream)?;
+            }
+            Qwen4AttnWeights::Qsa { o_proj, .. } => {
+                self.run_qsa_proj_on(l, stream)?;
+                self.run_qsa_prep_on(l, stream)?;
+                self.run_qsa_attend_on(l, 0, 1, stream)?;
+                self.run_attn_out_proj_on(l, o_proj, stream)?;
+                self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
+            }
+        }
+        if self.layer_ring_out[l].is_none()
+            || self.has_attn_out_mod(l)
+            || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
+        {
+            self.run_hc_write_on(self.y_buf.ptr, stream)?;
+        }
+        if !self.run_moe_compute_on(l, stream)? {
+            self.run_hc_write_on(self.moe_out.ptr, stream)?;
+        }
+        self.apply_steering_on(
+            l,
+            SteeringHook::PostLayerHc,
+            self.h_buf.ptr,
+            0,
+            1,
+            self.model.cfg.hc_count,
+            1,
+            stream,
+        )
+    }
+
     fn enqueue_dense_step(&self, stream: HipStream) -> Result<(), String> {
         self.run_embed_on(stream)?;
-        for l in 0..self.model.layers.len() {
-            let layer = &self.model.layers[l];
-            let _ = self.run_ple_if_target_on(l, stream)?;
-            self.run_hc_read_body_on(&layer.attn_hc, self.x_buf.ptr, stream)?;
-
-            match &layer.attn {
-                Qwen4AttnWeights::Gdn { .. } => {
-                    self.run_gdn_dual_queue_on(l, stream)?;
+        let n_layers = self.model.layers.len();
+        if let Some((lp_idx, start, stop, passes, exit_str)) = self.loop_geometry() {
+            self.loop_pass_cur.set(0);
+            self.loop_start_cur.set(start);
+            for l in 0..start {
+                self.run_dense_layer_on(l, stream)?;
+            }
+            let anchor_ptr = self.loop_anchor_buf.as_ref().ok_or("missing loop_anchor_buf")?.ptr;
+            self.copy_h_dtod(anchor_ptr, self.h_buf.ptr, 1, stream)?;
+            for l in start..stop {
+                self.run_dense_layer_on(l, stream)?;
+                if (l - start) % 4 == 3 {
+                    let tap = (l - start) / 4;
+                    let tptr = self.loop_taps_bufs[tap].ptr;
+                    self.copy_h_dtod(tptr, self.h_buf.ptr, 1, stream)?;
                 }
-                Qwen4AttnWeights::Qsa { o_proj, .. } => {
-                    self.run_qsa_proj_on(l, stream)?;
-                    self.run_qsa_prep_on(l, stream)?;
-                    self.run_qsa_attend_on(l, 0, 1, stream)?;
-                    self.run_attn_out_proj_on(l, o_proj, stream)?;
-                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
-                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
+            }
+            let exit_ptr = self.loop_exit_buf.as_ref().ok_or("missing loop_exit_buf")?.ptr;
+            self.copy_h_dtod(exit_ptr, self.h_buf.ptr, 1, stream)?;
+            for p in 1..passes {
+                self.run_loop_enter_on(lp_idx, self.h_buf.ptr, 1, stream)?;
+                self.loop_pass_cur.set(p);
+                let mut res = Ok(());
+                for l in start..stop {
+                    if let Err(e) = self.run_dense_layer_on(l, stream) {
+                        res = Err(e);
+                        break;
+                    }
+                    if (l - start) % 4 == 3 {
+                        let tap = (l - start) / 4;
+                        if let Err(e) = self.run_loop_mix_on(lp_idx, tap, self.h_buf.ptr, 1, stream) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                 }
+                self.loop_pass_cur.set(0);
+                res?;
             }
-            if self.layer_ring_out[l].is_none()
-                || self.has_attn_out_mod(l)
-                || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
-            {
-                self.run_hc_write_on(self.y_buf.ptr, stream)?;
+            if (exit_str - 1.0).abs() > 1e-6 {
+                self.run_loop_blend_exit_on(self.h_buf.ptr, 1, exit_str, stream)?;
             }
-            if !self.run_moe_compute_on(l, stream)? {
-                self.run_hc_write_on(self.moe_out.ptr, stream)?;
+            for l in stop..n_layers {
+                self.run_dense_layer_on(l, stream)?;
             }
-            self.apply_steering_on(
-                l,
-                SteeringHook::PostLayerHc,
-                self.h_buf.ptr,
-                0,
-                1,
-                self.model.cfg.hc_count,
-                1,
-                stream,
-            )?;
+        } else {
+            for l in 0..n_layers {
+                self.run_dense_layer_on(l, stream)?;
+            }
         }
         self.run_final_head_argmax_on(stream)
     }
@@ -3046,98 +3373,158 @@ impl Qwen4Session {
         }
     }
 
-    fn eager_sparse_step(&self, pos: usize, stream: HipStream) -> Result<(), String> {
+    fn run_sparse_layer_on(
+        &self,
+        l: usize,
+        pos: usize,
+        scores_host: &mut [f32],
+        sel_pos_host: &mut [i32],
+        stream: HipStream,
+    ) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let cr = cfg.indexer_compress_ratio;
         let max_blocks = cfg.indexer_budget / cr;
+        let layer = &self.model.layers[l];
+        let _ = self.run_ple_if_target_on(l, stream)?;
+        self.run_hc_read_body_on(&layer.attn_hc, self.x_buf.ptr, stream)?;
+
+        match (&layer.attn, self.attn_state(l)) {
+            (Qwen4AttnWeights::Gdn { .. }, _) => {
+                self.run_gdn_dual_queue_on(l, stream)?;
+            }
+            (Qwen4AttnWeights::Qsa { o_proj, .. }, AttnState::Qsa(st)) => {
+                self.run_qsa_proj_on(l, stream)?;
+                self.run_qsa_prep_on(l, stream)?;
+
+                let nb = (pos + 1) / cr;
+                if nb > max_blocks {
+                    let mut iqo = self.idx_q_buf.ptr;
+                    let mut ikpc = st.idx_k_pool.ptr;
+                    let mut scp = st.idx_scores.ptr;
+                    let mut nbi = nb as i32;
+                    let mut ihi = cfg.indexer_n_heads as i32;
+                    let mut ihdi = cfg.indexer_head_dim as i32;
+                    let mut sc_args = [
+                        &mut iqo as *mut _ as *mut c_void,
+                        &mut ikpc as *mut _ as *mut c_void,
+                        &mut scp as *mut _ as *mut c_void,
+                        &mut nbi as *mut _ as *mut c_void,
+                        &mut ihi as *mut _ as *mut c_void,
+                        &mut ihdi as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel("qsa_score_blocks_f32", (nb as u32, 1, 1), (128, 1, 1), 0, stream, &mut sc_args)?;
+                    self.rt.sync_stream_fast()?;
+                    let raw_bytes: &mut [u8] = unsafe {
+                        std::slice::from_raw_parts_mut(scores_host.as_mut_ptr() as *mut u8, nb * 4)
+                    };
+                    st.idx_scores.download(raw_bytes)?;
+                    let mut ranked: Vec<(f32, usize)> = scores_host.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
+                    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    ranked.truncate(max_blocks);
+                    ranked.sort_by_key(|x| x.1);
+                    let mut wpos = 0usize;
+                    for (_, bid) in ranked {
+                        for off in 0..cr {
+                            sel_pos_host[wpos] = (bid * cr + off) as i32;
+                            wpos += 1;
+                        }
+                    }
+                    for tail in (nb * cr)..=pos {
+                        sel_pos_host[wpos] = tail as i32;
+                        wpos += 1;
+                    }
+                    let pos_bytes: &[u8] = unsafe {
+                        std::slice::from_raw_parts(sel_pos_host.as_ptr() as *const u8, wpos * 4)
+                    };
+                    st.sel_positions.upload(pos_bytes)?;
+                    self.run_qsa_attend_on(l, wpos as i32, 0, stream)?;
+                } else {
+                    self.run_qsa_attend_on(l, 0, 1, stream)?;
+                }
+                self.run_attn_out_proj_on(l, o_proj, stream)?;
+                self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
+            }
+            _ => return Err("attention layer weights/state mismatch".into()),
+        }
+        if self.layer_ring_out[l].is_none()
+            || self.has_attn_out_mod(l)
+            || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
+        {
+            self.run_hc_write_on(self.y_buf.ptr, stream)?;
+        }
+        if !self.run_moe_compute_on(l, stream)? {
+            self.run_hc_write_on(self.moe_out.ptr, stream)?;
+        }
+        self.apply_steering_on(
+            l,
+            SteeringHook::PostLayerHc,
+            self.h_buf.ptr,
+            0,
+            1,
+            self.model.cfg.hc_count,
+            1,
+            stream,
+        )
+    }
+
+    fn eager_sparse_step(&self, pos: usize, stream: HipStream) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let cr = cfg.indexer_compress_ratio;
 
         self.run_embed_on(stream)?;
         let mut scores_host = vec![0.0f32; (pos + 1) / cr];
         let mut sel_pos_host = vec![0i32; cfg.indexer_budget + cr + 4];
+        let n_layers = self.model.layers.len();
 
-        for l in 0..self.model.layers.len() {
-            let layer = &self.model.layers[l];
-            let _ = self.run_ple_if_target_on(l, stream)?;
-            self.run_hc_read_body_on(&layer.attn_hc, self.x_buf.ptr, stream)?;
-
-            match (&layer.attn, &self.attn_states[l]) {
-                (Qwen4AttnWeights::Gdn { .. }, _) => {
-                    self.run_gdn_dual_queue_on(l, stream)?;
+        if let Some((lp_idx, start, stop, passes, exit_str)) = self.loop_geometry() {
+            self.loop_pass_cur.set(0);
+            self.loop_start_cur.set(start);
+            for l in 0..start {
+                self.run_sparse_layer_on(l, pos, &mut scores_host, &mut sel_pos_host, stream)?;
+            }
+            let anchor_ptr = self.loop_anchor_buf.as_ref().ok_or("missing loop_anchor_buf")?.ptr;
+            self.copy_h_dtod(anchor_ptr, self.h_buf.ptr, 1, stream)?;
+            for l in start..stop {
+                self.run_sparse_layer_on(l, pos, &mut scores_host, &mut sel_pos_host, stream)?;
+                if (l - start) % 4 == 3 {
+                    let tap = (l - start) / 4;
+                    let tptr = self.loop_taps_bufs[tap].ptr;
+                    self.copy_h_dtod(tptr, self.h_buf.ptr, 1, stream)?;
                 }
-                (Qwen4AttnWeights::Qsa { o_proj, .. }, AttnState::Qsa(st)) => {
-                    self.run_qsa_proj_on(l, stream)?;
-                    self.run_qsa_prep_on(l, stream)?;
-
-                    let nb = (pos + 1) / cr;
-                    if nb > max_blocks {
-                        let mut iqo = self.idx_q_buf.ptr;
-                        let mut ikpc = st.idx_k_pool.ptr;
-                        let mut scp = st.idx_scores.ptr;
-                        let mut nbi = nb as i32;
-                        let mut ihi = cfg.indexer_n_heads as i32;
-                        let mut ihdi = cfg.indexer_head_dim as i32;
-                        let mut sc_args = [
-                            &mut iqo as *mut _ as *mut c_void,
-                            &mut ikpc as *mut _ as *mut c_void,
-                            &mut scp as *mut _ as *mut c_void,
-                            &mut nbi as *mut _ as *mut c_void,
-                            &mut ihi as *mut _ as *mut c_void,
-                            &mut ihdi as *mut _ as *mut c_void,
-                        ];
-                        self.rt.launch_kernel("qsa_score_blocks_f32", (nb as u32, 1, 1), (128, 1, 1), 0, stream, &mut sc_args)?;
-                        self.rt.sync_stream_fast()?;
-                        let raw_bytes: &mut [u8] = unsafe {
-                            std::slice::from_raw_parts_mut(scores_host.as_mut_ptr() as *mut u8, nb * 4)
-                        };
-                        st.idx_scores.download(raw_bytes)?;
-                        let mut ranked: Vec<(f32, usize)> = scores_host.iter().copied().enumerate().map(|(i, v)| (v, i)).collect();
-                        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                        ranked.truncate(max_blocks);
-                        ranked.sort_by_key(|x| x.1);
-                        let mut wpos = 0usize;
-                        for (_, bid) in ranked {
-                            for off in 0..cr {
-                                sel_pos_host[wpos] = (bid * cr + off) as i32;
-                                wpos += 1;
-                            }
-                        }
-                        for tail in (nb * cr)..=pos {
-                            sel_pos_host[wpos] = tail as i32;
-                            wpos += 1;
-                        }
-                        let pos_bytes: &[u8] = unsafe {
-                            std::slice::from_raw_parts(sel_pos_host.as_ptr() as *const u8, wpos * 4)
-                        };
-                        st.sel_positions.upload(pos_bytes)?;
-                        self.run_qsa_attend_on(l, wpos as i32, 0, stream)?;
-                    } else {
-                        self.run_qsa_attend_on(l, 0, 1, stream)?;
+            }
+            let exit_ptr = self.loop_exit_buf.as_ref().ok_or("missing loop_exit_buf")?.ptr;
+            self.copy_h_dtod(exit_ptr, self.h_buf.ptr, 1, stream)?;
+            for p in 1..passes {
+                self.run_loop_enter_on(lp_idx, self.h_buf.ptr, 1, stream)?;
+                self.loop_pass_cur.set(p);
+                let mut res = Ok(());
+                for l in start..stop {
+                    if let Err(e) = self.run_sparse_layer_on(l, pos, &mut scores_host, &mut sel_pos_host, stream) {
+                        res = Err(e);
+                        break;
                     }
-                    self.run_attn_out_proj_on(l, o_proj, stream)?;
-                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
-                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
+                    if (l - start) % 4 == 3 {
+                        let tap = (l - start) / 4;
+                        if let Err(e) = self.run_loop_mix_on(lp_idx, tap, self.h_buf.ptr, 1, stream) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
                 }
-                _ => return Err("attention layer weights/state mismatch".into()),
+                self.loop_pass_cur.set(0);
+                res?;
             }
-            if self.layer_ring_out[l].is_none()
-                || self.has_attn_out_mod(l)
-                || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l))
-            {
-                self.run_hc_write_on(self.y_buf.ptr, stream)?;
+            if (exit_str - 1.0).abs() > 1e-6 {
+                self.run_loop_blend_exit_on(self.h_buf.ptr, 1, exit_str, stream)?;
             }
-            if !self.run_moe_compute_on(l, stream)? {
-                self.run_hc_write_on(self.moe_out.ptr, stream)?;
+            for l in stop..n_layers {
+                self.run_sparse_layer_on(l, pos, &mut scores_host, &mut sel_pos_host, stream)?;
             }
-            self.apply_steering_on(
-                l,
-                SteeringHook::PostLayerHc,
-                self.h_buf.ptr,
-                0,
-                1,
-                self.model.cfg.hc_count,
-                1,
-                stream,
-            )?;
+        } else {
+            for l in 0..n_layers {
+                self.run_sparse_layer_on(l, pos, &mut scores_host, &mut sel_pos_host, stream)?;
+            }
         }
         self.run_final_head_argmax_on(stream)
     }
@@ -3149,6 +3536,7 @@ impl Qwen4Session {
             return Err(format!("pos {pos} >= max_seq {}", self.max_seq));
         }
         self.ensure_kv_capacity(pos + 1)?;
+        self.ensure_loop_workspace(1)?;
         self.sync_spec_bank0_if_needed()?;
         if pos == 0 {
             self.resident_addon_hash = self.active_addons.addon_hash;
