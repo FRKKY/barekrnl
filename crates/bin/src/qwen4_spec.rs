@@ -1,4 +1,4 @@
-use crate::qwen4_runner::{AttnState, DenseRingGroup, QsaLayerState, Qwen4Session};
+use crate::qwen4_runner::{AttnState, DenseRingGroup, GdnStateMode, QsaLayerState, Qwen4Session};
 use barekrnl_amd::hip_ffi::{
     HipEvent, HipGraphExec, HipStream, HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST,
     HIP_STREAM_NON_BLOCKING,
@@ -37,13 +37,20 @@ struct LookaheadStateHost {
 
 static MTP_Q2_TAIL_THRESH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GdnConvCommitDesc {
+    pub(crate) conv_hist_active: u64,
+    pub(crate) raw_qkv_m: u64,
+    pub(crate) c_dim: i32,
+    pub(crate) pad: i32,
+}
+
 pub(crate) struct DraftPlan {
     pub(crate) tokens: Vec<u32>,
     pub(crate) branch_b_start: usize,
     pub(crate) margin_buckets: Vec<u8>,
 }
-
-const DRAFT_BUCKET_PRIOR: [f32; 8] = [0.35, 0.43, 0.51, 0.75, 0.87, 0.94, 0.99, 0.99];
 
 #[inline]
 fn draft_margin_bucket(margin: f32) -> u8 {
@@ -61,12 +68,12 @@ fn draft_margin_bucket(margin: f32) -> u8 {
 
 #[derive(Clone, Copy)]
 pub(crate) struct DraftCosts {
-    verify_ms: [f32; 9],
-    mtp_ms: f32,
+    pub(crate) verify_ms: [f32; 9],
+    pub(crate) mtp_ms: f32,
 }
 
 impl DraftCosts {
-    fn from_model_scale(cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig, model: &barekrnl_amd::qwen4_model::Qwen4GpuModel) -> Self {
+    pub(crate) fn from_model_scale(cfg: &barekrnl_amd::qwen4_model::Qwen4TextConfig, model: &barekrnl_amd::qwen4_model::Qwen4GpuModel) -> Self {
         let base_ver = [0.0f32, 26.0, 33.4, 36.2, 39.8, 45.9, 50.1, 52.8, 55.5];
         let ek2 = model.layers.first().map_or(8, |l| l.moe.experts_gate.k2) as f32;
         let dk2 = model.layers.first().map_or(12, |l| match &l.attn {
@@ -177,9 +184,9 @@ pub(crate) struct DraftCalibration {
 }
 
 impl DraftCalibration {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn with_prior(prior: [f32; 8]) -> Self {
         Self {
-            prior: DRAFT_BUCKET_PRIOR,
+            prior,
             hits: [0.0; 8],
             trials: [0.0; 8],
             weight: 8.0,
@@ -309,6 +316,127 @@ fn launch_hc_frag_split_gen(
         &mut di as *mut _ as *mut c_void,
         &mut li as *mut _ as *mut c_void,
     ];
+    let bw_cfg = if std::env::var_os("BAREKRNL_NO_HC_BW").is_none() {
+        match (d, l) {
+            (2560, 320) => Some((
+                "hc_down_bw_m8_f32",
+                112u32,
+                656usize,
+                2usize,
+                "hc_mid_bw_m8_f32",
+                "hc_up_bw_m8_f32",
+                80u32,
+                256u32,
+                20usize,
+                false,
+            )),
+            (2048, 256) => Some((
+                "hc_down_bw_d2048_m8_f32",
+                80u32,
+                528usize,
+                1usize,
+                "hc_mid_bw_d2048_m8_f32",
+                "hc_up_bw_d2048_m8_f32",
+                128u32,
+                128u32,
+                16usize,
+                true,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some((dn_k, dn_grid, bw_k_ld, dn_hi_mult, mid_k, up_k, up_grid, up_bx, bw_l_steps, hi_only_bw)) = bw_cfg {
+        let mut dn_args = [
+            &mut f_frag as *mut _ as *mut c_void,
+            &mut f_sc as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut sc_part as *mut _ as *mut c_void,
+            &mut sc_pss as *mut _ as *mut c_void,
+            &mut num_rows as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            dn_k,
+            (dn_grid, 1, 1),
+            (128, 1, 1),
+            (dn_hi_mult * m_toks * bw_k_ld * 2) as u32,
+            stream,
+            &mut dn_args,
+        )?;
+        if let Some(t0) = hc_t0.take() {
+            session.rt.sync_stream_fast()?;
+            hc_down_prof.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            *hc_t0 = Some(Instant::now());
+        }
+        let mut ip = sp.hc_inj_m.ptr;
+        let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
+        let mut eps_v = eps;
+        let mut u_frag = u_frag_buf.ptr;
+        let mut u_sc = hc.up_q8.scales_f16.ptr;
+        let mut nf = hc.norm_f16.ptr;
+        let mut xo = x_out_ptr;
+        let mut sc_inv = sc_pss + 1536;
+        let mut sc_thi = sc_inv + 256;
+        let mut sc_tlo = if hi_only_bw { 0 } else { sc_thi + thi_bytes };
+        let mut mid_args = [
+            &mut sc_part as *mut _ as *mut c_void,
+            &mut sc_pss as *mut _ as *mut c_void,
+            &mut sc_inv as *mut _ as *mut c_void,
+            &mut sc_thi as *mut _ as *mut c_void,
+            &mut sc_tlo as *mut _ as *mut c_void,
+            &mut ip as *mut _ as *mut c_void,
+            &mut num_rows as *mut _ as *mut c_void,
+            &mut hi as *mut _ as *mut c_void,
+            &mut eps_v as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            mid_k,
+            (40, 1, 1),
+            (64, 1, 1),
+            0,
+            stream,
+            &mut mid_args,
+        )?;
+        if let Some(t0) = hc_t0.take() {
+            session.rt.sync_stream_fast()?;
+            HC_MID_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            *hc_t0 = Some(Instant::now());
+        }
+        let mut up_args = [
+            &mut u_frag as *mut _ as *mut c_void,
+            &mut u_sc as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut sc_inv as *mut _ as *mut c_void,
+            &mut sc_thi as *mut _ as *mut c_void,
+            &mut sc_tlo as *mut _ as *mut c_void,
+            &mut xo as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        let up_lds = if hi_only_bw {
+            m_toks * (bw_l_steps * 32 + 4 * 17 * 4)
+        } else {
+            m_toks * (2 * bw_l_steps * 32 + 4 * 33 * 4)
+        };
+        session.rt.launch_kernel(
+            up_k,
+            (up_grid, 1, 1),
+            (up_bx, 1, 1),
+            up_lds as u32,
+            stream,
+            &mut up_args,
+        )?;
+        if let Some(t0) = hc_t0.take() {
+            session.rt.sync_stream_fast()?;
+            hc_up_prof.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
     session.rt.launch_kernel(
         if use_hi_only {
             "hc_down_frag_wmma_hi_gen_m8_f32"
@@ -418,7 +546,7 @@ fn launch_hc_frag_split_gen(
     Ok(())
 }
 
-fn launch_exl3_wmma_m16(
+pub(crate) fn launch_exl3_wmma_m16(
     rt: &HipRuntime,
     w: &GpuExl3Weight,
     xh_f16_ptr: u64,
@@ -556,6 +684,7 @@ fn build_batch_ring_group(
             std::mem::size_of_val(items.as_slice()),
         )
     })?;
+    let max_k2 = jobs.iter().map(|j| j.k2).max().unwrap_or(0);
     let n_items = items.len() as i32;
     let grid_x = (items.len() as u32).clamp(1, ring_grid_max(rt.isa.cu_count));
     Ok(Some(DenseRingGroup {
@@ -563,6 +692,7 @@ fn build_batch_ring_group(
         items_dev,
         n_items,
         xs_words: max_xs_words as i32,
+        max_k2,
         grid_x,
     }))
 }
@@ -586,10 +716,8 @@ fn moe_sg_grid(cu_count: u32, m_toks: usize) -> u32 {
         return v.clamp(1, (cu_count * 4).max(160));
     }
     let cu = cu_count.max(1);
-    if m_toks <= 4 {
-        cu
-    } else if m_toks <= 8 {
-        (cu * 3) / 2
+    if m_toks <= 6 {
+        cu * 2
     } else {
         cu * 3
     }
@@ -627,13 +755,43 @@ fn verify_stage_prof_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("BAREKRNL_VERIFY_STAGE_PROF").is_some())
 }
 
+fn dflash_prof_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("BAREKRNL_DFLASH_PROF").is_some())
+}
+
+static DFLASH_PROF_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static GRAPH_VERIFY_CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GRAPH_VERIFY_CAPTURE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static GRAPH_MTP_CAPTURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static GRAPH_MTP_CAPTURE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HC_PROF_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HC_DOWN_PROF_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HC_MID_PROF_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static HC_UP_PROF_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn no_w32_split8_qsa() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("BAREKRNL_NO_W32_SPLIT8_QSA").is_some())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GdnCohortSlotDesc {
+    pub(crate) raw_qkv_m: u64,
+    pub(crate) x_m: u64,
+    pub(crate) conv_hist_active: u64,
+    pub(crate) cur_z_m: u64,
+    pub(crate) state_active: u64,
+    pub(crate) state_fork: u64,
+    pub(crate) pending_bank_base: u64,
+    pub(crate) out_m: u64,
+    pub(crate) step_meta_opt: u64,
+    pub(crate) pos0_arg: i32,
+    pub(crate) m_arg: i32,
+    pub(crate) pad: [i32; 2],
+}
 
 pub(crate) struct BatchedVerifyState {
     pub(crate) tokens_m_uma: UmaSlab,
@@ -722,6 +880,8 @@ pub(crate) struct BatchedVerifyState {
     pub(crate) moe_down_part_m: HipDevBuf,
 
     pub(crate) batch_meta_uma: UmaSlab, // [pos0, m_toks, pending_gdn_n, ...]
+    pub(crate) cohort_meta_uma: UmaSlab, // per-slot 8x i32 meta for graphed cohort decode
+    pub(crate) cohort_gdn_descs_uma: UmaSlab, // per-(gdn_layer, slot) GdnCohortSlotDesc
     pub(crate) draft_tokens_uma: UmaSlab,
     pub(crate) acc_tokens_uma: UmaSlab,
     pub(crate) acc_len_uma: UmaSlab,
@@ -734,6 +894,7 @@ pub(crate) struct BatchedVerifyState {
     pub(crate) gdn_io_bank: usize, // 0 or 1 ping-pong for qkv_conv_m_layers / ab_part_m_layers
     pub(crate) pending_gdn_n: usize,
     pub(crate) pending_gdn_start: usize,
+    pub(crate) pending_gdn_slot_off: usize,
     pub(crate) pending_gdn_fused: bool,
     pub(crate) last_batch_fused_gdn: bool,
 
@@ -759,7 +920,11 @@ pub(crate) struct BatchedVerifyState {
     pub(crate) mtp_pos: usize,
     pub(crate) mtp_lm_q2_data: Option<HipDevBuf>,
     pub(crate) mtp_lm_q2_sc: Option<HipDevBuf>,
+    pub(crate) dflash_lm_q4_data: Option<HipDevBuf>,
+    pub(crate) dflash_lm_q4_sc: Option<HipDevBuf>,
+    pub(crate) mtp_rescore_top8: HipDevBuf,
     pub(crate) dflash_aux_m: HipDevBuf,
+    pub(crate) dflash_batch2_ws: Option<barekrnl_amd::qwen4_dflash::DFlashBatchWorkspace>,
     pub(crate) lookahead_rt: Arc<HipRuntime>,
     pub(crate) lookahead_state: Option<HipDevBuf>,
     pub(crate) lookahead_stream: Option<HipStream>,
@@ -1124,11 +1289,11 @@ impl BatchedVerifyState {
             (None, None, None, None, None, None, None, None, None, None, None)
         };
 
-        let (mtp_lm_q2_data, mtp_lm_q2_sc) = if model.mtp.is_some()
-            && std::env::var_os("BAREKRNL_MTP_NO_Q2_HEAD").is_none()
-            && model.lm_head.in_dim.is_multiple_of(128)
-            && model.lm_head.out_dim.is_multiple_of(128)
-        {
+        let (mtp_lm_q2_data, mtp_lm_q2_sc) =
+            if std::env::var_os("BAREKRNL_MTP_NO_Q2_HEAD").is_none()
+                && model.lm_head.in_dim.is_multiple_of(128)
+                && model.lm_head.out_dim.is_multiple_of(128)
+            {
             let lm = &model.lm_head;
             let q2 = HipDevBuf::alloc(rt.api.clone(), lm.out_dim * (lm.in_dim / 16) * 4)?;
             let sc = HipDevBuf::alloc(rt.api.clone(), lm.out_dim * (lm.in_dim / 128) * 2)?;
@@ -1173,6 +1338,57 @@ impl BatchedVerifyState {
         } else {
             (None, None)
         };
+
+        let (dflash_lm_q4_data, dflash_lm_q4_sc) =
+            if session.dflash_model.is_some()
+                && std::env::var_os("BAREKRNL_NO_DFLASH_Q4_HEAD").is_none()
+                && model.lm_head.in_dim.is_multiple_of(128)
+                && model.lm_head.out_dim.is_multiple_of(128)
+            {
+                let lm = &model.lm_head;
+                let q4 = HipDevBuf::alloc(rt.api.clone(), lm.out_dim * (lm.in_dim / 2))?;
+                let sc = HipDevBuf::alloc(rt.api.clone(), lm.out_dim * (lm.in_dim / 64) * 2)?;
+                let mut tr = lm.trellis.ptr;
+                let mut sv = lm.svh.as_ref().map_or(0, |b| b.ptr);
+                let mut dq = q4.ptr;
+                let mut ds = sc.ptr;
+                let mut id = lm.in_dim as i32;
+                let mut od = lm.out_dim as i32;
+                let mut k2 = lm.k2 as i32;
+                let mut cbi = lm.cb_id;
+                let mut mode = if lm.is_front4x8 {
+                    2i32
+                } else if lm.is_front {
+                    1i32
+                } else {
+                    0i32
+                };
+                let mut sk = lm.split_k.max(1) as i32;
+                let mut args = [
+                    &mut tr as *mut _ as *mut c_void,
+                    &mut sv as *mut _ as *mut c_void,
+                    &mut dq as *mut _ as *mut c_void,
+                    &mut ds as *mut _ as *mut c_void,
+                    &mut id as *mut _ as *mut c_void,
+                    &mut od as *mut _ as *mut c_void,
+                    &mut k2 as *mut _ as *mut c_void,
+                    &mut cbi as *mut _ as *mut c_void,
+                    &mut mode as *mut _ as *mut c_void,
+                    &mut sk as *mut _ as *mut c_void,
+                ];
+                rt.launch_kernel(
+                    "exl3_lm_head_to_q4_64_k",
+                    ((lm.out_dim / 128) as u32, (lm.in_dim / 128) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    rt.stream,
+                    &mut args,
+                )?;
+                rt.sync_stream_fast()?;
+                (Some(q4), Some(sc))
+            } else {
+                (None, None)
+            };
 
         let (lookahead_state, lookahead_stream, lookahead_ready_ev, lookahead_done_ev) =
             if model.static_bytes > 0
@@ -1247,6 +1463,11 @@ impl BatchedVerifyState {
                 (None, None, None, None)
             };
 
+        let dflash_batch2_ws = if let Some(ref df_model) = session.dflash_model {
+            Some(barekrnl_amd::qwen4_dflash::DFlashBatchWorkspace::alloc(rt, df_model)?)
+        } else {
+            None
+        };
         Ok(Self {
             tokens_m_uma: rt.alloc_mapped_uma_slab(256)?,
             h_m,
@@ -1327,6 +1548,12 @@ impl BatchedVerifyState {
             moe_up_part_m,
             moe_down_part_m,
             batch_meta_uma: rt.alloc_mapped_uma_slab(256)?,
+            cohort_meta_uma: rt.alloc_mapped_uma_slab(crate::qwen4_cohort::MAX_COHORT_SESSIONS * 32)?,
+            cohort_gdn_descs_uma: rt.alloc_mapped_uma_slab(
+                model.layers.len().max(1)
+                    * crate::qwen4_cohort::MAX_COHORT_SESSIONS
+                    * std::mem::size_of::<GdnCohortSlotDesc>(),
+            )?,
             draft_tokens_uma: rt.alloc_mapped_uma_slab(256)?,
             acc_tokens_uma,
             acc_len_uma,
@@ -1341,13 +1568,14 @@ impl BatchedVerifyState {
             qsa_kv_f16: session.qsa_kv_f16,
             gdn_conv_commit_descs: HipDevBuf::alloc_mapped_uma(
                 rt.api.clone(),
-                model.layers.len().max(1) * 24,
+                2 * crate::qwen4_cohort::MAX_COHORT_SESSIONS * model.layers.len().max(1) * 24,
             )?,
             mtp_warmed_pos: usize::MAX,
             state_bank: 0,
             gdn_io_bank: 0,
             pending_gdn_n: 0,
             pending_gdn_start: 0,
+            pending_gdn_slot_off: 0,
             pending_gdn_fused: false,
             last_batch_fused_gdn: false,
             mtp_qsa_state,
@@ -1371,7 +1599,11 @@ impl BatchedVerifyState {
             mtp_pos: 0,
             mtp_lm_q2_data,
             mtp_lm_q2_sc,
+            dflash_lm_q4_data,
+            dflash_lm_q4_sc,
+            mtp_rescore_top8: HipDevBuf::alloc(rt.api.clone(), 8 * std::mem::size_of::<i32>())?,
             dflash_aux_m: HipDevBuf::alloc(rt.api.clone(), m * 8 * d * 4)?,
+            dflash_batch2_ws,
             lookahead_rt: rt.clone(),
             lookahead_state,
             lookahead_stream,
@@ -1411,6 +1643,7 @@ impl BatchedVerifyState {
         self.gdn_io_bank = 0;
         self.pending_gdn_n = 0;
         self.pending_gdn_start = 0;
+        self.pending_gdn_slot_off = 0;
         self.pending_gdn_fused = false;
         self.last_batch_fused_gdn = false;
         self.mtp_pending_tokens.clear();
@@ -1521,16 +1754,94 @@ fn run_hc_read_m_from(
         None
     };
 
-    if let Some(ref frag) = hc.fn_q8_frag
+    if d == 2048
+        && l == 256
+        && s == 4
+        && (1..=8).contains(&m_toks)
+        && hc.fn_q8.rows <= 272
+        && !hc.is_q4
+        && hc.is_packed_up
+        && let Some(ref frag) = hc.fn_q8_frag
+        && let Some(ref u_frag_buf) = hc.up_q8_frag
+        && std::env::var_os("BAREKRNL_NO_HC_Q8_VALU").is_none()
+    {
+        let (dots_k, mix_k) = match m_toks {
+            1 => ("hc_q8_dots_d2048_l256_r1_f32", "hc_q8_mix_d2048_l256_r1_f32"),
+            2 => ("hc_q8_dots_d2048_l256_r2_f32", "hc_q8_mix_d2048_l256_r2_f32"),
+            3 => ("hc_q8_dots_d2048_l256_r3_f32", "hc_q8_mix_d2048_l256_r3_f32"),
+            4 => ("hc_q8_dots_d2048_l256_r4_f32", "hc_q8_mix_d2048_l256_r4_f32"),
+            _ => ("hc_q8_dots_d2048_l256_r8_f32", "hc_q8_mix_d2048_l256_r8_f32"),
+        };
+        let mut f_frag = frag.ptr;
+        let mut f_sc = hc.fn_q8.scales_f16.ptr;
+        let mut hp = h_in_ptr;
+        let mut scp = sp.hc_w2_scratch.ptr;
+        let mut num_rows = hc.fn_q8.rows as i32;
+        let mut mi = m_toks as i32;
+        let mut dots_args = [
+            &mut f_frag as *mut _ as *mut c_void,
+            &mut f_sc as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut num_rows as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            dots_k,
+            (hc.fn_q8.rows.div_ceil(16) as u32, 16, 1),
+            (128, 1, 1),
+            0,
+            stream,
+            &mut dots_args,
+        )?;
+        let mut u_frag = u_frag_buf.ptr;
+        let mut u_sc = hc.up_q8.scales_f16.ptr;
+        let mut nf = hc.norm_f16.ptr;
+        let mut xo = x_out_ptr;
+        let mut io = sp.hc_inj_m.ptr;
+        let mut hi: i32 = if hc.has_inject { 1 } else { 0 };
+        let mut eps = cfg.rms_norm_eps;
+        let mut mix_args = [
+            &mut u_frag as *mut _ as *mut c_void,
+            &mut u_sc as *mut _ as *mut c_void,
+            &mut nf as *mut _ as *mut c_void,
+            &mut hp as *mut _ as *mut c_void,
+            &mut xo as *mut _ as *mut c_void,
+            &mut io as *mut _ as *mut c_void,
+            &mut scp as *mut _ as *mut c_void,
+            &mut hi as *mut _ as *mut c_void,
+            &mut eps as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            mix_k,
+            ((d / 16) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut mix_args,
+        )?;
+        if let Some(t0) = hc_t0 {
+            session.rt.sync_stream_fast()?;
+            HC_DOWN_PROF_NS.fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+
+    let w2_cfg = match (d, l) {
+        (2560, 320) => Some(("hc_w2_down_mid_q8_m8_f32", "hc_w2_up_q8_m8_f32", 656usize)),
+        (2048, 256) => Some(("hc_w2_down_mid_q8_m8_d2048_l256_f32", "hc_w2_up_q8_m8_d2048_l256_f32", 528usize)),
+        _ => None,
+    };
+    if let Some((w2_down_mid, w2_up, k_ld)) = w2_cfg
+        && let Some(ref frag) = hc.fn_q8_frag
         && let Some(ref u_frag_buf) = hc.up_q8_frag
         && hc.is_packed_up
         && !hc.is_q4
         && (1..=8).contains(&m_toks)
-        && d == 2560
         && s == 4
-        && l == 320
         && hc.fn_q8.rows <= 336
-        && std::env::var_os("BAREKRNL_HC_W2").is_some()
+        && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
     {
         let mut f_frag = frag.ptr;
         let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1567,10 +1878,19 @@ fn run_hc_read_m_from(
             &mut mi as *mut _ as *mut c_void,
         ];
         session.rt.launch_kernel(
-            "hc_w2_q8_m8_f32",
-            (208, 1, 1),
+            w2_down_mid,
+            (48, 1, 1),
             (256, 1, 1),
-            (2 * m_toks * 656 * 2) as u32,
+            (2 * m_toks * k_ld * 2) as u32,
+            stream,
+            &mut w2_args,
+        )?;
+        let up_smem = ((2 * m_toks * (l / 16) * 32) + (8 * m_toks * 17 * 4)) as u32;
+        session.rt.launch_kernel(
+            w2_up,
+            ((d / 16) as u32, 1, 1),
+            (256, 1, 1),
+            up_smem,
             stream,
             &mut w2_args,
         )?;
@@ -1984,12 +2304,13 @@ pub(crate) fn run_qsa_proj_m(
         )
     } else {
         let rg_in = ring_in.as_ref().ok_or("missing batch QSA ring_in")?;
-        session.rt.launch_exl3_ring_flow_m(
+        session.rt.launch_exl3_ring_flow_m_k2(
             rg_in.jobs_dev.ptr,
             rg_in.items_dev.ptr,
             rg_in.n_items,
             m_toks as i32,
             rg_in.grid_x,
+            rg_in.max_k2,
             stream,
         )
     }
@@ -2131,30 +2452,38 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
         if kv_only {
             return Ok(());
         }
-        let mut meta_pos_idx = 0i32;
-        let mut sel_args_meta = [
-            &mut iqo as *mut _ as *mut c_void,
-            &mut ikpc as *mut _ as *mut c_void,
-            &mut gs_ptr as *mut _ as *mut c_void,
-            &mut sp_ptr as *mut _ as *mut c_void,
-            &mut slens_ptr as *mut _ as *mut c_void,
-            &mut mptr as *mut _ as *mut c_void,
-            &mut meta_pos_idx as *mut _ as *mut c_void,
-            &mut ihi as *mut _ as *mut c_void,
-            &mut ihdi as *mut _ as *mut c_void,
-            &mut cri as *mut _ as *mut c_void,
-            &mut max_b_budget as *mut _ as *mut c_void,
-            &mut max_b_stride as *mut _ as *mut c_void,
-            &mut sel_stride_i as *mut _ as *mut c_void,
-        ];
-        session.rt.launch_kernel(
-            "qsa_select_positions_m_meta_f32",
-            (m_toks as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            stream,
-            &mut sel_args_meta,
-        )?;
+        if pos0 < 512
+            && cfg.indexer_budget >= 512 + 16
+            && std::env::var_os("BAREKRNL_NO_SKIP_QSA_SELECT").is_none()
+        {
+            slens_ptr = 0u64;
+            fa = 1i32;
+        } else {
+            let mut meta_pos_idx = 0i32;
+            let mut sel_args_meta = [
+                &mut iqo as *mut _ as *mut c_void,
+                &mut ikpc as *mut _ as *mut c_void,
+                &mut gs_ptr as *mut _ as *mut c_void,
+                &mut sp_ptr as *mut _ as *mut c_void,
+                &mut slens_ptr as *mut _ as *mut c_void,
+                &mut mptr as *mut _ as *mut c_void,
+                &mut meta_pos_idx as *mut _ as *mut c_void,
+                &mut ihi as *mut _ as *mut c_void,
+                &mut ihdi as *mut _ as *mut c_void,
+                &mut cri as *mut _ as *mut c_void,
+                &mut max_b_budget as *mut _ as *mut c_void,
+                &mut max_b_stride as *mut _ as *mut c_void,
+                &mut sel_stride_i as *mut _ as *mut c_void,
+            ];
+            session.rt.launch_kernel(
+                "qsa_select_positions_m_meta_f32",
+                (m_toks as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut sel_args_meta,
+            )?;
+        }
         if sp.qsa_kv_f16 && pos0 >= 512 {
             let mut nsp = 8i32;
             let mut part_ptr = sp.qsa_split_scratch.ptr;
@@ -2216,7 +2545,11 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
                 &mut sel_stride_i as *mut _ as *mut c_void,
             ];
             let attn_k = if sp.qsa_kv_f16 {
-                "qsa_attend_verify_m_meta_f16kv_f32"
+                if no_w32_split8_qsa() {
+                    "qsa_attend_verify_m_meta_legacy_f16kv_f32"
+                } else {
+                    "qsa_attend_verify_m_meta_f16kv_f32"
+                }
             } else {
                 "qsa_attend_verify_m_meta_f32"
             };
@@ -2246,28 +2579,35 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
         if kv_only {
             return Ok(());
         }
-        let mut sel_args = [
-            &mut iqo as *mut _ as *mut c_void,
-            &mut ikpc as *mut _ as *mut c_void,
-            &mut gs_ptr as *mut _ as *mut c_void,
-            &mut sp_ptr as *mut _ as *mut c_void,
-            &mut slens_ptr as *mut _ as *mut c_void,
-            &mut p0i as *mut _ as *mut c_void,
-            &mut ihi as *mut _ as *mut c_void,
-            &mut ihdi as *mut _ as *mut c_void,
-            &mut cri as *mut _ as *mut c_void,
-            &mut max_b_budget as *mut _ as *mut c_void,
-            &mut max_b_stride as *mut _ as *mut c_void,
-            &mut sel_stride_i as *mut _ as *mut c_void,
-        ];
-        session.rt.launch_kernel(
-            "qsa_select_positions_m_f32",
-            (m_toks as u32, 1, 1),
-            (256, 1, 1),
-            0,
-            stream,
-            &mut sel_args,
-        )?;
+        if pos0 + m_toks <= cfg.indexer_budget
+            && std::env::var_os("BAREKRNL_NO_SKIP_QSA_SELECT").is_none()
+        {
+            slens_ptr = 0u64;
+            fa = 1i32;
+        } else {
+            let mut sel_args = [
+                &mut iqo as *mut _ as *mut c_void,
+                &mut ikpc as *mut _ as *mut c_void,
+                &mut gs_ptr as *mut _ as *mut c_void,
+                &mut sp_ptr as *mut _ as *mut c_void,
+                &mut slens_ptr as *mut _ as *mut c_void,
+                &mut p0i as *mut _ as *mut c_void,
+                &mut ihi as *mut _ as *mut c_void,
+                &mut ihdi as *mut _ as *mut c_void,
+                &mut cri as *mut _ as *mut c_void,
+                &mut max_b_budget as *mut _ as *mut c_void,
+                &mut max_b_stride as *mut _ as *mut c_void,
+                &mut sel_stride_i as *mut _ as *mut c_void,
+            ];
+            session.rt.launch_kernel(
+                "qsa_select_positions_m_f32",
+                (m_toks as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut sel_args,
+            )?;
+        }
         if sp.qsa_kv_f16 && pos0 >= 512 {
             let mut nsp = 8i32;
             let mut part_ptr = sp.qsa_split_scratch.ptr;
@@ -2329,7 +2669,11 @@ pub(crate) fn run_qsa_slot_kv_attend_m(
                 &mut sel_stride_i as *mut _ as *mut c_void,
             ];
             let attn_k = if sp.qsa_kv_f16 {
-                "qsa_attend_verify_m_f16kv_f32"
+                if no_w32_split8_qsa() {
+                    "qsa_attend_verify_m_legacy_f16kv_f32"
+                } else {
+                    "qsa_attend_verify_m_f16kv_f32"
+                }
             } else {
                 "qsa_attend_verify_m_f32"
             };
@@ -2379,12 +2723,13 @@ pub(crate) fn run_qsa_out_m(
         )
     } else {
         let rg_out = ring_out.as_ref().ok_or("missing batch QSA ring_out")?;
-        session.rt.launch_exl3_ring_flow_m(
+        session.rt.launch_exl3_ring_flow_m_k2(
             rg_out.jobs_dev.ptr,
             rg_out.items_dev.ptr,
             rg_out.n_items,
             m_toks as i32,
             rg_out.grid_x,
+            rg_out.max_k2,
             stream,
         )
     }
@@ -2638,12 +2983,14 @@ pub(crate) fn run_moe_layer_m(
         stream,
     )?;
 
-    session.rt.launch_moe_sg_decode_m(
+    session.rt.launch_moe_sg_decode_m_k2(
         sp.sg_gu_m.ptr,
         sp.sg_dn_m.ptr,
         sp.sg_ctl_m.ptr,
         sp.moe_counts_m.ptr,
         m_toks,
+        moe.experts_gate.k2 as i32,
+        moe.shared_gate_proj.k2 as i32,
         moe_sg_grid(session.rt.isa.cu_count, m_toks),
         stream,
     )?;
@@ -2738,7 +3085,9 @@ impl Qwen4Session {
         let prev_bank = sp.gdn_io_bank ^ 1;
         let cur_bank = sp.gdn_io_bank;
         let is_fused = sp.pending_gdn_fused;
-        let use_f16_state = adaptive.gdn_f16;
+        let gdn_mode = adaptive.gdn_mode();
+        let use_rolesplit = gdn_mode == GdnStateMode::Bf16
+            && std::env::var_os("BAREKRNL_GDN_NO_ROLESPLIT").is_none();
         let cfg = &model.cfg;
         let mut hidden_i = cfg.hidden_size as i32;
         let mut khi = cfg.linear_num_key_heads as i32;
@@ -2763,10 +3112,11 @@ impl Qwen4Session {
             ) = (&model.layers[l].attn, &attn_states[l])
             {
                 if is_fused {
-                    let kname = if use_f16_state {
-                        "gdn_verify_fused_m_f16state_f32"
-                    } else {
-                        "gdn_verify_fused_m_f32"
+                    let (kname, gdn_bx) = match gdn_mode {
+                        GdnStateMode::Bf16 if use_rolesplit => ("gdn_verify_rolesplit_bf16_f32", 256u32),
+                        GdnStateMode::Bf16 => ("gdn_verify_fused_m_bf16state_f32", 128u32),
+                        GdnStateMode::F16 => ("gdn_verify_fused_m_f16state_f32", 128u32),
+                        GdnStateMode::F32 => ("gdn_verify_fused_m_f32", 128u32),
                     };
                     let mut rq = 0u64;
                     let mut xm = 0u64;
@@ -2780,7 +3130,8 @@ impl Qwen4Session {
                     let mut nw = norm_bf16.ptr;
                     let mut s_act = st.state.ptr;
                     let mut s_fork = 0u64;
-                    let mut pend_buf = sp.gdn_pending_fused_layers[gdn_idx].ptr;
+                    let mut pend_buf = sp.gdn_pending_fused_layers[gdn_idx].ptr
+                        + (sp.pending_gdn_slot_off * cfg.linear_num_value_heads * 260 * 4) as u64;
                     let mut xhout = 0u64;
                     let mut mptr = 0u64;
                     let mut pos0_i = 0i32;
@@ -2819,7 +3170,7 @@ impl Qwen4Session {
                     rt.launch_kernel(
                         kname,
                         (cfg.linear_num_value_heads as u32, 1, 1),
-                        (128, 1, 1),
+                        (gdn_bx, 1, 1),
                         0,
                         stream,
                         &mut f_args,
@@ -2827,10 +3178,10 @@ impl Qwen4Session {
                 } else {
                     let cq_base = sp.qkv_conv_m_layers[gdn_idx].ptr + (prev_bank * sp.qkv_bank_stride * 4) as u64;
                     let abp_base = sp.ab_part_m_layers[gdn_idx].ptr + (prev_bank * sp.ab_bank_stride * 4) as u64;
-                    let kname = if use_f16_state {
-                        "gdn_step_commit_k_f16state_f32"
-                    } else {
-                        "gdn_step_commit_k_f32"
+                    let kname = match gdn_mode {
+                        GdnStateMode::Bf16 => "gdn_step_commit_k_bf16state_f32",
+                        GdnStateMode::F16 => "gdn_step_commit_k_f16state_f32",
+                        GdnStateMode::F32 => "gdn_step_commit_k_f32",
                     };
                     let slices: [(u64, u64, usize); 2] = if pn_start > 0 && pn > 1 {
                         let q_off = (pn_start * in_proj_qkv.out_dim * 4) as u64;
@@ -2876,6 +3227,7 @@ impl Qwen4Session {
         }
         sp.pending_gdn_n = 0;
         sp.pending_gdn_start = 0;
+        sp.pending_gdn_slot_off = 0;
         sp.pending_gdn_fused = false;
         Ok(())
     }
@@ -2893,17 +3245,31 @@ impl Qwen4Session {
             let _ = self.prefill_chunked(&warm_toks, None)?;
             self.reset_state()?;
         }
+        let embed_ptr = self.model.embed_tokens_bf16.ptr;
+        let x_m_ptr = self.spec.as_ref().map_or(0, |sp| sp.x_m.ptr);
         if let (Some(df_model), Some(df_st)) = (self.dflash_model.as_ref(), self.dflash_state.as_mut()) {
-            df_st.warmup_plans(&self.rt, df_model, self.rt.stream)?;
+            df_st.warmup_plans(&self.rt, df_model, embed_ptr, x_m_ptr, self.rt.stream)?;
         }
         let warm_lg: Vec<u32> = (1u32..=72).collect();
         let _ = self.prefill_chunked(&warm_lg, None)?;
-        let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+        let warm_both_overlap = |sess: &mut Self| -> Result<(), String> {
+            let _ = sess.warmup_spec_graphs(VERIFY_MAX_M);
+            let saved_mtp = sess.spec.as_ref().map(|s| s.mtp_warmed_pos);
+            if let Some(ref mut sp) = sess.spec {
+                sp.mtp_warmed_pos = usize::MAX;
+            }
+            let _ = sess.warmup_spec_graphs(VERIFY_MAX_M);
+            if let (Some(ref mut sp), Some(prev)) = (sess.spec.as_mut(), saved_mtp) {
+                sp.mtp_warmed_pos = prev;
+            }
+            Ok(())
+        };
+        warm_both_overlap(self)?;
         if let Some(saved) = self.dflash_state.as_ref().map(|s| s.ctx_len) {
             if let Some(ref mut df_st) = self.dflash_state {
                 df_st.ctx_len = 0;
             }
-            let _ = self.warmup_spec_graphs(VERIFY_MAX_M);
+            warm_both_overlap(self)?;
             if let Some(ref mut df_st) = self.dflash_state {
                 df_st.ctx_len = saved;
             }
@@ -3073,6 +3439,7 @@ impl Qwen4Session {
         meta_slice[6] = self.rope_pos_delta;
 
         if let Some(ptbl) = self.model.ple_table() {
+            self.uma_ple_ring_stats.record_decode_step();
             let eos = cfg.eos_token_id;
             let ple_host = unsafe {
                 std::slice::from_raw_parts_mut(sp.ple_e_m_uma.host_ptr() as *mut f32, m_toks * d)
@@ -3170,7 +3537,10 @@ impl Qwen4Session {
             && std::env::var_os("BAREKRNL_NO_GDN_FUSED").is_none();
         {
             let sp_ref = self.spec.as_ref().unwrap();
-            if sp_ref.pending_gdn_n > 0 && sp_ref.pending_gdn_fused != will_use_fused_gdn {
+            if sp_ref.pending_gdn_n > 0
+                && (sp_ref.pending_gdn_fused != will_use_fused_gdn
+                    || sp_ref.pending_gdn_slot_off != 0)
+            {
                 self.flush_pending_gdn_commit()?;
             }
         }
@@ -3396,6 +3766,12 @@ impl Qwen4Session {
         let prof_active = verify_stage_prof_enabled()
             && m_toks >= 4
             && PROF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3;
+        HC_PROF_ACTIVE.store(prof_active, std::sync::atomic::Ordering::Relaxed);
+        if prof_active {
+            HC_DOWN_PROF_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+            HC_MID_PROF_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+            HC_UP_PROF_NS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
 
         struct GpuProf {
             rt: Arc<HipRuntime>,
@@ -3731,12 +4107,13 @@ impl Qwen4Session {
                         )?;
                     } else if use_dual_q {
                         let rg_qkv = sp.layer_ring_qkv_m[l].as_ref().unwrap();
-                        self.rt.launch_exl3_ring_flow_m(
+                        self.rt.launch_exl3_ring_flow_m_k2(
                             rg_qkv.jobs_dev.ptr,
                             rg_qkv.items_dev.ptr,
                             rg_qkv.n_items,
                             m_toks as i32,
                             rg_qkv.grid_x,
+                            rg_qkv.max_k2,
                             stream,
                         )?;
                         self.rt.record_event(self.ev_qkv, stream)?;
@@ -3745,12 +4122,13 @@ impl Qwen4Session {
                         let rg_in = sp.layer_ring_in_m[l]
                             .as_ref()
                             .ok_or("missing batch GDN ring_in")?;
-                        self.rt.launch_exl3_ring_flow_m(
+                        self.rt.launch_exl3_ring_flow_m_k2(
                             rg_in.jobs_dev.ptr,
                             rg_in.items_dev.ptr,
                             rg_in.n_items,
                             m_toks as i32,
                             rg_in.grid_x,
+                            rg_in.max_k2,
                             stream,
                         )?;
                     }
@@ -3762,10 +4140,13 @@ impl Qwen4Session {
                         && std::env::var_os("BAREKRNL_NO_GDN_FUSED").is_none();
                     if use_fused_gdn {
                         prof_mark(&mut gpu_prof, 2)?;
-                        let gdn_fused_k = if self.adaptive.gdn_f16 {
-                            "gdn_verify_fused_m_f16state_f32"
-                        } else {
-                            "gdn_verify_fused_m_f32"
+                        let use_rolesplit = self.adaptive.gdn_mode() == GdnStateMode::Bf16
+                            && std::env::var_os("BAREKRNL_GDN_NO_ROLESPLIT").is_none();
+                        let (gdn_fused_k, gdn_fused_bx) = match self.adaptive.gdn_mode() {
+                            GdnStateMode::Bf16 if use_rolesplit => ("gdn_verify_rolesplit_bf16_f32", 256u32),
+                            GdnStateMode::Bf16 => ("gdn_verify_fused_m_bf16state_f32", 128u32),
+                            GdnStateMode::F16 => ("gdn_verify_fused_m_f16state_f32", 128u32),
+                            GdnStateMode::F32 => ("gdn_verify_fused_m_f32", 128u32),
                         };
                         let mut rq = sp.qkv_raw_m_layers[gdn_idx].ptr;
                         let mut xm = sp.x_m.ptr;
@@ -3779,7 +4160,8 @@ impl Qwen4Session {
                         let mut nw = norm_bf16.ptr;
                         let mut s_act = st.state.ptr;
                         let mut s_fork = sp.gdn_states_trial[gdn_idx].ptr;
-                        let mut pend_buf = sp.gdn_pending_fused_layers[gdn_idx].ptr;
+                        let mut pend_buf = sp.gdn_pending_fused_layers[gdn_idx].ptr
+                        + (sp.pending_gdn_slot_off * cfg.linear_num_value_heads * 260 * 4) as u64;
                         let mut gdn_out = if use_dual_q { sp.attn_out_m.ptr } else { sp.xh_out_m.ptr };
                         let mut mptr_arg = meta_ptr_opt.unwrap_or(0);
                         let mut hidden_i = cfg.hidden_size as i32;
@@ -3821,7 +4203,7 @@ impl Qwen4Session {
                         self.rt.launch_kernel(
                             gdn_fused_k,
                             (v_heads as u32, 1, 1),
-                            (128, 1, 1),
+                            (gdn_fused_bx, 1, 1),
                             0,
                             gdn_stream,
                             &mut f_args,
@@ -3829,12 +4211,13 @@ impl Qwen4Session {
                         if use_dual_q {
                             self.rt.record_event(self.ev_gdn, self.rt.aux_stream)?;
                             let rg_z = sp.layer_ring_z_m[l].as_ref().unwrap();
-                            self.rt.launch_exl3_ring_flow_m(
+                            self.rt.launch_exl3_ring_flow_m_k2(
                                 rg_z.jobs_dev.ptr,
                                 rg_z.items_dev.ptr,
                                 rg_z.n_items,
                                 m_toks as i32,
                                 rg_z.grid_x,
+                                rg_z.max_k2,
                                 stream,
                             )?;
                             self.rt.stream_wait_event(stream, self.ev_gdn)?;
@@ -3985,10 +4368,10 @@ impl Qwen4Session {
                             &mut mi as *mut _ as *mut c_void,
                             &mut eps as *mut _ as *mut c_void,
                         ];
-                        let gdn_k = if self.adaptive.gdn_f16 {
-                            "gdn_step_verify_deferred_m_f16state_f32"
-                        } else {
-                            "gdn_step_verify_deferred_m_f32"
+                        let gdn_k = match self.adaptive.gdn_mode() {
+                            GdnStateMode::Bf16 => "gdn_step_verify_deferred_m_bf16state_f32",
+                            GdnStateMode::F16 => "gdn_step_verify_deferred_m_f16state_f32",
+                            GdnStateMode::F32 => "gdn_step_verify_deferred_m_f32",
                         };
                         self.rt.launch_kernel(
                             gdn_k,
@@ -4001,12 +4384,13 @@ impl Qwen4Session {
                         if use_dual_q {
                             self.rt.record_event(self.ev_gdn, self.rt.aux_stream)?;
                             let rg_z = sp.layer_ring_z_m[l].as_ref().unwrap();
-                            self.rt.launch_exl3_ring_flow_m(
+                            self.rt.launch_exl3_ring_flow_m_k2(
                                 rg_z.jobs_dev.ptr,
                                 rg_z.items_dev.ptr,
                                 rg_z.n_items,
                                 m_toks as i32,
                                 rg_z.grid_x,
+                                rg_z.max_k2,
                                 stream,
                             )?;
                             self.rt.stream_wait_event(stream, self.ev_gdn)?;
@@ -4042,12 +4426,13 @@ impl Qwen4Session {
                         let rg_out = sp.layer_ring_out_m[l]
                             .as_ref()
                             .ok_or("missing batch GDN ring_out")?;
-                        self.rt.launch_exl3_ring_flow_m(
+                        self.rt.launch_exl3_ring_flow_m_k2(
                             rg_out.jobs_dev.ptr,
                             rg_out.items_dev.ptr,
                             rg_out.n_items,
                             m_toks as i32,
                             rg_out.grid_x,
+                            rg_out.max_k2,
                             stream,
                         )?;
                     }
@@ -4214,12 +4599,13 @@ impl Qwen4Session {
                     .async_head_ring_m
                     .as_ref()
                     .ok_or("missing async_head_ring_m")?;
-                self.rt.launch_exl3_ring_flow_m(
+                self.rt.launch_exl3_ring_flow_m_k2(
                     rg_lm.jobs_dev.ptr,
                     rg_lm.items_dev.ptr,
                     rg_lm.n_items,
                     m_toks as i32,
                     rg_lm.grid_x,
+                    rg_lm.max_k2,
                     aux_stream,
                 )?;
             }
@@ -4437,12 +4823,13 @@ impl Qwen4Session {
             )?;
         } else {
             let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
-            self.rt.launch_exl3_ring_flow_m(
+            self.rt.launch_exl3_ring_flow_m_k2(
                 rg_lm.jobs_dev.ptr,
                 rg_lm.items_dev.ptr,
                 rg_lm.n_items,
                 m_toks as i32,
                 rg_lm.grid_x,
+                rg_lm.max_k2,
                 stream,
             )?;
         }
@@ -4484,9 +4871,15 @@ impl Qwen4Session {
                 totals_ms[8],
                 sum_ms,
             );
+            let hc_dn_ms = HC_DOWN_PROF_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            let hc_mid_ms = HC_MID_PROF_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            let hc_up_ms = HC_UP_PROF_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+            HC_PROF_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
             eprintln!(
-                "VERIFY_SUB_PROF: hc_down={:.2} hc_up=0.00 gdn_qkv={:.2} gdn_z_step={:.2} gdn_out={:.2}",
-                totals_ms[1] + totals_ms[6],
+                "VERIFY_SUB_PROF: hc_down={:.2} hc_mid={:.2} hc_up={:.2} gdn_qkv={:.2} gdn_z_step={:.2} gdn_out={:.2}",
+                hc_dn_ms,
+                hc_mid_ms,
+                hc_up_ms,
                 totals_ms[2],
                 totals_ms[3],
                 totals_ms[4],
@@ -4673,14 +5066,6 @@ impl Qwen4Session {
             }
         }
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct GdnConvCommitDesc {
-            conv_hist_active: u64,
-            raw_qkv_m: u64,
-            c_dim: i32,
-            pad: i32,
-        }
         let mut gdn_idx = 0usize;
         let mut max_c_dim = 0usize;
         let desc_host = sp
@@ -4762,6 +5147,7 @@ impl Qwen4Session {
         sp.gdn_io_bank ^= 1;
         sp.pending_gdn_n = n_acc;
         sp.pending_gdn_start = active_branch_start;
+        sp.pending_gdn_slot_off = 0;
         sp.pending_gdn_fused = sp.last_batch_fused_gdn;
         self.resident_tokens.truncate(pos0);
         if active_branch_start > 0 {
@@ -4831,26 +5217,142 @@ impl Qwen4Session {
         let sp = self.spec.as_ref().unwrap();
         let d = self.model.cfg.hidden_size;
         let b_prop = (df_model.cfg.block_size - 1).min(VERIFY_MAX_M);
+        let n_eval = max_d.clamp(1, b_prop);
         let stream = self.rt.stream;
+        let df_prof = dflash_prof_enabled();
+        let t_all = if df_prof {
+            self.rt.sync_stream_fast()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
 
         df_st.draft_block_hidden(
             &self.rt,
             df_model,
             self.model.embed_tokens_bf16.ptr,
             anchor_tok,
+            n_eval + 1,
             sp.x_m.ptr,
             stream,
         )?;
+        let (body_ms, t_after_body) = if let Some(t0) = t_all {
+            self.rt.sync_stream_fast()?;
+            (t0.elapsed().as_secs_f64() * 1e3, Some(Instant::now()))
+        } else {
+            (0.0, None)
+        };
 
         let lm_slots = [(
             self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
             sp.xh_lm_m.ptr,
         )];
         self.rt
-            .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, b_prop, stream)?;
-        if ((9..=16).contains(&b_prop) || sp.lm_head_ring_m.is_none())
+            .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, n_eval, stream)?;
+        let (had_ms, t_after_had) = if let Some(t0) = t_after_body {
+            self.rt.sync_stream_fast()?;
+            (t0.elapsed().as_secs_f64() * 1e3, Some(Instant::now()))
+        } else {
+            (0.0, None)
+        };
+        let lm_tag: &'static str;
+        let use_q2_head = sp.mtp_lm_q2_data.is_some()
+            && sp.mtp_lm_q2_sc.is_some()
+            && n_eval <= 8
+            && std::env::var_os("BAREKRNL_DFLASH_Q2_HEAD").is_some();
+        let eval_vocab = if use_q2_head && std::env::var_os("BAREKRNL_DFLASH_65K_VOCAB").is_some() {
+            65536usize.min(self.model.cfg.vocab_size)
+        } else {
+            self.model.cfg.vocab_size
+        };
+        if use_q2_head {
+            lm_tag = "q2";
+            let mut q2p = sp.mtp_lm_q2_data.as_ref().unwrap().ptr;
+            let mut scp = sp.mtp_lm_q2_sc.as_ref().unwrap().ptr;
+            let mut xhp = sp.xh_lm_m.ptr;
+            let mut lp = sp.logits_m.ptr;
+            let mut rows_i = eval_vocab as i32;
+            let mut cols_i = d as i32;
+            let mut mi = n_eval as i32;
+            let mut q2_args = [
+                &mut q2p as *mut _ as *mut c_void,
+                &mut scp as *mut _ as *mut c_void,
+                &mut xhp as *mut _ as *mut c_void,
+                &mut lp as *mut _ as *mut c_void,
+                &mut rows_i as *mut _ as *mut c_void,
+                &mut cols_i as *mut _ as *mut c_void,
+                &mut mi as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "gemv_q2_128_lmhead_m_f32",
+                ((eval_vocab as u32).div_ceil(8), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut q2_args,
+            )?;
+        } else if sp.dflash_lm_q4_data.is_some()
+            && sp.dflash_lm_q4_sc.is_some()
+            && n_eval <= 8
+        {
+            lm_tag = "q4";
+            let mut q4p = sp.dflash_lm_q4_data.as_ref().unwrap().ptr;
+            let mut scp = sp.dflash_lm_q4_sc.as_ref().unwrap().ptr;
+            let mut xhp = sp.xh_lm_m.ptr;
+            let mut lp = sp.logits_m.ptr;
+            let mut rows_i = self.model.cfg.vocab_size as i32;
+            let mut cols_i = d as i32;
+            let fixed_k = match n_eval {
+                1 => Some("gemv_q4_64_f16in_m1_f32"),
+                2 => Some("gemv_q4_64_f16in_m2_f32"),
+                3 => Some("gemv_q4_64_f16in_m3_f32"),
+                4 => Some("gemv_q4_64_f16in_m4_f32"),
+                5 => Some("gemv_q4_64_f16in_m5_f32"),
+                6 => Some("gemv_q4_64_f16in_m6_f32"),
+                7 => Some("gemv_q4_64_f16in_m7_f32"),
+                _ => None,
+            };
+            if let Some(kname) = fixed_k {
+                let mut q4_args_6 = [
+                    &mut q4p as *mut _ as *mut c_void,
+                    &mut scp as *mut _ as *mut c_void,
+                    &mut xhp as *mut _ as *mut c_void,
+                    &mut lp as *mut _ as *mut c_void,
+                    &mut rows_i as *mut _ as *mut c_void,
+                    &mut cols_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    kname,
+                    ((self.model.cfg.vocab_size as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut q4_args_6,
+                )?;
+            } else {
+                let mut mi = n_eval as i32;
+                let mut q4_args = [
+                    &mut q4p as *mut _ as *mut c_void,
+                    &mut scp as *mut _ as *mut c_void,
+                    &mut xhp as *mut _ as *mut c_void,
+                    &mut lp as *mut _ as *mut c_void,
+                    &mut rows_i as *mut _ as *mut c_void,
+                    &mut cols_i as *mut _ as *mut c_void,
+                    &mut mi as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "gemv_q4_64_f16in_m8_f32",
+                    ((self.model.cfg.vocab_size as u32).div_ceil(8), 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut q4_args,
+                )?;
+            }
+        } else if ((9..=16).contains(&n_eval) || sp.lm_head_ring_m.is_none())
             && self.model.lm_head.out_dim.is_multiple_of(128)
         {
+            lm_tag = "wmma";
             launch_exl3_wmma_m16(
                 &self.rt,
                 &self.model.lm_head,
@@ -4858,27 +5360,35 @@ impl Qwen4Session {
                 sp.logits_m.ptr,
                 0,
                 0,
-                b_prop,
+                n_eval,
                 0,
                 stream,
             )?;
         } else {
+            lm_tag = "ring_m";
             let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
-            self.rt.launch_exl3_ring_flow_m(
+            self.rt.launch_exl3_ring_flow_m_k2(
                 rg_lm.jobs_dev.ptr,
                 rg_lm.items_dev.ptr,
                 rg_lm.n_items,
-                b_prop as i32,
+                n_eval as i32,
                 rg_lm.grid_x,
+                rg_lm.max_k2,
                 stream,
             )?;
         }
+        let (lm_ms, t_after_lm) = if let Some(t0) = t_after_had {
+            self.rt.sync_stream_fast()?;
+            (t0.elapsed().as_secs_f64() * 1e3, Some(Instant::now()))
+        } else {
+            (0.0, None)
+        };
 
         let rng_u = if temperature > 0.0 {
-            let mut v = Vec::with_capacity(b_prop);
-            for p in 0..b_prop {
+            let mut v = Vec::with_capacity(n_eval);
+            for p in 0..n_eval {
                 let r = philox4x32_10(
-                    [step_counter as u32, p as u32, 0xDF1A_0001, b_prop as u32],
+                    [step_counter as u32, p as u32, 0xDF1A_0001, n_eval as u32],
                     [seed as u32, (seed >> 32) as u32],
                 );
                 v.push(u32_to_uniform01(r[0]));
@@ -4893,10 +5403,24 @@ impl Qwen4Session {
             df_model,
             sp.logits_m.ptr,
             anchor_tok,
+            n_eval,
+            eval_vocab,
             temperature,
             rng_u.as_deref(),
             stream,
         )?;
+        if let Some(t0) = t_after_lm {
+            self.rt.sync_stream_fast()?;
+            let sel_ms = t0.elapsed().as_secs_f64() * 1e3;
+            let total_ms = t_all.unwrap().elapsed().as_secs_f64() * 1e3;
+            let call_id = DFLASH_PROF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if call_id < 8 || call_id.is_multiple_of(16) {
+                eprintln!(
+                    "[DFLASH_PROF] call={} n_eval={} lm={} body_ms={:.3} had_ms={:.3} lm_ms={:.3} sel_ms={:.3} total_ms={:.3}",
+                    call_id, n_eval, lm_tag, body_ms, had_ms, lm_ms, sel_ms, total_ms
+                );
+            }
+        }
         let cap = max_d.min(toks.len());
         toks.truncate(cap);
         q_probs.truncate(cap);
@@ -4921,6 +5445,43 @@ impl Qwen4Session {
         let stream = self.rt.stream;
         df_st.copy_aux_from_ptr(&self.rt, df_model, sp.dflash_aux_m.ptr, accepted_len, stream)?;
         df_st.ingest_target_context(&self.rt, df_model, accepted_len, base_pos, stream)
+    }
+
+    /// Run a single-token graphed `m=1` verify step for the final prefill token (`penult`)
+    /// when DFlash2 is active, avoiding the ungraphed `B=1` prefill path while populating
+    /// `dflash_aux_m`, ingesting into `dflash_state` (`ctx_len = pos + 1`), syncing `h_buf`,
+    /// and committing GDN back to bank 0.
+    pub(crate) fn prefill_last_token_with_dflash(
+        &mut self,
+        tok: u32,
+        pos: usize,
+    ) -> Result<u32, String> {
+        let plan = DraftPlan {
+            tokens: Vec::new(),
+            branch_b_start: 0,
+            margin_buckets: Vec::new(),
+        };
+        let (acc, _, _) = self.verify_and_commit_greedy_tree(tok, &plan)?;
+        self.dflash_commit_accepted(1, pos)?;
+        if let Some(ref sp) = self.spec {
+            let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
+            let stream = self.rt.stream;
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy_async)(
+                        self.h_buf.ptr as *mut c_void,
+                        sp.mtp_h_trunk_last.ptr as *const c_void,
+                        w_dim * 4,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                "prefill_last_token_with_dflash sync h_buf",
+            )?;
+        }
+        self.flush_pending_gdn_commit()?;
+        self.sync_spec_bank0_if_needed()?;
+        Ok(*acc.first().ok_or("prefill_last_token_with_dflash: empty accepted")?)
     }
 
     pub(crate) fn verify_and_commit_greedy_tree(
@@ -5313,14 +5874,77 @@ impl Qwen4Session {
                 stream,
                 &mut q2_args,
             )?;
+            if std::env::var_os("BAREKRNL_MTP_RESCORE").is_some()
+                && eval_vocab.is_multiple_of(128)
+                && self.model.lm_head.in_dim.is_multiple_of(128)
+                && self.model.lm_head.out_dim.is_multiple_of(128)
+                && (eval_vocab / 128) <= 2048
+            {
+                let mut lp_r = sp.logits_m.ptr;
+                let mut nblks_i = (eval_vocab / 128) as i32;
+                let mut top8_p = sp.mtp_rescore_top8.ptr;
+                let mut top8_args = [
+                    &mut lp_r as *mut _ as *mut c_void,
+                    &mut nblks_i as *mut _ as *mut c_void,
+                    &mut top8_p as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "q2_block_top8_f32",
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut top8_args,
+                )?;
+                let lm = &self.model.lm_head;
+                let mut lm_tr = lm.trellis.ptr;
+                let mut lm_svh = lm.svh.as_ref().map_or(0, |b| b.ptr);
+                let mut xhp_r = sp.xh_lm_m.ptr;
+                let mut top8_r = sp.mtp_rescore_top8.ptr;
+                let mut lp_w = sp.logits_m.ptr;
+                let mut in_di = lm.in_dim as i32;
+                let mut out_di = lm.out_dim as i32;
+                let mut k2_i = lm.k2 as i32;
+                let mut cbi_i = lm.cb_id;
+                let mut mode_i = if lm.is_front4x8 {
+                    2i32
+                } else if lm.is_front {
+                    1i32
+                } else {
+                    0i32
+                };
+                let mut sk_i = lm.split_k.max(1) as i32;
+                let mut rs_args = [
+                    &mut lm_tr as *mut _ as *mut c_void,
+                    &mut lm_svh as *mut _ as *mut c_void,
+                    &mut xhp_r as *mut _ as *mut c_void,
+                    &mut top8_r as *mut _ as *mut c_void,
+                    &mut lp_w as *mut _ as *mut c_void,
+                    &mut in_di as *mut _ as *mut c_void,
+                    &mut out_di as *mut _ as *mut c_void,
+                    &mut k2_i as *mut _ as *mut c_void,
+                    &mut cbi_i as *mut _ as *mut c_void,
+                    &mut mode_i as *mut _ as *mut c_void,
+                    &mut sk_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "exl3_lm_head_rescore_top8_k",
+                    (8, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut rs_args,
+                )?;
+            }
         } else {
             let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
-            self.rt.launch_exl3_ring_flow_m(
+            self.rt.launch_exl3_ring_flow_m_k2(
                 rg_lm.jobs_dev.ptr,
                 rg_lm.items_dev.ptr,
                 eval_items,
                 1,
                 rg_lm.grid_x,
+                rg_lm.max_k2,
                 stream,
             )?;
         }
@@ -5689,12 +6313,13 @@ impl Qwen4Session {
             let rem_items_ptr =
                 rg_lm.items_dev.ptr + (eval_items as u64) * std::mem::size_of::<Exl3GemvItem>() as u64;
             let rem_n_items = rg_lm.n_items - eval_items;
-            self.rt.launch_exl3_ring_flow_m(
+            self.rt.launch_exl3_ring_flow_m_k2(
                 rg_lm.jobs_dev.ptr,
                 rem_items_ptr,
                 rem_n_items,
                 1,
                 rg_lm.grid_x.min(rem_n_items as u32),
+                rg_lm.max_k2,
                 stream,
             )?;
             let mut lp = self.spec.as_ref().unwrap().logits_m.ptr;
@@ -6156,14 +6781,77 @@ impl Qwen4Session {
                 stream,
                 &mut q2_args,
             )?;
+            if std::env::var_os("BAREKRNL_MTP_RESCORE").is_some()
+                && eval_vocab.is_multiple_of(128)
+                && self.model.lm_head.in_dim.is_multiple_of(128)
+                && self.model.lm_head.out_dim.is_multiple_of(128)
+                && (eval_vocab / 128) <= 2048
+            {
+                let mut lp_r = sp.logits_m.ptr;
+                let mut nblks_i = (eval_vocab / 128) as i32;
+                let mut top8_p = sp.mtp_rescore_top8.ptr;
+                let mut top8_args = [
+                    &mut lp_r as *mut _ as *mut c_void,
+                    &mut nblks_i as *mut _ as *mut c_void,
+                    &mut top8_p as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "q2_block_top8_f32",
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut top8_args,
+                )?;
+                let lm = &self.model.lm_head;
+                let mut lm_tr = lm.trellis.ptr;
+                let mut lm_svh = lm.svh.as_ref().map_or(0, |b| b.ptr);
+                let mut xhp_r = sp.xh_lm_m.ptr;
+                let mut top8_r = sp.mtp_rescore_top8.ptr;
+                let mut lp_w = sp.logits_m.ptr;
+                let mut in_di = lm.in_dim as i32;
+                let mut out_di = lm.out_dim as i32;
+                let mut k2_i = lm.k2 as i32;
+                let mut cbi_i = lm.cb_id;
+                let mut mode_i = if lm.is_front4x8 {
+                    2i32
+                } else if lm.is_front {
+                    1i32
+                } else {
+                    0i32
+                };
+                let mut sk_i = lm.split_k.max(1) as i32;
+                let mut rs_args = [
+                    &mut lm_tr as *mut _ as *mut c_void,
+                    &mut lm_svh as *mut _ as *mut c_void,
+                    &mut xhp_r as *mut _ as *mut c_void,
+                    &mut top8_r as *mut _ as *mut c_void,
+                    &mut lp_w as *mut _ as *mut c_void,
+                    &mut in_di as *mut _ as *mut c_void,
+                    &mut out_di as *mut _ as *mut c_void,
+                    &mut k2_i as *mut _ as *mut c_void,
+                    &mut cbi_i as *mut _ as *mut c_void,
+                    &mut mode_i as *mut _ as *mut c_void,
+                    &mut sk_i as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "exl3_lm_head_rescore_top8_k",
+                    (8, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    &mut rs_args,
+                )?;
+            }
         } else {
             let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
-            self.rt.launch_exl3_ring_flow_m(
+            self.rt.launch_exl3_ring_flow_m_k2(
                 rg_lm.jobs_dev.ptr,
                 rg_lm.items_dev.ptr,
                 eval_items,
                 1,
                 rg_lm.grid_x,
+                rg_lm.max_k2,
                 stream,
             )?;
         }
@@ -6431,15 +7119,15 @@ impl Qwen4Session {
                 let tau: f32 = std::env::var("BAREKRNL_MTP_TAU")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(1.4);
+                    .unwrap_or(0.85);
                 let tau_step: f32 = std::env::var("BAREKRNL_MTP_TAU_STEP")
                     .ok()
                     .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.35);
+                    .unwrap_or(0.25);
                 let min_k: usize = std::env::var("BAREKRNL_MTP_MIN_K")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(2)
+                    .unwrap_or(3)
                     .min(k_steps);
                 let cum_p_thresh: Option<f32> = std::env::var("BAREKRNL_MTP_CUM_P")
                     .ok()
@@ -6502,7 +7190,8 @@ impl Qwen4Session {
                         },
                         "save mtp post-step0 h",
                     )?;
-                    let max_a = 4usize.min(k_steps);
+                    let compact_tree = k_steps <= 4;
+                    let max_a = if compact_tree { 2usize.min(k_steps) } else { 4usize.min(k_steps) };
                     let mut a_drafts = Vec::with_capacity(max_a);
                     a_drafts.push(tok0);
                     for step in 1..max_a {
@@ -6520,7 +7209,11 @@ impl Qwen4Session {
                             break;
                         }
                     }
-                    let max_b = (7usize.saturating_sub(a_drafts.len())).min(k_steps).min(3);
+                    let max_b = if compact_tree {
+                        k_steps.saturating_sub(a_drafts.len()).min(2)
+                    } else {
+                        (7usize.saturating_sub(a_drafts.len())).min(k_steps).min(3)
+                    };
                     if max_b == 0 {
                         return Ok(DraftPlan {
                             tokens: a_drafts,
@@ -7277,7 +7970,7 @@ impl Qwen4Session {
         Ok((out_tokens, ttft_ms, tok_s))
     }
 
-    fn warmup_spec_graphs(&self, max_m: usize) -> Result<(), String> {
+    pub(crate) fn warmup_spec_graphs(&self, max_m: usize) -> Result<(), String> {
         if std::env::var_os("BAREKRNL_NO_GRAPH_WARMUP").is_some()
             || std::env::var_os("BAREKRNL_NO_VERIFY_GRAPH").is_some()
             || verify_stage_prof_enabled()
@@ -7442,7 +8135,7 @@ impl Qwen4Session {
         let mut draft_ms = 0.0f64;
         let mut verify_ms = 0.0f64;
         let mut mtp_sync_ms = 0.0f64;
-        let mut draft_cal = DraftCalibration::new();
+        let mut draft_cal = DraftCalibration::with_prior(self.plug_calib.draft_bucket_prior);
 
         'gen_loop: while out_tokens.len() < max_tokens {
             let rem = max_tokens - out_tokens.len();

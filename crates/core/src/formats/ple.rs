@@ -5,6 +5,19 @@ use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::OnceLock;
+
+#[inline]
+fn mul1_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = Vec::with_capacity(65536);
+        for s in 0..=u16::MAX {
+            v.push(exl3_codebook_value(Exl3Codebook::Mul1, s));
+        }
+        v.into_boxed_slice().try_into().expect("mul1 lut 65536")
+    })
+}
 
 /// Zero-copy mmap reader for host PLE hashed n-gram embedding table (`ngram_embedding.safetensors`).
 pub struct PleNgramTable {
@@ -332,6 +345,111 @@ impl PleNgramTable {
     ) -> Result<(), String> {
         self.gather_token_no_advise_impl(u0, u1, u2, None, out_f16)
     }
+
+    #[inline]
+    fn decode_row_f16_into(&self, h: usize, row: usize, syms_buf: &mut [u32], dst16: &mut [u16]) {
+        let lut = mul1_lut();
+        let hd = self.head_dim;
+        let k_bits = self.k_bits;
+        let mask = (1u32 << k_bits) - 1;
+        let words = self.cols - 1;
+        let row_bytes = &self.mmap[self.row_byte_offset(row)..self.row_byte_offset(row) + self.cols * 2];
+        let scale = f16::from_le_bytes([row_bytes[0], row_bytes[1]]).to_f32();
+        let wbytes = &row_bytes[2..];
+        for (j, sym) in syms_buf[..hd].iter_mut().enumerate() {
+            let bit = j * k_bits;
+            let w = bit >> 4;
+            let sh = bit & 15;
+            let w0 = u16::from_le_bytes([wbytes[w * 2], wbytes[w * 2 + 1]]) as u32;
+            let v = if w + 1 < words {
+                w0 | ((u16::from_le_bytes([wbytes[(w + 1) * 2], wbytes[(w + 1) * 2 + 1]]) as u32) << 16)
+            } else {
+                w0
+            };
+            *sym = (v >> sh) & mask;
+        }
+        let bias = &self.head_bias[h * hd..(h + 1) * hd];
+        let steps = 16usize.div_ceil(k_bits);
+        for d in 0..hd {
+            let mut st = 0u32;
+            for back in 0..steps {
+                let idx = (d + hd - back) % hd;
+                st |= syms_buf[idx] << (back * k_bits);
+            }
+            let cb = lut[(st & 0xFFFF) as usize];
+            dst16[d] = f16::from_f32(cb * scale + bias[d]).to_bits();
+        }
+    }
+
+    fn gather_batch_no_advise_impl(
+        &self,
+        triples: &[(u32, u32, u32)],
+        mut out_f32: Option<&mut [f32]>,
+        out_f16: &mut [u16],
+    ) -> Result<(), String> {
+        let expected = self.embed_dim();
+        let n = triples.len();
+        if out_f16.len() < n * expected || out_f32.as_ref().is_some_and(|s| s.len() < n * expected) {
+            return Err(format!("PLE batch out len < {}", n * expected));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        if expected > 4096 {
+            return Err(format!("PLE embed_dim {expected} > 4096"));
+        }
+        const CACHE_SLOTS: usize = 512;
+        const CACHE_MASK: usize = CACHE_SLOTS - 1;
+        let hd = self.head_dim;
+        let mut cache_tags = [u64::MAX; CACHE_SLOTS];
+        let mut cache_vals = vec![0u16; CACHE_SLOTS * hd];
+        let mut syms_vec = vec![0u32; hd];
+        let mut local16 = [0u16; 4096];
+        let mut local32 = [0.0f32; 4096];
+        let mut head_rows = [0usize; 64];
+
+        for (m, &(u0, u1, u2)) in triples.iter().enumerate() {
+            self.resolve_head_rows(u0, u1, u2, false, &mut head_rows)?;
+            for (h, &row) in head_rows[..self.num_heads].iter().enumerate() {
+                let tag = ((h as u64) << 40) | (row as u64);
+                let slot = ((row ^ (h.wrapping_mul(131))) & CACHE_MASK) as usize;
+                let s_rng = slot * hd..(slot + 1) * hd;
+                if cache_tags[slot] != tag {
+                    self.decode_row_f16_into(h, row, &mut syms_vec, &mut cache_vals[s_rng.clone()]);
+                    cache_tags[slot] = tag;
+                }
+                local16[h * hd..(h + 1) * hd].copy_from_slice(&cache_vals[s_rng]);
+            }
+            let rng = m * expected..(m + 1) * expected;
+            out_f16[rng.clone()].copy_from_slice(&local16[..expected]);
+            if let Some(ref mut f32_slice) = out_f32 {
+                for (dst, &bits) in local32[..expected].iter_mut().zip(local16[..expected].iter()) {
+                    *dst = f16::from_bits(bits).to_f32();
+                }
+                f32_slice[rng].copy_from_slice(&local32[..expected]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Batch gather `[(u0, u1, u2)]` PLE embeddings into FP16 output using LUT + direct-mapped row cache.
+    pub fn gather_batch_f16_no_advise(
+        &self,
+        triples: &[(u32, u32, u32)],
+        out_f16: &mut [u16],
+    ) -> Result<(), String> {
+        self.gather_batch_no_advise_impl(triples, None, out_f16)
+    }
+
+    /// Batch gather `[(u0, u1, u2)]` PLE embeddings into FP32 + FP16 outputs using LUT + direct-mapped row cache.
+    pub fn gather_batch_pair_no_advise(
+        &self,
+        triples: &[(u32, u32, u32)],
+        out_f32: &mut [f32],
+        out_f16: &mut [u16],
+    ) -> Result<(), String> {
+        self.gather_batch_no_advise_impl(triples, Some(out_f32), out_f16)
+    }
 }
 
 #[inline]
@@ -510,6 +628,27 @@ mod tests {
             let mut out = vec![0.0f32; tbl.embed_dim()];
             tbl.gather_token(5, 7, 11, &mut out).unwrap();
             assert_eq!(out.len(), num_heads * head_dim);
+
+            let triples = vec![(5, 7, 11), (13, 17, 19), (5, 7, 11), (2, 3, 5), (13, 17, 19)];
+            let d = tbl.embed_dim();
+            let mut ref_f16 = vec![0u16; triples.len() * d];
+            let mut ref_f32 = vec![0.0f32; triples.len() * d];
+            let mut ref_only_f16 = vec![0u16; triples.len() * d];
+            for (i, &(u0, u1, u2)) in triples.iter().enumerate() {
+                tbl.gather_token_pair_no_advise(u0, u1, u2, &mut ref_f32[i * d..(i + 1) * d], &mut ref_f16[i * d..(i + 1) * d]).unwrap();
+                tbl.gather_token_f16_no_advise(u0, u1, u2, &mut ref_only_f16[i * d..(i + 1) * d]).unwrap();
+            }
+            let mut batch_f16 = vec![0u16; triples.len() * d];
+            let mut batch_f32 = vec![0.0f32; triples.len() * d];
+            let mut batch_only_f16 = vec![0u16; triples.len() * d];
+            tbl.gather_batch_pair_no_advise(&triples, &mut batch_f32, &mut batch_f16).unwrap();
+            tbl.gather_batch_f16_no_advise(&triples, &mut batch_only_f16).unwrap();
+            assert_eq!(batch_f16, ref_f16);
+            assert_eq!(batch_only_f16, ref_only_f16);
+            assert_eq!(
+                batch_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ref_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
             let _ = std::fs::remove_file(&tmp);
         }
     }

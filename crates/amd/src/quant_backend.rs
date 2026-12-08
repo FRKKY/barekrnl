@@ -382,3 +382,104 @@ impl QuantBackend for SafeTensorsBackend {
         )
     }
 }
+
+/// Unified dense linear weight abstraction across EXL3, tile-quantized GGUF/SafeTensors, and NVFP4.
+pub enum QuantWeight {
+    Exl3(Exl3LinearWeight),
+    Tile(TileDenseWeight),
+    Nvfp4(Nvfp4DenseWeight),
+}
+
+impl DenseLinearWeight for QuantWeight {
+    fn format(&self) -> QuantFormat {
+        match self {
+            Self::Exl3(w) => w.format(),
+            Self::Tile(w) => w.format(),
+            Self::Nvfp4(w) => w.format(),
+        }
+    }
+
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Exl3(w) => w.dims(),
+            Self::Tile(w) => w.dims(),
+            Self::Nvfp4(w) => w.dims(),
+        }
+    }
+
+    fn gemm_m(
+        &self,
+        rt: &HipRuntime,
+        x_m_dev: u64,
+        y_m_dev: u64,
+        m_toks: usize,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        match self {
+            Self::Exl3(w) => w.gemm_m(rt, x_m_dev, y_m_dev, m_toks, stream),
+            Self::Tile(w) => w.gemm_m(rt, x_m_dev, y_m_dev, m_toks, stream),
+            Self::Nvfp4(w) => w.gemm_m(rt, x_m_dev, y_m_dev, m_toks, stream),
+        }
+    }
+}
+
+/// Returns the registered `QuantBackend` handler for a model format kind.
+pub fn backend_for_kind(kind: ModelFormatKind) -> Box<dyn QuantBackend> {
+    match kind {
+        ModelFormatKind::Exl3 => Box::new(Exl3Backend),
+        ModelFormatKind::Gguf => Box::new(GgufBackend),
+        ModelFormatKind::Nvfp4 => Box::new(Nvfp4Backend),
+        ModelFormatKind::SafeTensors => Box::new(SafeTensorsBackend),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_dispatch_covers_all_quant_formats() {
+        let exl3 = backend_for_kind(ModelFormatKind::Exl3);
+        assert_eq!(exl3.name(), "exl3");
+        assert!(exl3.supports_format(QuantFormat::EXL3));
+
+        let gguf = backend_for_kind(ModelFormatKind::Gguf);
+        assert_eq!(gguf.name(), "gguf");
+        for fmt in [
+            QuantFormat::Q8_0,
+            QuantFormat::Q4_K,
+            QuantFormat::Q6_K,
+            QuantFormat::F16,
+            QuantFormat::BF16,
+        ] {
+            assert!(gguf.supports_format(fmt), "gguf missing {fmt:?}");
+        }
+
+        let st = backend_for_kind(ModelFormatKind::SafeTensors);
+        assert_eq!(st.name(), "safetensors");
+        for fmt in [
+            QuantFormat::F16,
+            QuantFormat::BF16,
+            QuantFormat::FP8E4M3FN,
+            QuantFormat::FP8E4M3FNUZ,
+        ] {
+            assert!(st.supports_format(fmt), "safetensors missing {fmt:?}");
+        }
+
+        let nvfp4 = backend_for_kind(ModelFormatKind::Nvfp4);
+        assert_eq!(nvfp4.name(), "nvfp4");
+        assert!(nvfp4.supports_format(QuantFormat::MXFP4));
+        assert!(nvfp4.supports_format(QuantFormat::FP8E4M3FN));
+    }
+
+    #[test]
+    fn tile_row_bytes_match_ggml_and_fp_layouts() {
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::Q8_0, 256).unwrap(), 8 * 34);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::Q4_K, 256).unwrap(), 144);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::Q6_K, 256).unwrap(), 210);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::F16, 256).unwrap(), 512);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::BF16, 256).unwrap(), 512);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::FP8E4M3FN, 256).unwrap(), 256);
+        assert_eq!(TileDenseWeight::row_bytes_for(QuantFormat::FP8E4M3FNUZ, 256).unwrap(), 256);
+    }
+}

@@ -190,7 +190,6 @@ fn search_lib_candidates(name: &str) -> Vec<PathBuf> {
     if let Ok(dir) = std::env::var("BAREKRNL_HIP_LIB_DIR") {
         out.push(PathBuf::from(dir).join(name));
     }
-    out.push(PathBuf::from("/var/lib/kisport/crucible/toolchain/therock-10.1.0/lib").join(name));
     out.push(PathBuf::from("/opt/rocm/lib").join(name));
     out.push(PathBuf::from("/opt/rocm/lib64").join(name));
     out.push(PathBuf::from(name));

@@ -173,6 +173,7 @@ fn test_adaptive_controller_and_grammar_rollback_and_utf8_streaming() {
                 tool_calls: None,
                 tool_call_id: None,
                 name: None,
+                reasoning_content: None,
             }],
             None,
             true,
@@ -202,17 +203,21 @@ fn test_adaptive_controller_and_grammar_rollback_and_utf8_streaming() {
 
 #[test]
 fn test_qwen4_chat_template_on_model_dir_if_present() {
-    let dir = std::path::Path::new("/var/lib/kisport/models/exl3-405");
+    let Ok(dir_str) = std::env::var("BAREKRNL_TEST_MODEL_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir_str);
     if !dir.join("tokenizer_config.json").exists() {
         return;
     }
-    let eng = ChatTemplateEngine::from_model_dir(dir).expect("load exl3-405 template");
+    let eng = ChatTemplateEngine::from_model_dir(dir).expect("load model template");
     let msgs = [ChatMessage {
         role: "user".into(),
         content: Some("Hello".into()),
         tool_calls: None,
         tool_call_id: None,
         name: None,
+        reasoning_content: None,
     }];
     let out_nothink = eng.render(&msgs, None, true, false).expect("render no_think");
     let out_think = eng.render(&msgs, None, true, true).expect("render think");

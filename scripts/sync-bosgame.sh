@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BOSGAME_HOST="${BOSGAME_HOST:-frkky@100.98.166.12}"
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/bosgame_m5}"
+TARGET_HOST="${TARGET_HOST:-${BOSGAME_HOST:-user@target-host}}"
+SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
 REMOTE_DIR="${REMOTE_DIR:-~/barekrnl}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-HIPCC="${HIPCC:-/var/lib/kisport/crucible/toolchain/therock-10.1.0/bin/hipcc}"
-LLVM_OBJDUMP="${LLVM_OBJDUMP:-/var/lib/kisport/crucible/toolchain/therock-10.1.0/llvm/bin/llvm-objdump}"
-ROCM_LIB="${ROCM_LIB:-/var/lib/kisport/crucible/toolchain/therock-10.1.0/lib}"
+ROCM_ROOT="${ROCM_ROOT:-/opt/rocm}"
+HIPCC="${HIPCC:-${ROCM_ROOT}/bin/hipcc}"
+LLVM_OBJDUMP="${LLVM_OBJDUMP:-${ROCM_ROOT}/llvm/bin/llvm-objdump}"
+ROCM_LIB="${ROCM_LIB:-${ROCM_ROOT}/lib}"
 
 SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=5)
 
@@ -17,16 +18,16 @@ sync_up() {
     --exclude 'build/' \
     --exclude '.git/' \
     -e "ssh -i $SSH_KEY -o BatchMode=yes" \
-    "$ROOT_DIR/" "$BOSGAME_HOST:$REMOTE_DIR/"
+    "$ROOT_DIR/" "$TARGET_HOST:$REMOTE_DIR/"
 }
 
 check_gtt_headroom() {
   local req_mib="${1:-4096}"
-  ssh "${SSH_OPTS[@]}" "$BOSGAME_HOST" "python3 -c '
+  ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "python3 -c '
 used = int(open(\"/sys/class/drm/card0/device/mem_info_gtt_used\").read())
 total = int(open(\"/sys/class/drm/card0/device/mem_info_gtt_total\").read())
 free_mib = (total - used) // (1024 * 1024)
-print(f\"Bosgame GTT: used={used//(1024**2)} MiB / total={total//(1024**2)} MiB (free={free_mib} MiB)\")
+print(f\"GPU GTT: used={used//(1024**2)} MiB / total={total//(1024**2)} MiB (free={free_mib} MiB)\")
 if free_mib < $req_mib:
     raise SystemExit(f\"ERROR: spare GTT {free_mib} MiB < required {$req_mib} MiB\")
 '"
@@ -41,7 +42,7 @@ case "$cmd" in
     ;;
   build-kernels)
     sync_up
-    ssh "${SSH_OPTS[@]}" "$BOSGAME_HOST" "
+    ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "
       set -euo pipefail
       cd $REMOTE_DIR
       mkdir -p build/hsaco
@@ -56,7 +57,7 @@ case "$cmd" in
     ;;
   build)
     sync_up
-    ssh "${SSH_OPTS[@]}" "$BOSGAME_HOST" "
+    ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "
       set -euo pipefail
       export PATH=\"\$HOME/.cargo/bin:/usr/local/bin:\$PATH\"
       cd $REMOTE_DIR
@@ -67,7 +68,7 @@ case "$cmd" in
     ;;
   probe-xdna)
     sync_up
-    ssh "${SSH_OPTS[@]}" "$BOSGAME_HOST" "
+    ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "
       set -euo pipefail
       export PATH=\"\$HOME/.cargo/bin:/usr/local/bin:\$PATH\"
       cd $REMOTE_DIR
@@ -78,7 +79,7 @@ case "$cmd" in
     local max_gtt="${MAX_GTT_MIB:-4096}"
     check_gtt_headroom "$max_gtt"
     sync_up
-    ssh "${SSH_OPTS[@]}" "$BOSGAME_HOST" "
+    ssh "${SSH_OPTS[@]}" "$TARGET_HOST" "
       set -euo pipefail
       export PATH=\"\$HOME/.cargo/bin:/usr/local/bin:\$PATH\"
       export BAREKRNL_HIP_LIB_DIR=\"$ROCM_LIB\"
