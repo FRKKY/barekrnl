@@ -161,8 +161,8 @@ fn auto_size_ctx_for_budget(
 ) -> usize {
     let bytes_per_tok = bytes_per_tok.max(1);
     let cr = indexer_compress_ratio.max(1);
-    // `qsa_select_positions_m_core` keeps a 4096-word (131,072-block) LDS bitmask, capping safe sparse context at 524,288 for cr=4.
-    let safe_max_ctx = (4096usize * 32 * cr).min(max_position_embeddings);
+    // `qsa_select_positions_m_core` holds an 8192-word (262,144-block) LDS bitmask, scaling sparse context to 1,048,576 (1M) for cr=4.
+    let safe_max_ctx = (8192usize * 32 * cr).min(max_position_embeddings);
     let fallback_ctx = if streams <= 1 {
         262_144
     } else if streams <= 4 {
@@ -178,7 +178,9 @@ fn auto_size_ctx_for_budget(
             let base_kv_bytes = streams.saturating_sub(1) * 32_768 * bytes_per_tok;
             let long_slot_bytes = kv_budget_bytes.saturating_sub(base_kv_bytes);
             let raw_toks = long_slot_bytes / bytes_per_tok;
-            let quantized = if raw_toks >= 524_288 {
+            let quantized = if raw_toks >= 1_048_576 {
+                1_048_576
+            } else if raw_toks >= 524_288 {
                 524_288
             } else if raw_toks >= 262_144 {
                 262_144
@@ -752,6 +754,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
                 let cohort = CohortScheduler::spawn_edge0(sess, tok.clone(), max_num_seqs.clamp(1, 8));
+                let ple_ring_stats = cohort.ple_ring_stats();
+                let cpu_threads = ple_ring_stats.cpu_threads;
+                let xdna_report = probe_xdna();
                 build_qwen4_router(Qwen4AppState {
                     model_id: mid,
                     tokenizer: tok,
@@ -762,6 +767,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,
+                    gpu_cus: 0,
+                    cpu_threads,
+                    xdna_report,
+                    ple_ring_stats,
+                    plug_calib: None,
                 })
             } else if is_qwen4 {
                 let rt = HipRuntime::init(None)?;
@@ -785,6 +795,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     avail_mib.map_or_else(|| "unknown".into(), |v| v.to_string())
                 );
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
+                let gpu_cus = rt.isa.cu_count;
                 let vision = if !no_vision {
                     barekrnl_amd::qwen4_vision::Qwen4VisionTower::load(&model, rt.clone(), &q4.cfg)?
                         .map(std::sync::Arc::new)
@@ -795,6 +806,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = load_startup_addons(&addons, addons_dir.as_ref(), draft_model.as_deref(), &model, &mut sess)?;
                 sess.ensure_spec_state()?;
                 sess.ensure_prefill_workspace(512)?;
+                let plug_calib = Some(sess.plug_calib.clone());
                 let mid = model_id.unwrap_or_else(|| {
                     model.file_name().and_then(|n| n.to_str()).unwrap_or("qwen4").to_string()
                 });
@@ -805,6 +817,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     streams,
                     prefix_cache_mib,
                 );
+                let ple_ring_stats = cohort.ple_ring_stats();
+                let cpu_threads = ple_ring_stats.cpu_threads;
+                let xdna_report = probe_xdna();
                 build_qwen4_router(Qwen4AppState {
                     model_id: mid,
                     tokenizer: tok,
@@ -815,6 +830,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     api_key,
                     max_context: max_ctx,
                     gpu_arch,
+                    gpu_cus,
+                    cpu_threads,
+                    xdna_report,
+                    ple_ring_stats,
+                    plug_calib,
                 })
             } else {
                 let eng = InferenceEngine::load(&model, model_id, !no_hip, default_kv_policy(strict), true)?;

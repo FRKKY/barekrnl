@@ -154,6 +154,7 @@ pub(crate) struct DenseRingGroup {
     pub(crate) items_dev: HipDevBuf,
     pub(crate) n_items: i32,
     pub(crate) xs_words: i32,
+    pub(crate) max_k2: i32,
     pub(crate) grid_x: u32,
 }
 
@@ -234,6 +235,7 @@ fn build_dense_ring_group(
     jobs_dev.upload(jobs_bytes)?;
     items_dev.upload(items_bytes)?;
 
+    let max_k2 = jobs.iter().map(|j| j.k2).max().unwrap_or(0);
     let n_items = items.len() as i32;
     let grid_x = (items.len() as u32).clamp(1, rt.isa.cu_count.max(1));
     Ok(Some(DenseRingGroup {
@@ -241,8 +243,16 @@ fn build_dense_ring_group(
         items_dev,
         n_items,
         xs_words: max_xs_words as i32,
+        max_k2,
         grid_x,
     }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdnStateMode {
+    F32,
+    F16,
+    Bf16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -251,6 +261,7 @@ pub struct AdaptiveConfig {
     pub tau: f32,
     pub k_min: usize,
     pub gdn_f16: bool,
+    pub gdn_bf16: bool,
 }
 
 impl Default for AdaptiveConfig {
@@ -260,6 +271,7 @@ impl Default for AdaptiveConfig {
             tau: 0.010,
             k_min: 8,
             gdn_f16: false,
+            gdn_bf16: true,
         }
     }
 }
@@ -270,15 +282,20 @@ impl AdaptiveConfig {
             enabled: true,
             tau: 0.010,
             k_min: 8,
-            gdn_f16: true,
+            gdn_f16: false,
+            gdn_bf16: true,
         }
     }
 
     pub fn from_flag(enabled: bool) -> Self {
         let active = enabled || std::env::var_os("BAREKRNL_ADAPTIVE").is_some();
+        let force_f16 = std::env::var_os("BAREKRNL_ADAPTIVE_GDN_F16").is_some();
+        let force_f32 = std::env::var_os("BAREKRNL_GDN_F32").is_some()
+            || std::env::var_os("BAREKRNL_NO_GDN_BF16").is_some();
         let mut cfg = Self {
             enabled: active,
-            gdn_f16: false,
+            gdn_f16: force_f16,
+            gdn_bf16: !force_f16 && !force_f32,
             ..Self::default()
         };
         if let Ok(v) = std::env::var("BAREKRNL_ADAPTIVE_TAU")
@@ -291,10 +308,26 @@ impl AdaptiveConfig {
         {
             cfg.k_min = parsed.max(1);
         }
-        if std::env::var_os("BAREKRNL_ADAPTIVE_GDN_F16").is_some() {
-            cfg.gdn_f16 = true;
-        }
         cfg
+    }
+
+    #[inline]
+    pub fn gdn_mode(&self) -> GdnStateMode {
+        if self.gdn_f16 {
+            GdnStateMode::F16
+        } else if self.gdn_bf16 {
+            GdnStateMode::Bf16
+        } else {
+            GdnStateMode::F32
+        }
+    }
+
+    #[inline]
+    pub fn gdn_elem_bytes(&self) -> usize {
+        match self.gdn_mode() {
+            GdnStateMode::F32 => 4,
+            GdnStateMode::F16 | GdnStateMode::Bf16 => 2,
+        }
     }
 }
 
@@ -413,6 +446,8 @@ pub struct Qwen4Session {
     pub addons: Arc<RwLock<AddonRegistry>>,
     pub active_addons: ActiveAddonPlan,
     pub(crate) lora_tmp_buf: HipDevBuf,
+    pub uma_ple_ring_stats: Arc<crate::uma_ple_ring::UmaPleRingStats>,
+    pub plug_calib: crate::plug_calib::PlugCalibration,
 }
 
 impl Drop for Qwen4Session {
@@ -435,6 +470,7 @@ pub(crate) fn alloc_attn_states_range(
     stop: usize,
     max_seq: usize,
     qsa_kv_f16: bool,
+    gdn_elem_bytes: usize,
 ) -> Result<Vec<AttnState>, String> {
     let cfg = &model.cfg;
     let qk_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim;
@@ -447,7 +483,7 @@ pub(crate) fn alloc_attn_states_range(
                 let conv_hist = HipDevBuf::alloc(rt.api.clone(), 3 * qkv_dim * 4)?;
                 let state = HipDevBuf::alloc(
                     rt.api.clone(),
-                    cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * 4,
+                    cfg.linear_num_value_heads * cfg.linear_key_head_dim * cfg.linear_value_head_dim * gdn_elem_bytes,
                 )?;
                 conv_hist.zero()?;
                 state.zero()?;
@@ -467,8 +503,9 @@ pub(crate) fn alloc_attn_states(
     model: &Qwen4GpuModel,
     max_seq: usize,
     qsa_kv_f16: bool,
+    gdn_elem_bytes: usize,
 ) -> Result<Vec<AttnState>, String> {
-    alloc_attn_states_range(rt, model, 0, model.layers.len(), max_seq, qsa_kv_f16)
+    alloc_attn_states_range(rt, model, 0, model.layers.len(), max_seq, qsa_kv_f16, gdn_elem_bytes)
 }
 
 pub(crate) fn reset_attn_states_on(states: &[AttnState], stream: HipStream) -> Result<(), String> {
@@ -518,7 +555,7 @@ impl Qwen4Session {
         let top_k = cfg.num_experts_per_tok;
         let qsa_kv_f16 = std::env::var_os("BAREKRNL_QSA_KV_F32").is_none();
         let kv_init_cap = max_seq.min(32768);
-        let attn_states = alloc_attn_states(&rt, &model, kv_init_cap, qsa_kv_f16)?;
+        let attn_states = alloc_attn_states(&rt, &model, kv_init_cap, qsa_kv_f16, adaptive.gdn_elem_bytes())?;
 
         let ple_hist = HipDevBuf::alloc(rt.api.clone(), 9 * w_dim * 4)?;
         ple_hist.zero()?;
@@ -807,6 +844,36 @@ impl Qwen4Session {
 
         let addons = Arc::new(RwLock::new(AddonRegistry::new(rt.api.clone(), &model.cfg)));
         let lora_tmp_buf = HipDevBuf::alloc(rt.api.clone(), 512 * 256 * 4)?;
+        let cpu_threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let ek2 = model.layers.first().map_or(8, |l| l.moe.experts_gate.k2);
+        let dk2 = model.layers.first().map_or(12, |l| match &l.attn {
+            Qwen4AttnWeights::Gdn { in_proj_qkv, .. } => in_proj_qkv.k2,
+            Qwen4AttnWeights::Qsa { q_proj, .. } => q_proj.k2,
+        });
+        let arch_name = "Qwen4Exp";
+        let model_sig = crate::plug_calib::PlugCalibration::build_model_sig(
+            arch_name,
+            cfg.hidden_size,
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            cfg.moe_intermediate_size,
+            ek2 as i32,
+            dk2 as i32,
+            cfg.vocab_size,
+        );
+        let dcosts = crate::qwen4_spec::DraftCosts::from_model_scale(cfg, &model);
+        let plug_calib = crate::plug_calib::PlugCalibration::load_or_calibrate(
+            &rt.isa.gcn_arch_name,
+            rt.isa.cu_count,
+            cpu_threads,
+            rt.api.has_hipblaslt(),
+            crate::plug_calib::read_available_ram_mib(),
+            model_sig,
+            cfg.vocab_size,
+            &dcosts.verify_ms,
+            dcosts.mtp_ms,
+        );
+        let uma_ple_ring_stats = Arc::new(crate::uma_ple_ring::UmaPleRingStats::new(cpu_threads));
         let mut sess = Self {
             model: model.clone(),
             model_graph,
@@ -909,6 +976,8 @@ impl Qwen4Session {
             addons,
             active_addons: ActiveAddonPlan::default(),
             lora_tmp_buf,
+            uma_ple_ring_stats,
+            plug_calib,
             rt,
         };
         if max_seq >= 64 && std::env::var_os("BAREKRNL_NO_WARMUP").is_none() {
@@ -993,6 +1062,7 @@ impl Qwen4Session {
         if self.loop_pass_states.iter().any(|v| v.len() != expected_len) {
             self.loop_pass_states.clear();
         }
+        let gdn_elem_bytes = self.adaptive.gdn_elem_bytes();
         while self.loop_pass_states.len() < need_pass_slots {
             self.loop_pass_states.push(alloc_attn_states_range(
                 &self.rt,
@@ -1001,6 +1071,7 @@ impl Qwen4Session {
                 stop,
                 cur_cap,
                 self.qsa_kv_f16,
+                gdn_elem_bytes,
             )?);
         }
         let stream = self.rt.stream;
@@ -1656,7 +1727,7 @@ impl Qwen4Session {
             && s == 4
             && l == 320
             && m <= 336
-            && std::env::var_os("BAREKRNL_HC_W2").is_some()
+            && std::env::var_os("BAREKRNL_NO_HC_W2").is_none()
         {
             let mut f_frag = frag.ptr;
             let mut f_sc = hc.fn_q8.scales_f16.ptr;
@@ -1692,11 +1763,20 @@ impl Qwen4Session {
                 &mut eps as *mut _ as *mut c_void,
                 &mut mt_i as *mut _ as *mut c_void,
             ];
-            return self.rt.launch_kernel(
-                "hc_w2_q8_m8_f32",
-                (208, 1, 1),
+            self.rt.launch_kernel(
+                "hc_w2_down_mid_q8_m8_f32",
+                (48, 1, 1),
                 (256, 1, 1),
                 (2 * 656 * 2) as u32,
+                stream,
+                &mut w2_args,
+            )?;
+            let up_smem = ((2 * (l / 16) * 32) + (8 * 17 * 4)) as u32;
+            return self.rt.launch_kernel(
+                "hc_w2_up_q8_m8_f32",
+                (160, 1, 1),
+                (256, 1, 1),
+                up_smem,
                 stream,
                 &mut w2_args,
             );
@@ -1713,7 +1793,15 @@ impl Qwen4Session {
             && m <= l + 16
             && std::env::var_os("BAREKRNL_NO_HC_FRAG_SPLIT").is_none()
         {
-            let use_bw = d == 2560 && l == 320 && std::env::var_os("BAREKRNL_NO_HC_BW").is_none();
+            let bw_cfg = if std::env::var_os("BAREKRNL_NO_HC_BW").is_none() {
+                match (d, l) {
+                    (2560, 320) => Some(("hc_down_bw_m8_f32", 112u32, 656usize, 2usize, "hc_mid_bw_m8_f32", "hc_up_bw_m8_f32", 80u32, 256u32, 20usize, false)),
+                    (2048, 256) => Some(("hc_down_bw_d2048_m8_f32", 80u32, 528usize, 1usize, "hc_mid_bw_d2048_m8_f32", "hc_up_bw_d2048_m8_f32", 128u32, 128u32, 16usize, true)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let k_ngr = m.div_ceil(16).div_ceil(3);
             let k_pad_rows = k_ngr * 48;
             let k_ld = d / 4 + 16;
@@ -1730,7 +1818,7 @@ impl Qwen4Session {
             let mut mt_i = 1i32;
             let mut di = d as i32;
             let mut li = l as i32;
-            if use_bw {
+            if let Some((dn_k, dn_grid, bw_k_ld, dn_hi_mult, ..)) = bw_cfg {
                 let mut dn_args = [
                     &mut f_frag as *mut _ as *mut c_void,
                     &mut f_sc as *mut _ as *mut c_void,
@@ -1741,10 +1829,10 @@ impl Qwen4Session {
                     &mut mt_i as *mut _ as *mut c_void,
                 ];
                 self.rt.launch_kernel(
-                    "hc_down_bw_m8_f32",
-                    (112, 1, 1),
+                    dn_k,
+                    (dn_grid, 1, 1),
                     (128, 1, 1),
-                    (2 * 656 * 2) as u32,
+                    (dn_hi_mult * bw_k_ld * 2) as u32,
                     stream,
                     &mut dn_args,
                 )?;
@@ -1780,7 +1868,10 @@ impl Qwen4Session {
             let mut sc_inv = sc_pss + 1536;
             let mut sc_thi = sc_inv + 256;
             let mut sc_tlo = sc_thi + thi_bytes;
-            if use_bw {
+            if let Some((_, _, _, _, mid_k, up_k, up_grid, up_bx, bw_l_steps, hi_only_bw)) = bw_cfg {
+                if hi_only_bw {
+                    sc_tlo = 0;
+                }
                 let mut mid_args = [
                     &mut sc_part as *mut _ as *mut c_void,
                     &mut sc_pss as *mut _ as *mut c_void,
@@ -1794,37 +1885,60 @@ impl Qwen4Session {
                     &mut mt_i as *mut _ as *mut c_void,
                 ];
                 self.rt.launch_kernel(
-                    "hc_mid_bw_m8_f32",
+                    mid_k,
                     (40, 1, 1),
                     (64, 1, 1),
                     0,
                     stream,
                     &mut mid_args,
                 )?;
-            } else {
-                let mut mid_args = [
-                    &mut sc_part as *mut _ as *mut c_void,
-                    &mut sc_pss as *mut _ as *mut c_void,
+                let mut up_args = [
+                    &mut u_frag as *mut _ as *mut c_void,
+                    &mut u_sc as *mut _ as *mut c_void,
+                    &mut nf as *mut _ as *mut c_void,
+                    &mut hp as *mut _ as *mut c_void,
                     &mut sc_inv as *mut _ as *mut c_void,
                     &mut sc_thi as *mut _ as *mut c_void,
                     &mut sc_tlo as *mut _ as *mut c_void,
-                    &mut ip as *mut _ as *mut c_void,
-                    &mut num_rows as *mut _ as *mut c_void,
-                    &mut hi as *mut _ as *mut c_void,
-                    &mut eps as *mut _ as *mut c_void,
+                    &mut xo as *mut _ as *mut c_void,
                     &mut mt_i as *mut _ as *mut c_void,
-                    &mut di as *mut _ as *mut c_void,
-                    &mut li as *mut _ as *mut c_void,
                 ];
-                self.rt.launch_kernel(
-                    "hc_mid_frag_gen_m8_f32",
-                    (4, 1, 1),
-                    (256, 1, 1),
-                    0,
+                let up_lds = if hi_only_bw {
+                    bw_l_steps * 32 + 4 * 17 * 4
+                } else {
+                    2 * bw_l_steps * 32 + 4 * 33 * 4
+                };
+                return self.rt.launch_kernel(
+                    up_k,
+                    (up_grid, 1, 1),
+                    (up_bx, 1, 1),
+                    up_lds as u32,
                     stream,
-                    &mut mid_args,
-                )?;
+                    &mut up_args,
+                );
             }
+            let mut mid_args = [
+                &mut sc_part as *mut _ as *mut c_void,
+                &mut sc_pss as *mut _ as *mut c_void,
+                &mut sc_inv as *mut _ as *mut c_void,
+                &mut sc_thi as *mut _ as *mut c_void,
+                &mut sc_tlo as *mut _ as *mut c_void,
+                &mut ip as *mut _ as *mut c_void,
+                &mut num_rows as *mut _ as *mut c_void,
+                &mut hi as *mut _ as *mut c_void,
+                &mut eps as *mut _ as *mut c_void,
+                &mut mt_i as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut li as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "hc_mid_frag_gen_m8_f32",
+                (4, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut mid_args,
+            )?;
 
             let mut up_args = [
                 &mut u_frag as *mut _ as *mut c_void,
@@ -2284,7 +2398,7 @@ impl Qwen4Session {
             let moe_sg_grid: u32 = std::env::var("BAREKRNL_MOE_SG_GRID")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or_else(|| self.rt.isa.cu_count.max(1))
+                .unwrap_or_else(|| (self.rt.isa.cu_count * 2).max(1))
                 .max(1);
             if self.adaptive.enabled {
                 self.rt.launch_moe_sg_decode_r3_dyn(
@@ -2738,10 +2852,10 @@ impl Qwen4Session {
                 &mut ab_sk as *mut _ as *mut c_void,
                 &mut eps as *mut _ as *mut c_void,
             ];
-            let kname = if self.adaptive.gdn_f16 {
-                "gdn_step_full_v2_f16state_f32"
-            } else {
-                "gdn_step_full_v2_f32"
+            let kname = match self.adaptive.gdn_mode() {
+                GdnStateMode::Bf16 => "gdn_step_full_v2_bf16state_f32",
+                GdnStateMode::F16 => "gdn_step_full_v2_f16state_f32",
+                GdnStateMode::F32 => "gdn_step_full_v2_f32",
             };
             self.rt.launch_kernel(kname, (v_heads as u32, 1, 1), (512, 1, 1), 0, stream, &mut g_args)
         } else {
@@ -2842,10 +2956,13 @@ impl Qwen4Session {
             let aux = self.rt.aux_stream;
             self.rt.stream_wait_event(aux, self.ev_qkv)?;
             if use_fused {
-                let gdn_fused_k = if self.adaptive.gdn_f16 {
-                    "gdn_verify_fused_m_f16state_f32"
-                } else {
-                    "gdn_verify_fused_m_f32"
+                let use_rolesplit = self.adaptive.gdn_mode() == GdnStateMode::Bf16
+                    && std::env::var_os("BAREKRNL_GDN_NO_ROLESPLIT").is_none();
+                let (gdn_fused_k, gdn_fused_bx) = match self.adaptive.gdn_mode() {
+                    GdnStateMode::Bf16 if use_rolesplit => ("gdn_verify_rolesplit_bf16_f32", 256u32),
+                    GdnStateMode::Bf16 => ("gdn_verify_fused_m_bf16state_f32", 128u32),
+                    GdnStateMode::F16 => ("gdn_verify_fused_m_f16state_f32", 128u32),
+                    GdnStateMode::F32 => ("gdn_verify_fused_m_f32", 128u32),
                 };
                 let mut rq = self.qkv_raw_buf.ptr;
                 let mut xm = self.x_buf.ptr;
@@ -2902,7 +3019,7 @@ impl Qwen4Session {
                 self.rt.launch_kernel(
                     gdn_fused_k,
                     (v_heads as u32, 1, 1),
-                    (128, 1, 1),
+                    (gdn_fused_bx, 1, 1),
                     0,
                     aux,
                     &mut f_args,

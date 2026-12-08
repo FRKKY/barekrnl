@@ -22,7 +22,7 @@ pub use isa::{AmdIsaFamily, IsaCapabilities};
 pub use power::GpuPptSteerer;
 pub use quant_backend::{
     DenseLinearWeight, Exl3Backend, Exl3LinearWeight, GgufBackend, GroupedMoEWeight, QuantBackend,
-    SafeTensorsBackend, TileDenseWeight, TileGroupedMoEWeight,
+    QuantWeight, SafeTensorsBackend, TileDenseWeight, TileGroupedMoEWeight, backend_for_kind,
 };
 pub use roofline::RooflineArbiter;
 pub use xdna::{XdnaDevice, XdnaProbeReport, probe_xdna};

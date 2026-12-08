@@ -1,8 +1,10 @@
-use crate::qwen4_runner::{AttnState, QsaLayerState, Qwen4Session};
-use barekrnl_amd::hip_ffi::{HipApi, HipEvent, HipStream, HIP_MEMCPY_DEVICE_TO_DEVICE};
+use crate::qwen4_runner::{AttnState, GdnStateMode, QsaLayerState, Qwen4Session};
+use barekrnl_amd::hip_ffi::{
+    HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HipApi, HipEvent, HipStream,
+};
 use barekrnl_amd::qwen4_addons::{LoraTarget, SteeringHook};
 use barekrnl_amd::qwen4_model::{GpuExl3Weight, GpuHcMixer, Qwen4AttnWeights, Qwen4Layer};
-use barekrnl_amd::{HipDevBuf, HipRuntime};
+use barekrnl_amd::{HipDevBuf, HipRuntime, MoeBatchJobMeta, SgLinJob};
 use barekrnl_core::cpu_oracle::kl_divergence;
 use barekrnl_core::mem::uma::UmaSlab;
 use barekrnl_core::traits::UnifiedBuffer;
@@ -52,6 +54,18 @@ fn trace_sync(rt: &HipRuntime, trace: bool, label: impl std::fmt::Display) -> Re
 pub const PREFILL_CHUNK_CAP: usize = 16384;
 pub const RADIX_CKPT_STRIDE: usize = 128;
 const FAST_PREFILL_MIN_B: usize = 24;
+const HIPBLASLT_DENSE_MIN_B: usize = 65;
+
+#[inline]
+fn hipblaslt_dense_min_b() -> usize {
+    static MIN_B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN_B.get_or_init(|| {
+        std::env::var("BAREKRNL_HIPBLASLT_DENSE_MIN_B")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(65)
+    })
+}
 
 #[inline]
 fn pf_stage_prof_enabled() -> bool {
@@ -90,29 +104,59 @@ pub struct MultimodalPrefillInput {
 }
 
 #[derive(Clone)]
+pub struct CheckpointSlice {
+    pub off: usize,
+    pub len: usize,
+}
+
+#[derive(Clone)]
+pub enum CheckpointPayload {
+    Gpu {
+        buf: std::sync::Arc<HipDevBuf>,
+        gdn_states: Vec<CheckpointSlice>,
+        conv_hists: Vec<CheckpointSlice>,
+        ple_hist: CheckpointSlice,
+        qsa_k: Vec<CheckpointSlice>,
+        qsa_v: Vec<CheckpointSlice>,
+        qsa_idx_k_raw: Vec<CheckpointSlice>,
+        qsa_idx_k_pool: Vec<CheckpointSlice>,
+    },
+    #[cfg(test)]
+    Synthetic {
+        bytes: usize,
+    },
+}
+
+#[derive(Clone)]
+pub struct MtpCheckpointGpu {
+    pub buf: std::sync::Arc<HipDevBuf>,
+    pub mtp_pos: usize,
+    pub h_trunk_last: CheckpointSlice,
+    pub k: CheckpointSlice,
+    pub v: CheckpointSlice,
+    pub idx_k_raw: CheckpointSlice,
+    pub idx_k_pool: CheckpointSlice,
+}
+
+#[derive(Clone)]
 pub struct HybridCheckpoint {
     pub kv_len: usize,
     pub rope_pos_delta: i32,
     pub tokens: Vec<u32>,
-    pub gdn_states: Vec<Vec<u8>>,
-    pub conv_hists: Vec<Vec<u8>>,
-    pub ple_hist: Vec<u8>,
-    pub qsa_k: Vec<Vec<u8>>,
-    pub qsa_v: Vec<Vec<u8>>,
-    pub qsa_idx_k_raw: Vec<Vec<u8>>,
-    pub qsa_idx_k_pool: Vec<Vec<u8>>,
+    pub exact_first_tok: Option<u32>,
+    pub mtp: Option<MtpCheckpointGpu>,
+    pub payload: CheckpointPayload,
 }
 
 impl HybridCheckpoint {
     pub fn byte_size(&self) -> usize {
-        self.tokens.len() * 4
-            + self.gdn_states.iter().map(|v| v.len()).sum::<usize>()
-            + self.conv_hists.iter().map(|v| v.len()).sum::<usize>()
-            + self.ple_hist.len()
-            + self.qsa_k.iter().map(|v| v.len()).sum::<usize>()
-            + self.qsa_v.iter().map(|v| v.len()).sum::<usize>()
-            + self.qsa_idx_k_raw.iter().map(|v| v.len()).sum::<usize>()
-            + self.qsa_idx_k_pool.iter().map(|v| v.len()).sum::<usize>()
+        let payload_bytes = match &self.payload {
+            CheckpointPayload::Gpu { buf, .. } => buf.bytes,
+            #[cfg(test)]
+            CheckpointPayload::Synthetic { bytes } => *bytes,
+        };
+        let mtp_bytes = self.mtp.as_ref().map_or(0, |m| m.buf.bytes);
+        self.tokens.len() * 4 + payload_bytes + mtp_bytes
     }
 }
 
@@ -302,6 +346,21 @@ impl HybridRadixCache {
         self.walk_max_from(root, prompt, limit)
     }
 
+    /// Match an exact full-prompt checkpoint carrying a cached greedy first output token.
+    pub fn match_exact_for(&mut self, addon_hash: u64, prompt: &[u32]) -> Option<HybridCheckpoint> {
+        self.tick += 1;
+        if prompt.is_empty() {
+            return None;
+        }
+        let &root = self.roots.get(&addon_hash)?;
+        let ckpt = self.walk_max_from(root, prompt, prompt.len())?;
+        if ckpt.kv_len == prompt.len() && ckpt.exact_first_tok.is_some() {
+            Some(ckpt)
+        } else {
+            None
+        }
+    }
+
     /// Match the deepest checkpoint strictly shorter than `prompt.len()` whose tokens also match
     /// `resident_history`.
     pub fn match_prefix(&mut self, prompt: &[u32], resident_history: &[u32]) -> Option<HybridCheckpoint> {
@@ -354,6 +413,42 @@ impl HybridRadixCache {
         }
         best
     }
+
+    /// Attach an MTP checkpoint snapshot to an existing full-prompt `HybridCheckpoint`.
+    pub fn attach_mtp_exact_for(&mut self, addon_hash: u64, prompt: &[u32], mtp: MtpCheckpointGpu) -> bool {
+        if prompt.is_empty() {
+            return false;
+        }
+        let Some(&root) = self.roots.get(&addon_hash) else {
+            return false;
+        };
+        let mut cur = root;
+        let mut pos = 0usize;
+        while pos < prompt.len() {
+            let tok = prompt[pos];
+            let Some(&child_id) = self.nodes[cur].children.get(&tok) else {
+                return false;
+            };
+            let edge_len = self.nodes[child_id].tokens.len();
+            if pos + edge_len > prompt.len()
+                || self.nodes[child_id].tokens.as_slice() != &prompt[pos..pos + edge_len]
+            {
+                return false;
+            }
+            pos += edge_len;
+            cur = child_id;
+        }
+        if let Some(ref mut ckpt) = self.nodes[cur].ckpt
+            && ckpt.kv_len == prompt.len()
+        {
+            let old_extra = ckpt.mtp.as_ref().map_or(0, |m| m.buf.bytes);
+            let new_extra = mtp.buf.bytes;
+            ckpt.mtp = Some(mtp);
+            self.cur_bytes = self.cur_bytes.saturating_sub(old_extra).saturating_add(new_extra);
+            return true;
+        }
+        false
+    }
 }
 
 pub(crate) struct PrefillWorkspace {
@@ -361,6 +456,7 @@ pub(crate) struct PrefillWorkspace {
     tokens_uma: UmaSlab,
     ple_e_uma: UmaSlab,
     ple_e_f16_uma: UmaSlab,
+    ple_ring: crate::uma_ple_ring::PrefillPleRing,
 
     pub(crate) h_chunk: HipDevBuf,
     x_chunk: HipDevBuf,
@@ -441,6 +537,18 @@ pub(crate) struct PrefillWorkspace {
     shared_w_tmp: HipDevBuf,
     shared_y_tmp: HipDevBuf,
     moe_rank_uma: UmaSlab,
+    sg_metas: HipDevBuf,
+    sg_tok_slot_map: HipDevBuf,
+    sg_counts: HipDevBuf,
+    sg_gu: HipDevBuf,
+    sg_dn: HipDevBuf,
+    sg_ctl: HipDevBuf,
+    sg_moe_xh: HipDevBuf,
+    sg_moe_up_xh: HipDevBuf,
+    sg_moe_mid_xh: HipDevBuf,
+    sg_gate_part: HipDevBuf,
+    sg_up_part: HipDevBuf,
+    sg_down_part: HipDevBuf,
     ev_moe_sort: OwnedHipEvent,
     ev_gdn_fork: Vec<OwnedHipEvent>,
     ev_gdn_done: Vec<OwnedHipEvent>,
@@ -480,6 +588,9 @@ impl PrefillWorkspace {
         let top_k = cfg.num_experts_per_tok;
         let total_slots = b * (top_k + 1);
         let max_tiles = cfg.num_experts + 1 + total_slots.div_ceil(16) + 4;
+        let pf_sg_max_m = 64usize;
+        let pf_sg_max_jobs = pf_sg_max_m * top_k + pf_sg_max_m.div_ceil(8) + 4;
+        let pf_sg_max_rows = pf_sg_max_jobs * 8;
         let num_hc_rows_pad = (l + s).next_multiple_of(16);
         let hc_f16_bytes = s * num_hc_rows_pad.max(l) * d * 2;
         let max_dense_out = q_proj_dim
@@ -492,12 +603,15 @@ impl PrefillWorkspace {
         let w_f16_bytes = (max_dense_out * d * 2).max(hc_f16_bytes);
 
         let alloc = |bytes: usize| HipDevBuf::alloc(rt.api.clone(), bytes.max(64));
+        let sg_ctl = alloc((2 + 16 * pf_sg_max_jobs) * 4)?;
+        sg_ctl.zero()?;
 
         Ok(Self {
             chunk_cap: b,
             tokens_uma: rt.alloc_mapped_uma_slab((b * 4).max(256))?,
             ple_e_uma: rt.alloc_mapped_uma_slab((b * d * 4).max(256))?,
             ple_e_f16_uma: rt.alloc_mapped_uma_slab((b * d * 2).max(256))?,
+            ple_ring: crate::uma_ple_ring::PrefillPleRing::new(rt, b, d)?,
             h_chunk: alloc(b * w_dim * 4)?,
             x_chunk: alloc(b * d * 4)?,
             x_chunk_f16: alloc(b * d * 2)?,
@@ -571,6 +685,18 @@ impl PrefillWorkspace {
             shared_w_tmp: alloc((2 * sh_inter * d * 2).max(d * d * 2))?,
             shared_y_tmp: alloc(b * (2 * sh_inter).max(d) * 2)?,
             moe_rank_uma: rt.alloc_mapped_uma_slab((3 * 512 + 4) * 4)?,
+            sg_metas: alloc(pf_sg_max_jobs * std::mem::size_of::<MoeBatchJobMeta>())?,
+            sg_tok_slot_map: alloc(pf_sg_max_m * (top_k + 1) * 4)?,
+            sg_counts: alloc(64)?,
+            sg_gu: alloc(2 * pf_sg_max_jobs * std::mem::size_of::<SgLinJob>())?,
+            sg_dn: alloc(pf_sg_max_jobs * std::mem::size_of::<SgLinJob>())?,
+            sg_ctl,
+            sg_moe_xh: alloc(pf_sg_max_rows * d * 2)?,
+            sg_moe_up_xh: alloc(pf_sg_max_rows * d * 2)?,
+            sg_moe_mid_xh: alloc(pf_sg_max_rows * moe_inter * 2)?,
+            sg_gate_part: alloc(pf_sg_max_rows * moe_inter * 4)?,
+            sg_up_part: alloc(pf_sg_max_rows * moe_inter * 4)?,
+            sg_down_part: alloc(pf_sg_max_rows * d * 4)?,
             ev_moe_sort: OwnedHipEvent::new(rt)?,
             ev_gdn_fork: (0..session.model.layers.len())
                 .map(|_| OwnedHipEvent::new(rt))
@@ -798,7 +924,7 @@ fn uses_hipblaslt_epilogue(
     b_toks: usize,
 ) -> bool {
     !use_dense_192(rt, w, b_toks)
-        && b_toks >= FAST_PREFILL_MIN_B
+        && b_toks >= hipblaslt_dense_min_b()
         && rt.api.has_hipblaslt()
         && w_f16_tmp.is_some_and(|(_, bytes)| w.in_dim * w.out_dim * 2 <= bytes)
         && y_raw_f16_tmp.is_some_and(|(_, bytes)| b_toks * w.out_dim * 2 <= bytes)
@@ -879,7 +1005,7 @@ fn launch_exl3_wmma_dense(
             &mut d192_args,
         );
     }
-    if b_toks >= FAST_PREFILL_MIN_B
+    if b_toks >= hipblaslt_dense_min_b()
         && let Some((tmp_ptr, tmp_bytes)) = w_f16_tmp
         && w.in_dim * w.out_dim * 2 <= tmp_bytes
     {
@@ -1453,9 +1579,6 @@ fn run_hc_read_prefill_from(
     hc_prepacked: bool,
     stream: HipStream,
 ) -> Result<(), String> {
-    if hc.is_q4 {
-        return Err("chunked prefill requires Q8 HC mixer".into());
-    }
     let cfg = &session.model.cfg;
     let d = cfg.hidden_size;
     let s = cfg.hc_count;
@@ -1498,9 +1621,11 @@ fn run_hc_read_prefill_from(
         &mut di as *mut _ as *mut c_void,
         &mut si as *mut _ as *mut c_void,
     ];
-    let use_lt_down = b_toks > 16 && session.rt.api.has_hipblaslt();
+    let use_lt_down = b_toks > 16
+        && session.rt.api.has_hipblaslt()
+        && std::env::var_os("BAREKRNL_PREFILL_HC_WMMA").is_none();
     session.rt.launch_kernel(
-        "hc_dequant_fn_f16_k",
+        if hc.is_q4 { "hc_dequant_fn_q4_f16_k" } else { "hc_dequant_fn_f16_k" },
         (num_rows_pad as u32, s as u32, 1),
         (256, 1, 1),
         0,
@@ -1639,7 +1764,7 @@ fn run_hc_read_prefill_from(
         && std::env::var_os("BAREKRNL_HC_D256").is_some()
         && std::env::var_os("BAREKRNL_HC_D64").is_none();
     let use_hc_d64_v3 = !use_hc_d256
-        && b_toks > 64
+        && b_toks >= 32
         && use_lt_down
         && s <= 4
         && d.is_multiple_of(64)
@@ -1651,7 +1776,13 @@ fn run_hc_read_prefill_from(
         && use_lt_down
         && s <= 4
         && std::env::var_os("BAREKRNL_HC_D64_V1").is_none();
-    let up_dequant_name = if b_toks > 16 && !use_hc_d256 && !use_hc_d64_v3 && !use_hc_d64_v2 {
+    let up_dequant_name = if hc.is_q4 {
+        if b_toks > 16 && !use_hc_d256 && !use_hc_d64_v3 && !use_hc_d64_v2 {
+            "hc_dequant_up_fb_q4_f16_k"
+        } else {
+            "hc_dequant_up_q4_f16_k"
+        }
+    } else if b_toks > 16 && !use_hc_d256 && !use_hc_d64_v3 && !use_hc_d64_v2 {
         "hc_dequant_up_fb_f16_k"
     } else {
         "hc_dequant_up_f16_k"
@@ -1679,7 +1810,7 @@ fn run_hc_read_prefill_from(
         &mut si as *mut _ as *mut c_void,
         &mut bi as *mut _ as *mut c_void,
     ];
-    if b_toks > 64 && use_lt_down {
+    if b_toks >= 32 && use_lt_down {
         let mut h_hi_opt = pf.hc_up_logits_f16.ptr;
         let mut u_fb_args = [
             &mut wtmp as *mut _ as *mut c_void,
@@ -1709,6 +1840,18 @@ fn run_hc_read_prefill_from(
             return session.rt.launch_kernel(
                 "hc_up_mix_d256_m32_k",
                 ((d / 256) as u32, b_toks.div_ceil(32) as u32, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut u_fb_args,
+            );
+        }
+        if use_hc_d64_v3 && std::env::var_os("BAREKRNL_HC_D64_V4").is_some() {
+            let n_tiles_d = d / 64;
+            let n_tiles_m = b_toks.div_ceil(64);
+            return session.rt.launch_kernel(
+                "hc_up_mix_fb_d64_v4_k",
+                ((n_tiles_d * n_tiles_m) as u32, 1, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -1921,21 +2064,157 @@ fn run_moe_prefill(
     let mut ak_opt = if session.adaptive.enabled { pf.active_k.ptr } else { 0u64 };
     let mut bi = b_toks as i32;
     let mut hidi = d as i32;
-    let use_packed_moe = b_toks >= FAST_PREFILL_MIN_B;
-    let use_hipblaslt_shared = use_packed_moe && session.rt.api.has_hipblaslt();
-    let include_shared = if use_hipblaslt_shared { 0i32 } else { 1i32 };
-    let use_moe_lt = b_toks >= 512
-        && session.rt.api.has_hipblaslt()
-        && std::env::var_os("BAREKRNL_MOE_LT").is_some();
     let use_moe_k4_raw = moe.experts_gate.k2 == 8
         && moe.experts_gate.cb_id == 0
         && moe.experts_up.k2 == 8
         && moe.experts_up.cb_id == 0
         && moe.experts_down.k2 == 8
         && moe.experts_down.cb_id == 0;
-    let use_moe_192_gen = b_toks >= FAST_PREFILL_MIN_B
+    let use_moe_k5_raw = moe.experts_gate.k2 == 10
+        && moe.experts_gate.cb_id == 0
+        && moe.experts_up.k2 == 10
+        && moe.experts_up.cb_id == 0
+        && moe.experts_down.k2 == 10
+        && moe.experts_down.cb_id == 0;
+    let has_shared_lora = session.has_layer_target(layer_idx, LoraTarget::SharedGate)
+        || session.has_layer_target(layer_idx, LoraTarget::SharedUp)
+        || session.has_layer_target(layer_idx, LoraTarget::SharedDown);
+    let pf_sg_min_b: usize = std::env::var("BAREKRNL_PF_SG_MIN_B")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let pf_sg_max_b: usize = std::env::var("BAREKRNL_PF_SG_MAX_B")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    if (pf_sg_min_b..=pf_sg_max_b).contains(&b_toks)
+        && b_toks <= 64
+        && cfg.num_experts <= 512
+        && top_k <= 8
+        && !h_f16_active
+        && !prepack_next_hc
+        && (use_moe_k4_raw || use_moe_k5_raw)
+        && moe.shared_gate_proj.cb_id == 0
+        && !has_shared_lora
+        && layer_idx < session.sg_bases_layers.len()
+        && std::env::var_os("BAREKRNL_NO_PF_SG_MOE").is_none()
+    {
+        session.rt.launch_moe_group_experts_m64(
+            pf.expert_ids.ptr,
+            ak_opt,
+            bi,
+            top_k as i32,
+            cfg.num_experts as i32,
+            pf.sg_metas.ptr,
+            pf.sg_tok_slot_map.ptr,
+            pf.sg_counts.ptr,
+            stream,
+        )?;
+        let max_jobs = (b_toks * top_k + b_toks.div_ceil(8)) as u32;
+        session.rt.launch_moe_sg_xh_and_prep_m(
+            pf.x_chunk.ptr,
+            pf.sg_metas.ptr,
+            pf.sg_counts.ptr,
+            pf.sg_gu.ptr,
+            pf.sg_dn.ptr,
+            session.sg_bases_layers[layer_idx].ptr,
+            moe.shared_gate_proj.trellis.ptr,
+            moe.shared_gate_proj.suh.as_ref().map_or(0, |b| b.ptr),
+            moe.shared_gate_proj.svh.as_ref().map_or(0, |b| b.ptr),
+            moe.shared_up_proj.trellis.ptr,
+            moe.shared_up_proj.suh.as_ref().map_or(0, |b| b.ptr),
+            moe.shared_up_proj.svh.as_ref().map_or(0, |b| b.ptr),
+            moe.shared_down_proj.trellis.ptr,
+            moe.shared_down_proj.suh.as_ref().map_or(0, |b| b.ptr),
+            moe.shared_down_proj.svh.as_ref().map_or(0, |b| b.ptr),
+            pf.sg_moe_xh.ptr,
+            pf.sg_moe_up_xh.ptr,
+            pf.sg_moe_mid_xh.ptr,
+            pf.sg_gate_part.ptr,
+            pf.sg_up_part.ptr,
+            pf.sg_down_part.ptr,
+            d as i32,
+            inter as i32,
+            moe.experts_gate.k2 as i32,
+            moe.shared_gate_proj.k2 as i32,
+            max_jobs,
+            stream,
+        )?;
+        pf_stage_sync_mark(&session.rt, &PF_PROF_MOE_PREP_NS, &mut t_moe_anchor)?;
+
+        let pf_sg_grid = std::env::var("BAREKRNL_PF_SG_GRID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(1, (session.rt.isa.cu_count * 4).max(160)))
+            .unwrap_or_else(|| (session.rt.isa.cu_count * 4).max(160));
+        session.rt.launch_moe_sg_decode_m_k2(
+            pf.sg_gu.ptr,
+            pf.sg_dn.ptr,
+            pf.sg_ctl.ptr,
+            pf.sg_counts.ptr,
+            b_toks,
+            moe.experts_gate.k2 as i32,
+            moe.shared_gate_proj.k2 as i32,
+            pf_sg_grid,
+            stream,
+        )?;
+        trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sg_decode"))?;
+        pf_stage_sync_mark(&session.rt, &PF_PROF_MOE_GEMM_NS, &mut t_moe_anchor)?;
+
+        let mut dp = pf.sg_down_part.ptr;
+        let mut dsv = moe.experts_down.svh.ptr;
+        let mut sh_svh = moe.shared_down_proj.svh.as_ref().map_or(0, |b| b.ptr);
+        let mut hm = pf.h_chunk.ptr;
+        let mut hci = pf.hc_inj.ptr;
+        let mut ak_p = ak_opt;
+        let mut tsm = pf.sg_tok_slot_map.ptr;
+        let mut sc = s as i32;
+        let mut tk = top_k as i32;
+        let mut dsv_stride_u16 = moe.experts_down.svh_stride_bytes / 2;
+        let mut mdc_args = [
+            &mut dp as *mut _ as *mut c_void,
+            &mut eid as *mut _ as *mut c_void,
+            &mut ewt as *mut _ as *mut c_void,
+            &mut dsv as *mut _ as *mut c_void,
+            &mut sh_svh as *mut _ as *mut c_void,
+            &mut swt as *mut _ as *mut c_void,
+            &mut hm as *mut _ as *mut c_void,
+            &mut hci as *mut _ as *mut c_void,
+            &mut ak_p as *mut _ as *mut c_void,
+            &mut tsm as *mut _ as *mut c_void,
+            &mut hidi as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut dsv_stride_u16 as *mut _ as *mut c_void,
+        ];
+        session.rt.launch_kernel(
+            "moe_down_combine_hc_write_m_f32",
+            ((d / 128) as u32, b_toks as u32, 1),
+            (((top_k + 1) * 32) as u32, 1, 1),
+            0,
+            stream,
+            &mut mdc_args,
+        )?;
+        return trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sg_inj"));
+    }
+    let use_moe_lt = b_toks >= 512
+        && session.rt.api.has_hipblaslt()
+        && std::env::var_os("BAREKRNL_MOE_LT").is_some();
+    let td_192_iu4_mode = std::env::var("BAREKRNL_MOE_192_TD_IU4").ok();
+    let td_192_iu4_ok = match td_192_iu4_mode.as_deref() {
+        Some("0") | Some("false") | Some("off") | Some("none") => false,
+        Some("1") | Some("true") | Some("all") => true,
+        Some(_) | None => prefill_iu4_layer_enabled(layer_idx, session.model.layers.len()),
+    };
+    let use_moe_k5_td_ok = use_moe_k5_raw
+        && td_192_iu4_ok
+        && d.is_multiple_of(128)
+        && inter.is_multiple_of(128)
         && !use_moe_lt
+        && std::env::var_os("BAREKRNL_NO_MOE_192_TD_K5").is_none();
+    let use_moe_gen_k_ok = !use_moe_lt
         && !use_moe_k4_raw
+        && !use_moe_k5_td_ok
         && matches!(moe.experts_gate.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
         && moe.experts_gate.cb_id == 0
         && matches!(moe.experts_up.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
@@ -1943,9 +2222,16 @@ fn run_moe_prefill(
         && matches!(moe.experts_down.k2, 4 | 6 | 8 | 10 | 12 | 14 | 16)
         && moe.experts_down.cb_id == 0
         && std::env::var_os("BAREKRNL_NO_MOE_192_GEN").is_none();
+    let use_packed_moe = b_toks >= FAST_PREFILL_MIN_B
+        && (use_moe_k4_raw || use_moe_k5_td_ok || use_moe_gen_k_ok || b_toks >= HIPBLASLT_DENSE_MIN_B);
+    let use_hipblaslt_shared = use_packed_moe && session.rt.api.has_hipblaslt();
+    let include_shared = if use_hipblaslt_shared { 0i32 } else { 1i32 };
+    let use_moe_192_gen = b_toks >= FAST_PREFILL_MIN_B && use_moe_gen_k_ok;
     let use_moe_96_k4 = b_toks >= FAST_PREFILL_MIN_B && !use_moe_lt && use_moe_k4_raw;
-    let use_moe_192_trio =
-        (use_moe_96_k4 && std::env::var_os("BAREKRNL_MOE_SPLIT96").is_none()) || use_moe_192_gen;
+    let use_moe_td_k5 = b_toks >= FAST_PREFILL_MIN_B && use_moe_k5_td_ok;
+    let use_moe_192_trio = (use_moe_96_k4 && std::env::var_os("BAREKRNL_MOE_SPLIT96").is_none())
+        || use_moe_td_k5
+        || use_moe_192_gen;
     let use_atomic_down = use_moe_96_k4
         && use_moe_192_trio
         && h_f16_active
@@ -1972,13 +2258,7 @@ fn run_moe_prefill(
         && std::env::var_os("BAREKRNL_MOE_IU4").is_some()
         && d.is_multiple_of(128)
         && inter.is_multiple_of(128);
-    let td_192_iu4_mode = std::env::var("BAREKRNL_MOE_192_TD_IU4").ok();
-    let td_192_iu4_ok = match td_192_iu4_mode.as_deref() {
-        Some("0") | Some("false") | Some("off") | Some("none") => false,
-        Some("1") | Some("true") | Some("all") => true,
-        Some(_) | None => prefill_iu4_layer_enabled(layer_idx, session.model.layers.len()),
-    };
-    let use_moe_192_td_iu4 = use_moe_96_k4
+    let use_moe_192_td_iu4 = (use_moe_96_k4 || use_moe_td_k5)
         && use_moe_192_trio
         && !use_atomic_down
         && !use_moe_wht_fused
@@ -2002,7 +2282,7 @@ fn run_moe_prefill(
         && use_moe_192_td_iu4
         && h_f16_active
         && std::env::var_os("BAREKRNL_YMOE_F16").is_none();
-    let m_tile = if b_toks < FAST_PREFILL_MIN_B {
+    let m_tile = if !use_packed_moe {
         16usize
     } else if use_moe_wht_fused {
         96usize
@@ -2048,9 +2328,6 @@ fn run_moe_prefill(
         trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sort_cnt"))?;
     }
     let sh_inter = cfg.shared_expert_intermediate_size;
-    let has_shared_lora = session.has_layer_target(layer_idx, LoraTarget::SharedGate)
-        || session.has_layer_target(layer_idx, LoraTarget::SharedUp)
-        || session.has_layer_target(layer_idx, LoraTarget::SharedDown);
     let use_concurrent_shared = !has_shared_lora
         && use_hipblaslt_shared
         && sh_inter.is_multiple_of(128)
@@ -2740,7 +3017,8 @@ fn run_moe_prefill(
             && moe.experts_up.cb_id == 0
             && moe.experts_down.k2 == 8
             && moe.experts_down.cb_id == 0)
-            || use_moe_192_gen);
+            || use_moe_192_gen
+            || use_moe_192_td_iu4);
     let (mut stoks, mut swts, mut sslots, mut wtiles, mut nwtiles, mut mti, mut inc_sh, mut sexps) = (
         pf.sorted_toks.ptr,
         pf.sorted_wts.ptr,
@@ -2974,13 +3252,28 @@ fn run_moe_prefill(
                     "exl3_wmma_moe_down_192_k4_k",
                 )
             };
+            let (td_gate_k, td_up_k, td_dn_k, td_pair_k) = if use_moe_k5_raw {
+                (
+                    "exl3_wmma_moe_gate_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_up_swiglu_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_down_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_pair_192_td_iu4_k5_k",
+                )
+            } else {
+                (
+                    "exl3_wmma_moe_gate_192_td_iu4_k",
+                    "exl3_wmma_moe_up_swiglu_192_td_iu4_k",
+                    "exl3_wmma_moe_down_192_td_iu4_k",
+                    "exl3_wmma_moe_pair_192_td_iu4_k",
+                )
+            };
             if use_moe_192_td_iu4 {
                 let tot_r = b_toks * (top_k + usize::from(include_shared != 0));
                 let mut tot_r_i = tot_r as i32;
                 let td_mall_batch: usize = std::env::var("BAREKRNL_MOE_TD_MALL_BATCH")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(0);
+                    .unwrap_or(256);
                 let eff_mall_batch = td_mall_batch.min(tot_r / 192);
                 let use_td_mall = eff_mall_batch > 0
                     && b_toks >= 512
@@ -3026,60 +3319,97 @@ fn run_moe_prefill(
                             &mut pr_sl,
                         )?;
 
-                        let mut ga_td = [
-                            &mut eg_t as *mut _ as *mut c_void,
-                            &mut eg_sv as *mut _ as *mut c_void,
-                            &mut xhg_q4 as *mut _ as *mut c_void,
-                            &mut sxg_p as *mut _ as *mut c_void,
-                            &mut wtiles as *mut _ as *mut c_void,
-                            &mut nwtiles as *mut _ as *mut c_void,
-                            &mut gatep as *mut _ as *mut c_void,
-                            &mut hidi as *mut _ as *mut c_void,
-                            &mut inti as *mut _ as *mut c_void,
-                            &mut slice_rows_i as *mut _ as *mut c_void,
-                            &mut emodi as *mut _ as *mut c_void,
-                            &mut gu_tr_s as *mut _ as *mut c_void,
-                            &mut gu_svh_s as *mut _ as *mut c_void,
-                            &mut ts_i as *mut _ as *mut c_void,
-                            &mut loc_i as *mut _ as *mut c_void,
-                        ];
-                        session.rt.launch_kernel(
-                            "exl3_wmma_moe_gate_192_td_iu4_k",
-                            ((inter / 128) as u32, cur_batch, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            &mut ga_td,
-                        )?;
+                        if moe.experts_gate.is_front == moe.experts_up.is_front
+                            && std::env::var_os("BAREKRNL_MOE_MALL_PAIR").is_some()
+                            && std::env::var_os("BAREKRNL_NO_MOE_192_TD_PAIR").is_none()
+                        {
+                            let mut pair_td = [
+                                &mut eg_t as *mut _ as *mut c_void,
+                                &mut eg_sv as *mut _ as *mut c_void,
+                                &mut eu_t as *mut _ as *mut c_void,
+                                &mut eu_sv as *mut _ as *mut c_void,
+                                &mut ed_su as *mut _ as *mut c_void,
+                                &mut xhg_q4 as *mut _ as *mut c_void,
+                                &mut sxg_p as *mut _ as *mut c_void,
+                                &mut xhu_q4 as *mut _ as *mut c_void,
+                                &mut sxu_p as *mut _ as *mut c_void,
+                                &mut wtiles as *mut _ as *mut c_void,
+                                &mut nwtiles as *mut _ as *mut c_void,
+                                &mut mid_q4 as *mut _ as *mut c_void,
+                                &mut sxmid_p as *mut _ as *mut c_void,
+                                &mut hidi as *mut _ as *mut c_void,
+                                &mut inti as *mut _ as *mut c_void,
+                                &mut slice_rows_i as *mut _ as *mut c_void,
+                                &mut emodi as *mut _ as *mut c_void,
+                                &mut gu_tr_s as *mut _ as *mut c_void,
+                                &mut gu_svh_s as *mut _ as *mut c_void,
+                                &mut ts_i as *mut _ as *mut c_void,
+                                &mut loc_i as *mut _ as *mut c_void,
+                            ];
+                            session.rt.launch_kernel(
+                                td_pair_k,
+                                ((inter / 128) as u32, cur_batch, 1),
+                                (512, 1, 1),
+                                0,
+                                stream,
+                                &mut pair_td,
+                            )?;
+                        } else {
+                            let mut ga_td = [
+                                &mut eg_t as *mut _ as *mut c_void,
+                                &mut eg_sv as *mut _ as *mut c_void,
+                                &mut xhg_q4 as *mut _ as *mut c_void,
+                                &mut sxg_p as *mut _ as *mut c_void,
+                                &mut wtiles as *mut _ as *mut c_void,
+                                &mut nwtiles as *mut _ as *mut c_void,
+                                &mut gatep as *mut _ as *mut c_void,
+                                &mut hidi as *mut _ as *mut c_void,
+                                &mut inti as *mut _ as *mut c_void,
+                                &mut slice_rows_i as *mut _ as *mut c_void,
+                                &mut emodi as *mut _ as *mut c_void,
+                                &mut gu_tr_s as *mut _ as *mut c_void,
+                                &mut gu_svh_s as *mut _ as *mut c_void,
+                                &mut ts_i as *mut _ as *mut c_void,
+                                &mut loc_i as *mut _ as *mut c_void,
+                            ];
+                            session.rt.launch_kernel(
+                                td_gate_k,
+                                ((inter / 128) as u32, cur_batch, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut ga_td,
+                            )?;
 
-                        let mut ua_td = [
-                            &mut eu_t as *mut _ as *mut c_void,
-                            &mut eu_sv as *mut _ as *mut c_void,
-                            &mut ed_su as *mut _ as *mut c_void,
-                            &mut xhu_q4 as *mut _ as *mut c_void,
-                            &mut sxu_p as *mut _ as *mut c_void,
-                            &mut gatep as *mut _ as *mut c_void,
-                            &mut wtiles as *mut _ as *mut c_void,
-                            &mut nwtiles as *mut _ as *mut c_void,
-                            &mut mid_q4 as *mut _ as *mut c_void,
-                            &mut sxmid_p as *mut _ as *mut c_void,
-                            &mut hidi as *mut _ as *mut c_void,
-                            &mut inti as *mut _ as *mut c_void,
-                            &mut slice_rows_i as *mut _ as *mut c_void,
-                            &mut emodi as *mut _ as *mut c_void,
-                            &mut gu_tr_s as *mut _ as *mut c_void,
-                            &mut gu_svh_s as *mut _ as *mut c_void,
-                            &mut ts_i as *mut _ as *mut c_void,
-                            &mut loc_i as *mut _ as *mut c_void,
-                        ];
-                        session.rt.launch_kernel(
-                            "exl3_wmma_moe_up_swiglu_192_td_iu4_k",
-                            ((inter / 128) as u32, cur_batch, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            &mut ua_td,
-                        )?;
+                            let mut ua_td = [
+                                &mut eu_t as *mut _ as *mut c_void,
+                                &mut eu_sv as *mut _ as *mut c_void,
+                                &mut ed_su as *mut _ as *mut c_void,
+                                &mut xhu_q4 as *mut _ as *mut c_void,
+                                &mut sxu_p as *mut _ as *mut c_void,
+                                &mut gatep as *mut _ as *mut c_void,
+                                &mut wtiles as *mut _ as *mut c_void,
+                                &mut nwtiles as *mut _ as *mut c_void,
+                                &mut mid_q4 as *mut _ as *mut c_void,
+                                &mut sxmid_p as *mut _ as *mut c_void,
+                                &mut hidi as *mut _ as *mut c_void,
+                                &mut inti as *mut _ as *mut c_void,
+                                &mut slice_rows_i as *mut _ as *mut c_void,
+                                &mut emodi as *mut _ as *mut c_void,
+                                &mut gu_tr_s as *mut _ as *mut c_void,
+                                &mut gu_svh_s as *mut _ as *mut c_void,
+                                &mut ts_i as *mut _ as *mut c_void,
+                                &mut loc_i as *mut _ as *mut c_void,
+                            ];
+                            session.rt.launch_kernel(
+                                td_up_k,
+                                ((inter / 128) as u32, cur_batch, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut ua_td,
+                            )?;
+                        }
 
                         let mut da_td_192 = [
                             &mut ed_t as *mut _ as *mut c_void,
@@ -3101,7 +3431,7 @@ fn run_moe_prefill(
                             &mut loc_i as *mut _ as *mut c_void,
                         ];
                         session.rt.launch_kernel(
-                            "exl3_wmma_moe_down_192_td_iu4_k",
+                            td_dn_k,
                             ((d / 128) as u32, cur_batch, 1),
                             (256, 1, 1),
                             0,
@@ -3149,7 +3479,7 @@ fn run_moe_prefill(
                     pf_stage_sync_mark(&session.rt, &PF_PROF_MOE_PREP_NS, &mut t_moe_anchor)?;
 
                     if moe.experts_gate.is_front == moe.experts_up.is_front
-                        && (b_toks > 512 || std::env::var_os("BAREKRNL_MOE_192_TD_PAIR").is_some())
+                        && (b_toks >= FAST_PREFILL_MIN_B || std::env::var_os("BAREKRNL_MOE_192_TD_PAIR").is_some())
                         && std::env::var_os("BAREKRNL_NO_MOE_192_TD_PAIR").is_none()
                     {
                         let mut pair_td = [
@@ -3172,9 +3502,11 @@ fn run_moe_prefill(
                             &mut emodi as *mut _ as *mut c_void,
                             &mut gu_tr_s as *mut _ as *mut c_void,
                             &mut gu_svh_s as *mut _ as *mut c_void,
+                            &mut ts0 as *mut _ as *mut c_void,
+                            &mut loc0 as *mut _ as *mut c_void,
                         ];
                         session.rt.launch_kernel(
-                            "exl3_wmma_moe_pair_192_td_iu4_k",
+                            td_pair_k,
                             ((inter / 128) as u32, max_work_tiles, 1),
                             (512, 1, 1),
                             0,
@@ -3200,7 +3532,7 @@ fn run_moe_prefill(
                             &mut loc0 as *mut _ as *mut c_void,
                         ];
                         session.rt.launch_kernel(
-                            "exl3_wmma_moe_gate_192_td_iu4_k",
+                            td_gate_k,
                             ((inter / 128) as u32, max_work_tiles, 1),
                             (256, 1, 1),
                             0,
@@ -3228,7 +3560,7 @@ fn run_moe_prefill(
                             &mut loc0 as *mut _ as *mut c_void,
                         ];
                         session.rt.launch_kernel(
-                            "exl3_wmma_moe_up_swiglu_192_td_iu4_k",
+                            td_up_k,
                             ((inter / 128) as u32, max_work_tiles, 1),
                             (256, 1, 1),
                             0,
@@ -3256,7 +3588,7 @@ fn run_moe_prefill(
                         &mut loc0 as *mut _ as *mut c_void,
                     ];
                     session.rt.launch_kernel(
-                        "exl3_wmma_moe_down_192_td_iu4_k",
+                        td_dn_k,
                         ((d / 128) as u32, max_work_tiles, 1),
                         (256, 1, 1),
                         0,
@@ -3304,9 +3636,9 @@ fn run_moe_prefill(
                 if use_moe_td_iu4 || use_moe_192_td_iu4 {
                     let (gk, uk, dk) = if use_moe_192_td_iu4 {
                         (
-                            "exl3_wmma_moe_gate_192_td_iu4_k",
-                            "exl3_wmma_moe_up_swiglu_192_td_iu4_k",
-                            "exl3_wmma_moe_down_192_td_iu4_k",
+                            td_gate_k,
+                            td_up_k,
+                            td_dn_k,
                         )
                     } else {
                         (
@@ -4766,29 +5098,53 @@ impl Qwen4Session {
     }
 
     #[inline]
-    fn uninit_byte_vec(len: usize) -> Vec<u8> {
-        let mut v = Vec::with_capacity(len);
-        // Every byte in `0..len` is filled by `download_async` before `sync_stream_fast()`.
-        #[allow(clippy::uninit_vec)]
-        unsafe {
-            v.set_len(len);
-        }
-        v
-    }
-
-    fn capture_qsa_prefix_slices(
+    fn pack_gpu_checkpoint(
         &self,
         kv_len: usize,
-    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>), String> {
+        tokens: Vec<u32>,
+        mid_pf: Option<&PrefillWorkspace>,
+    ) -> Result<HybridCheckpoint, String> {
         let cfg = &self.model.cfg;
         let qsa_elem_bytes = if self.qsa_kv_f16 { 2 } else { 4 };
-        let kv_row_bytes = cfg.num_key_value_heads * cfg.head_dim * qsa_elem_bytes;
-        let kv_bytes = kv_len * kv_row_bytes;
+        let kv_bytes = kv_len * cfg.num_key_value_heads * cfg.head_dim * qsa_elem_bytes;
         let idx_raw_bytes = kv_len * cfg.indexer_head_dim * 4;
         let pool_blocks = kv_len / cfg.indexer_compress_ratio.max(1);
         let idx_pool_bytes = pool_blocks * cfg.indexer_head_dim * 4;
-        let stream = self.rt.stream;
 
+        let mut total_bytes = 0usize;
+        let mut push_region = |src_ptr: u64, len: usize, copies: &mut Vec<(u64, usize, usize)>| -> CheckpointSlice {
+            total_bytes = total_bytes.div_ceil(256) * 256;
+            let off = total_bytes;
+            total_bytes += len;
+            if len > 0 {
+                copies.push((src_ptr, off, len));
+            }
+            CheckpointSlice { off, len }
+        };
+
+        let mut copies: Vec<(u64, usize, usize)> = Vec::new();
+        let mut gdn_states = Vec::new();
+        let mut conv_hists = Vec::new();
+        if let Some(pf) = mid_pf {
+            gdn_states.reserve(pf.ckpt_gdn_states.len());
+            conv_hists.reserve(pf.ckpt_conv_hists.len());
+            for (gs, ch) in pf.ckpt_gdn_states.iter().zip(pf.ckpt_conv_hists.iter()) {
+                gdn_states.push(push_region(gs.ptr, gs.bytes, &mut copies));
+                conv_hists.push(push_region(ch.ptr, ch.bytes, &mut copies));
+            }
+        } else {
+            for st in &self.attn_states {
+                if let AttnState::Gdn(g) = st {
+                    gdn_states.push(push_region(g.state.ptr, g.state.bytes, &mut copies));
+                    conv_hists.push(push_region(g.conv_hist.ptr, g.conv_hist.bytes, &mut copies));
+                }
+            }
+        }
+        let ple_off = if let Some(pf) = mid_pf {
+            push_region(pf.ckpt_ple_hist.ptr, pf.ckpt_ple_hist.bytes, &mut copies)
+        } else {
+            push_region(self.ple_hist.ptr, self.ple_hist.bytes, &mut copies)
+        };
         let n_qsa = self
             .attn_states
             .iter()
@@ -4800,86 +5156,166 @@ impl Qwen4Session {
         let mut qsa_idx_k_pool = Vec::with_capacity(n_qsa);
         for st in &self.attn_states {
             if let AttnState::Qsa(q) = st {
-                let mut kb = Self::uninit_byte_vec(kv_bytes);
-                let mut vb = Self::uninit_byte_vec(kv_bytes);
-                let mut irb = Self::uninit_byte_vec(idx_raw_bytes);
-                let mut ipb = Self::uninit_byte_vec(idx_pool_bytes);
-                q.k_cache.download_async(&mut kb, stream)?;
-                q.v_cache.download_async(&mut vb, stream)?;
-                q.idx_k_raw.download_async(&mut irb, stream)?;
-                q.idx_k_pool.download_async(&mut ipb, stream)?;
-                qsa_k.push(kb);
-                qsa_v.push(vb);
-                qsa_idx_k_raw.push(irb);
-                qsa_idx_k_pool.push(ipb);
+                qsa_k.push(push_region(q.k_cache.ptr, kv_bytes, &mut copies));
+                qsa_v.push(push_region(q.v_cache.ptr, kv_bytes, &mut copies));
+                qsa_idx_k_raw.push(push_region(q.idx_k_raw.ptr, idx_raw_bytes, &mut copies));
+                qsa_idx_k_pool.push(push_region(q.idx_k_pool.ptr, idx_pool_bytes, &mut copies));
             }
         }
+
+        let buf = HipDevBuf::alloc(self.rt.api.clone(), total_bytes.max(256))?;
+        let stream = self.rt.stream;
         self.rt.sync_stream_fast()?;
-        Ok((qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool))
+        for &(src_ptr, off, len) in &copies {
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy_async)(
+                        (buf.ptr + off as u64) as *mut c_void,
+                        src_ptr as *const c_void,
+                        len,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                "capture_hybrid_checkpoint D2D",
+            )?;
+        }
+        self.rt.sync_stream_fast()?;
+        Ok(HybridCheckpoint {
+            kv_len,
+            rope_pos_delta: self.rope_pos_delta,
+            tokens,
+            exact_first_tok: None,
+            mtp: None,
+            payload: CheckpointPayload::Gpu {
+                buf: std::sync::Arc::new(buf),
+                gdn_states,
+                conv_hists,
+                ple_hist: ple_off,
+                qsa_k,
+                qsa_v,
+                qsa_idx_k_raw,
+                qsa_idx_k_pool,
+            },
+        })
+    }
+
+    /// Snapshot warmed MTP state (`mtp_h_trunk_last` + 1-layer QSA KV/indexer) so exact-resume
+    /// radix hits continue directly onto MTP speculative decoding without falling back to `m=1`.
+    pub fn capture_mtp_checkpoint(&self) -> Result<Option<MtpCheckpointGpu>, String> {
+        let Some(ref sp) = self.spec else {
+            return Ok(None);
+        };
+        if sp.mtp_warmed_pos != self.pos || sp.mtp_pos == 0 {
+            return Ok(None);
+        }
+        let Some(ref qsa) = sp.mtp_qsa_state else {
+            return Ok(None);
+        };
+        let cfg = &self.model.cfg;
+        let qsa_elem_bytes = if self.qsa_kv_f16 { 2 } else { 4 };
+        let mtp_len = sp.mtp_pos;
+        let kv_bytes = (mtp_len * cfg.num_key_value_heads * cfg.head_dim * qsa_elem_bytes).min(qsa.k_cache.bytes);
+        let idx_raw_bytes = (mtp_len * cfg.indexer_head_dim * 4).min(qsa.idx_k_raw.bytes);
+        let pool_blocks = mtp_len / cfg.indexer_compress_ratio.max(1);
+        let idx_pool_bytes = (pool_blocks * cfg.indexer_head_dim * 4).min(qsa.idx_k_pool.bytes);
+        let h_trunk_bytes = cfg.hc_count * cfg.hidden_size * 4;
+
+        let mut total_bytes = 0usize;
+        let mut copies: Vec<(u64, usize, usize)> = Vec::new();
+        let mut push_region = |src_ptr: u64, len: usize| -> CheckpointSlice {
+            total_bytes = total_bytes.div_ceil(256) * 256;
+            let off = total_bytes;
+            total_bytes += len;
+            if len > 0 {
+                copies.push((src_ptr, off, len));
+            }
+            CheckpointSlice { off, len }
+        };
+
+        let h_trunk_last = push_region(sp.mtp_h_trunk_last.ptr, h_trunk_bytes);
+        let k = push_region(qsa.k_cache.ptr, kv_bytes);
+        let v = push_region(qsa.v_cache.ptr, kv_bytes);
+        let idx_k_raw = push_region(qsa.idx_k_raw.ptr, idx_raw_bytes);
+        let idx_k_pool = push_region(qsa.idx_k_pool.ptr, idx_pool_bytes);
+
+        let buf = HipDevBuf::alloc(self.rt.api.clone(), total_bytes.max(256))?;
+        let stream = self.rt.stream;
+        self.rt.sync_stream_fast()?;
+        for &(src_ptr, off, len) in &copies {
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy_async)(
+                        (buf.ptr + off as u64) as *mut c_void,
+                        src_ptr as *const c_void,
+                        len,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                "capture_mtp_checkpoint D2D",
+            )?;
+        }
+        self.rt.sync_stream_fast()?;
+        Ok(Some(MtpCheckpointGpu {
+            buf: std::sync::Arc::new(buf),
+            mtp_pos: mtp_len,
+            h_trunk_last,
+            k,
+            v,
+            idx_k_raw,
+            idx_k_pool,
+        }))
+    }
+
+    pub fn restore_mtp_checkpoint(&mut self, mtp: &MtpCheckpointGpu, kv_len: usize) -> Result<(), String> {
+        let Some(ref mut sp) = self.spec else {
+            return Ok(());
+        };
+        let Some(ref qsa) = sp.mtp_qsa_state else {
+            return Ok(());
+        };
+        let stream = self.rt.stream;
+        let d2d = |dst_ptr: u64, sl: &CheckpointSlice, tag: &str| -> Result<(), String> {
+            if sl.len == 0 {
+                return Ok(());
+            }
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy_async)(
+                        dst_ptr as *mut c_void,
+                        (mtp.buf.ptr + sl.off as u64) as *const c_void,
+                        sl.len,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                tag,
+            )
+        };
+        d2d(sp.mtp_h_trunk_last.ptr, &mtp.h_trunk_last, "restore_mtp h_trunk_last D2D")?;
+        d2d(qsa.k_cache.ptr, &mtp.k, "restore_mtp k D2D")?;
+        d2d(qsa.v_cache.ptr, &mtp.v, "restore_mtp v D2D")?;
+        d2d(qsa.idx_k_raw.ptr, &mtp.idx_k_raw, "restore_mtp idx_raw D2D")?;
+        d2d(qsa.idx_k_pool.ptr, &mtp.idx_k_pool, "restore_mtp idx_pool D2D")?;
+        self.rt.sync_stream_fast()?;
+        sp.state_bank = 0;
+        sp.mtp_pending_tokens.clear();
+        sp.mtp_pending_base_pos = 0;
+        sp.mtp_pos = mtp.mtp_pos;
+        sp.mtp_warmed_pos = kv_len;
+        Ok(())
     }
 
     #[allow(dead_code)]
     fn capture_mid_hybrid_checkpoint(&self, kv_len: usize, prefix_tokens: &[u32]) -> Result<HybridCheckpoint, String> {
-        self.rt.sync_stream_fast()?;
         let pf = self.prefill.as_ref().ok_or("prefill workspace uninitialized")?;
-        let mut gdn_states = Vec::with_capacity(pf.ckpt_gdn_states.len());
-        let mut conv_hists = Vec::with_capacity(pf.ckpt_conv_hists.len());
-        for (gs, ch) in pf.ckpt_gdn_states.iter().zip(pf.ckpt_conv_hists.iter()) {
-            let mut sb = vec![0u8; gs.bytes];
-            let mut cb = vec![0u8; ch.bytes];
-            gs.download(&mut sb)?;
-            ch.download(&mut cb)?;
-            gdn_states.push(sb);
-            conv_hists.push(cb);
-        }
-        let mut ple_hist = vec![0u8; pf.ckpt_ple_hist.bytes];
-        pf.ckpt_ple_hist.download(&mut ple_hist)?;
-        let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
-        Ok(HybridCheckpoint {
-            kv_len,
-            rope_pos_delta: self.rope_pos_delta,
-            tokens: prefix_tokens[..kv_len].to_vec(),
-            gdn_states,
-            conv_hists,
-            ple_hist,
-            qsa_k,
-            qsa_v,
-            qsa_idx_k_raw,
-            qsa_idx_k_pool,
-        })
+        self.pack_gpu_checkpoint(kv_len, prefix_tokens[..kv_len].to_vec(), Some(pf))
     }
 
     pub fn capture_hybrid_checkpoint(&self) -> Result<HybridCheckpoint, String> {
-        let stream = self.rt.stream;
-        self.rt.sync_stream_fast()?;
-        let mut gdn_states = Vec::new();
-        let mut conv_hists = Vec::new();
-        for st in &self.attn_states {
-            if let AttnState::Gdn(g) = st {
-                let mut sb = Self::uninit_byte_vec(g.state.bytes);
-                let mut cb = Self::uninit_byte_vec(g.conv_hist.bytes);
-                g.state.download_async(&mut sb, stream)?;
-                g.conv_hist.download_async(&mut cb, stream)?;
-                gdn_states.push(sb);
-                conv_hists.push(cb);
-            }
-        }
-        let mut ple_hist = Self::uninit_byte_vec(self.ple_hist.bytes);
-        self.ple_hist.download_async(&mut ple_hist, stream)?;
         let kv_len = self.pos.min(self.token_history.len());
-        let (qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool) = self.capture_qsa_prefix_slices(kv_len)?;
-        Ok(HybridCheckpoint {
-            kv_len,
-            rope_pos_delta: self.rope_pos_delta,
-            tokens: self.token_history[..kv_len].to_vec(),
-            gdn_states,
-            conv_hists,
-            ple_hist,
-            qsa_k,
-            qsa_v,
-            qsa_idx_k_raw,
-            qsa_idx_k_pool,
-        })
+        self.pack_gpu_checkpoint(kv_len, self.token_history[..kv_len].to_vec(), None)
     }
 
     pub fn restore_hybrid_checkpoint(&mut self, ckpt: &HybridCheckpoint) -> Result<(), String> {
@@ -4897,27 +5333,69 @@ impl Qwen4Session {
             && ckpt.tokens.len() == ckpt.kv_len
             && self.resident_tokens.len() >= ckpt.kv_len
             && self.resident_tokens[..ckpt.kv_len] == ckpt.tokens[..ckpt.kv_len];
+        let (
+            buf,
+            gdn_states,
+            conv_hists,
+            ple_hist,
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_pool,
+        ) = match &ckpt.payload {
+            CheckpointPayload::Gpu {
+                buf,
+                gdn_states,
+                conv_hists,
+                ple_hist,
+                qsa_k,
+                qsa_v,
+                qsa_idx_k_raw,
+                qsa_idx_k_pool,
+            } => (buf, gdn_states, conv_hists, ple_hist, qsa_k, qsa_v, qsa_idx_k_raw, qsa_idx_k_pool),
+            #[cfg(test)]
+            CheckpointPayload::Synthetic { .. } => {
+                return Err("cannot restore non-GPU checkpoint".into());
+            }
+        };
+        let d2d = |dst_ptr: u64, sl: &CheckpointSlice, tag: &str| -> Result<(), String> {
+            if sl.len == 0 {
+                return Ok(());
+            }
+            self.rt.api.check(
+                unsafe {
+                    (self.rt.api.hip_memcpy_async)(
+                        dst_ptr as *mut c_void,
+                        (buf.ptr + sl.off as u64) as *const c_void,
+                        sl.len,
+                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                        stream,
+                    )
+                },
+                tag,
+            )
+        };
         let mut g_idx = 0usize;
         let mut q_idx = 0usize;
         for st in &self.attn_states {
             match st {
                 AttnState::Gdn(g) => {
-                    g.state.upload_async(&ckpt.gdn_states[g_idx], stream)?;
-                    g.conv_hist.upload_async(&ckpt.conv_hists[g_idx], stream)?;
+                    d2d(g.state.ptr, &gdn_states[g_idx], "restore_ckpt gdn_state D2D")?;
+                    d2d(g.conv_hist.ptr, &conv_hists[g_idx], "restore_ckpt conv_hist D2D")?;
                     g_idx += 1;
                 }
                 AttnState::Qsa(q) => {
-                    if !resident_match && !ckpt.qsa_k.is_empty() {
-                        q.k_cache.upload_async(&ckpt.qsa_k[q_idx], stream)?;
-                        q.v_cache.upload_async(&ckpt.qsa_v[q_idx], stream)?;
-                        q.idx_k_raw.upload_async(&ckpt.qsa_idx_k_raw[q_idx], stream)?;
-                        q.idx_k_pool.upload_async(&ckpt.qsa_idx_k_pool[q_idx], stream)?;
+                    if !resident_match && !qsa_k.is_empty() {
+                        d2d(q.k_cache.ptr, &qsa_k[q_idx], "restore_ckpt qsa_k D2D")?;
+                        d2d(q.v_cache.ptr, &qsa_v[q_idx], "restore_ckpt qsa_v D2D")?;
+                        d2d(q.idx_k_raw.ptr, &qsa_idx_k_raw[q_idx], "restore_ckpt idx_raw D2D")?;
+                        d2d(q.idx_k_pool.ptr, &qsa_idx_k_pool[q_idx], "restore_ckpt idx_pool D2D")?;
                     }
                     q_idx += 1;
                 }
             }
         }
-        self.ple_hist.upload_async(&ckpt.ple_hist, stream)?;
+        d2d(self.ple_hist.ptr, ple_hist, "restore_ckpt ple_hist D2D")?;
         self.rt.sync_stream_fast()?;
         self.pos = ckpt.kv_len;
         self.rope_pos_delta = ckpt.rope_pos_delta;
@@ -4955,6 +5433,7 @@ impl Qwen4Session {
             mid_ckpt_offset,
             keep_all_h,
             df_from,
+            false,
             mm,
         )
     }
@@ -4985,7 +5464,65 @@ impl Qwen4Session {
             mid_ckpt_offset,
             keep_all_h,
             dflash_from_pos,
+            false,
             None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_chunk_with_ring(
+        &mut self,
+        all_tokens: &[u32],
+        cur: usize,
+        end: usize,
+        limit: usize,
+        chunk_cap: usize,
+        chunk_idx: usize,
+        compute_last_logits: bool,
+        keep_all_h: bool,
+        dflash_from_pos: Option<usize>,
+        defer_dflash_ingest: bool,
+        mm: Option<&MultimodalPrefillInput>,
+    ) -> Result<(u32, f32), String> {
+        let len = end - cur;
+        let slot = chunk_idx & 1;
+        let ple_use_lt = len > 16 && self.rt.api.has_hipblaslt();
+        let ple_override = if let Some(ref mut pf) = self.prefill {
+            pf.ple_ring
+                .consume_or_wait(slot, cur, len, ple_use_lt, &self.uma_ple_ring_stats)?
+        } else {
+            None
+        };
+        if end < limit && self.model.ple_table().is_some() {
+            let next_end = (end + chunk_cap).min(limit);
+            let next_len = next_end - end;
+            let next_lt = next_len > 16 && self.rt.api.has_hipblaslt();
+            let d = self.model.cfg.hidden_size;
+            let eos = self.model.cfg.eos_token_id;
+            let triples = crate::uma_ple_ring::build_prefill_ple_triples(
+                all_tokens,
+                end,
+                next_len,
+                &self.token_history,
+                eos,
+            );
+            let model = self.model.clone();
+            let threads = self.uma_ple_ring_stats.cpu_threads;
+            if let Some(ref mut pf) = self.prefill {
+                pf.ple_ring
+                    .start_prefetch(slot ^ 1, model, end, triples, next_lt, d, threads)?;
+            }
+        }
+        self.run_prefill_chunk_diag_ex_mm_ple(
+            &all_tokens[cur..end],
+            compute_last_logits,
+            None,
+            None,
+            keep_all_h,
+            dflash_from_pos,
+            defer_dflash_ingest,
+            mm,
+            ple_override,
         )
     }
 
@@ -4994,11 +5531,38 @@ impl Qwen4Session {
         &mut self,
         tokens: &[u32],
         compute_last_logits: bool,
+        diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
+        mid_ckpt_offset: Option<usize>,
+        keep_all_h: bool,
+        dflash_from_pos: Option<usize>,
+        defer_dflash_ingest: bool,
+        mm: Option<&MultimodalPrefillInput>,
+    ) -> Result<(u32, f32), String> {
+        self.run_prefill_chunk_diag_ex_mm_ple(
+            tokens,
+            compute_last_logits,
+            diag_out,
+            mid_ckpt_offset,
+            keep_all_h,
+            dflash_from_pos,
+            defer_dflash_ingest,
+            mm,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_prefill_chunk_diag_ex_mm_ple(
+        &mut self,
+        tokens: &[u32],
+        compute_last_logits: bool,
         mut diag_out: Option<&mut Vec<(String, Vec<f32>)>>,
         mid_ckpt_offset: Option<usize>,
         keep_all_h: bool,
         dflash_from_pos: Option<usize>,
+        defer_dflash_ingest: bool,
         mm: Option<&MultimodalPrefillInput>,
+        ple_override: Option<(u64, u64)>,
     ) -> Result<(u32, f32), String> {
         let trace = std::env::var_os("BAREKRNL_PREFILL_TRACE").is_some();
         let b_toks = tokens.len();
@@ -5053,94 +5617,90 @@ impl Qwen4Session {
             *dst = src as i32;
         }
         let mut ple_worker = PleJoinGuard(None);
-        if let Some(ptbl) = self.model.ple_table() {
-            let eos = cfg.eos_token_id;
-            let tok_at = |abs_p: isize| -> u32 {
-                if abs_p < 0 {
-                    eos
-                } else {
-                    let up = abs_p as usize;
-                    if up >= pos0 {
-                        tokens[up - pos0]
+        let (ple_f32_dev, ple_f16_dev) = if let Some((f32_dev, f16_dev)) = ple_override {
+            (f32_dev, f16_dev)
+        } else {
+            if let Some(ptbl) = self.model.ple_table() {
+                let eos = cfg.eos_token_id;
+                let tok_at = |abs_p: isize| -> u32 {
+                    if abs_p < 0 {
+                        eos
                     } else {
-                        self.token_history.get(up).copied().unwrap_or(eos)
-                    }
-                }
-            };
-            let triples: Vec<(u32, u32, u32)> = tokens
-                .iter()
-                .enumerate()
-                .map(|(m, &u0)| {
-                    let p_i = (pos0 + m) as isize;
-                    let prev1 = tok_at(p_i - 1);
-                    let u1 = if p_i == 0 || prev1 == eos { eos } else { prev1 };
-                    let prev2 = tok_at(p_i - 2);
-                    let u2 = if p_i < 2 || u1 == eos || prev2 == eos { eos } else { prev2 };
-                    (u0, u1, u2)
-                })
-                .collect();
-            if b_toks <= 64 {
-                let ple_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_uma.host_ptr() as *mut f32, b_toks * d) };
-                let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_f16_uma.host_ptr() as *mut u16, b_toks * d) };
-                for (m, &(u0, u1, u2)) in triples.iter().enumerate() {
-                    let rng = m * d..(m + 1) * d;
-                    if ple_use_lt {
-                        ptbl.gather_token_f16_no_advise(u0, u1, u2, &mut ple_f16_host[rng])?;
-                    } else {
-                        ptbl.gather_token_pair_no_advise(u0, u1, u2, &mut ple_host[rng.clone()], &mut ple_f16_host[rng])?;
-                    }
-                }
-                if stage_prof {
-                    eprintln!("PF_STAGE_PROF: b_toks={b_toks} ple_cpu_ms={:.2}", t_ple_cpu.elapsed().as_secs_f64() * 1e3);
-                }
-            } else {
-                let model = self.model.clone();
-                let f32_addr = pf.ple_e_uma.host_ptr() as usize;
-                let f16_addr = pf.ple_e_f16_uma.host_ptr() as usize;
-                ple_worker.0 = Some(std::thread::spawn(move || -> Result<(), String> {
-                    let ptbl_arc = model.ple_table().ok_or("missing ple_table")?;
-                    let ptbl = ptbl_arc.as_ref();
-                    let ple_host = unsafe { std::slice::from_raw_parts_mut(f32_addr as *mut f32, b_toks * d) };
-                    let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(f16_addr as *mut u16, b_toks * d) };
-                    let n_threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(8)
-                        .min(16)
-                        .min(b_toks);
-                    let chunk_toks = b_toks.div_ceil(n_threads);
-                    std::thread::scope(|scope| -> Result<(), String> {
-                        let mut handles = Vec::with_capacity(n_threads);
-                        for ((tri_c, f32_c), f16_c) in triples
-                            .chunks(chunk_toks)
-                            .zip(ple_host.chunks_mut(chunk_toks * d))
-                            .zip(ple_f16_host.chunks_mut(chunk_toks * d))
-                        {
-                            handles.push(scope.spawn(move || -> Result<(), String> {
-                                for (lm, &(u0, u1, u2)) in tri_c.iter().enumerate() {
-                                    let rng = lm * d..(lm + 1) * d;
-                                    if ple_use_lt {
-                                        ptbl.gather_token_f16_no_advise(u0, u1, u2, &mut f16_c[rng])?;
-                                    } else {
-                                        ptbl.gather_token_pair_no_advise(
-                                            u0,
-                                            u1,
-                                            u2,
-                                            &mut f32_c[rng.clone()],
-                                            &mut f16_c[rng],
-                                        )?;
-                                    }
-                                }
-                                Ok(())
-                            }));
+                        let up = abs_p as usize;
+                        if up >= pos0 {
+                            tokens[up - pos0]
+                        } else {
+                            self.token_history.get(up).copied().unwrap_or(eos)
                         }
-                        for h in handles {
-                            h.join().map_err(|_| "PLE gather worker panicked".to_string())??;
-                        }
-                        Ok(())
+                    }
+                };
+                let triples: Vec<(u32, u32, u32)> = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(m, &u0)| {
+                        let p_i = (pos0 + m) as isize;
+                        let prev1 = tok_at(p_i - 1);
+                        let u1 = if p_i == 0 || prev1 == eos { eos } else { prev1 };
+                        let prev2 = tok_at(p_i - 2);
+                        let u2 = if p_i < 2 || u1 == eos || prev2 == eos { eos } else { prev2 };
+                        (u0, u1, u2)
                     })
-                }));
+                    .collect();
+                if b_toks <= 4 {
+                    let ple_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_uma.host_ptr() as *mut f32, b_toks * d) };
+                    let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(pf.ple_e_f16_uma.host_ptr() as *mut u16, b_toks * d) };
+                    for (m, &(u0, u1, u2)) in triples.iter().enumerate() {
+                        let rng = m * d..(m + 1) * d;
+                        if ple_use_lt {
+                            ptbl.gather_token_f16_no_advise(u0, u1, u2, &mut ple_f16_host[rng])?;
+                        } else {
+                            ptbl.gather_token_pair_no_advise(u0, u1, u2, &mut ple_host[rng.clone()], &mut ple_f16_host[rng])?;
+                        }
+                    }
+                    if stage_prof {
+                        eprintln!("PF_STAGE_PROF: b_toks={b_toks} ple_cpu_ms={:.2}", t_ple_cpu.elapsed().as_secs_f64() * 1e3);
+                    }
+                } else {
+                    let model = self.model.clone();
+                    let f32_addr = pf.ple_e_uma.host_ptr() as usize;
+                    let f16_addr = pf.ple_e_f16_uma.host_ptr() as usize;
+                    ple_worker.0 = Some(std::thread::spawn(move || -> Result<(), String> {
+                        let ptbl_arc = model.ple_table().ok_or("missing ple_table")?;
+                        let ptbl = ptbl_arc.as_ref();
+                        let ple_host = unsafe { std::slice::from_raw_parts_mut(f32_addr as *mut f32, b_toks * d) };
+                        let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(f16_addr as *mut u16, b_toks * d) };
+                        let n_threads = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(8)
+                            .min(32)
+                            .min(b_toks);
+                        let chunk_toks = b_toks.div_ceil(n_threads);
+                        std::thread::scope(|scope| -> Result<(), String> {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for ((tri_c, f32_c), f16_c) in triples
+                                .chunks(chunk_toks)
+                                .zip(ple_host.chunks_mut(chunk_toks * d))
+                                .zip(ple_f16_host.chunks_mut(chunk_toks * d))
+                            {
+                                handles.push(scope.spawn(move || -> Result<(), String> {
+                                    if ple_use_lt {
+                                        ptbl.gather_batch_f16_no_advise(tri_c, f16_c)?;
+                                    } else {
+                                        ptbl.gather_batch_pair_no_advise(tri_c, f32_c, f16_c)?;
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            for h in handles {
+                                h.join().map_err(|_| "PLE gather worker panicked".to_string())??;
+                            }
+                            Ok(())
+                        })
+                    }));
+                }
             }
-        }
+            (pf.ple_e_uma.dev_ptr(), pf.ple_e_f16_uma.dev_ptr())
+        };
 
         let mut emb_p = self.model.embed_tokens_bf16.ptr;
         let mut t_p = pf.tokens_uma.dev_ptr();
@@ -5422,7 +5982,7 @@ impl Qwen4Session {
                         unsafe {
                             (self.rt.api.hip_memcpy_async)(
                                 pf.xh_a.ptr as *mut c_void,
-                                pf.ple_e_f16_uma.dev_ptr() as *const c_void,
+                                ple_f16_dev as *const c_void,
                                 b_toks * d * 2,
                                 HIP_MEMCPY_DEVICE_TO_DEVICE,
                                 stream,
@@ -5463,8 +6023,8 @@ impl Qwen4Session {
                         stream,
                     )?;
                 } else {
-                    launch_f16_wmma_dense(&self.rt, pw.key_proj_f16.ptr, pf.ple_e_uma.dev_ptr(), kp_out, b_toks, w_dim, d, true, stream)?;
-                    launch_f16_wmma_dense(&self.rt, pw.value_proj_f16.ptr, pf.ple_e_uma.dev_ptr(), vp_out, b_toks, d, d, true, stream)?;
+                    launch_f16_wmma_dense(&self.rt, pw.key_proj_f16.ptr, ple_f32_dev, kp_out, b_toks, w_dim, d, true, stream)?;
+                    launch_f16_wmma_dense(&self.rt, pw.value_proj_f16.ptr, ple_f32_dev, vp_out, b_toks, d, d, true, stream)?;
                 }
                 trace_sync(&self.rt, trace, format!("L{l} ple_proj"))?;
                 let (mut nk, mut nq, mut nc, mut um, mut nm, mut eps) = (
@@ -5703,6 +6263,7 @@ impl Qwen4Session {
                     let vh = cfg.linear_num_value_heads;
                     let v_dim = vh * cfg.linear_value_head_dim;
 
+                    let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
                     let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                     let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
                     let use_wht_gdn = b_toks > 64
@@ -5712,7 +6273,9 @@ impl Qwen4Session {
                         && in_proj_z.in_dim.is_multiple_of(128)
                         && in_proj_z.out_dim.is_multiple_of(128);
                     let mut aux_ab_launched = false;
-                    let use_iu4_gdn_proj = use_wht_gdn && b_toks > 64 && prefill_iu4_layer_enabled(l, self.model.layers.len());
+                    let use_iu4_gdn_proj = use_wht_gdn
+                        && b_toks > 64
+                        && prefill_iu4_layer_enabled(l, self.model.layers.len());
                     if use_iu4_gdn_proj
                         && b_toks > 16
                         && self.rt.api.has_hipblaslt()
@@ -6022,17 +6585,23 @@ impl Qwen4Session {
                         && pf.moe_xh_g.bytes >= 2 * wy_wu_bytes
                         && pf.moe_xh_u.bytes >= 2 * wy_wu_bytes
                         && pf.y_moe.bytes >= wy_m_bytes + wy_gl_bytes;
-                    let use_scan_vt = !ref_gdn && !can_wy && b_toks > 64 && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
-                    let use_f16_gdn_state = self.adaptive.gdn_f16;
-                    let use_gdn_f16io = b_toks > 64
+                    let allow_gdn_f16io = (b_toks > 64 || (allow_small_iu4 && b_toks >= 32))
                         && !ref_gdn
                         && !can_wy
-                        && use_scan_vt
                         && self.rt.api.has_hipblaslt()
-                        && std::env::var_os("BAREKRNL_GDN_F16IO").is_some();
+                        && std::env::var_os("BAREKRNL_NO_GDN_F16IO").is_none()
+                        && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
+                    let use_scan_vt = !ref_gdn
+                        && !can_wy
+                        && (b_toks > 64 || allow_gdn_f16io)
+                        && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
+                    let gdn_mode = self.adaptive.gdn_mode();
+                    let use_gdn_f32_state = gdn_mode == GdnStateMode::F32;
+                    let use_gdn_f16io = allow_gdn_f16io && use_scan_vt;
                     let wy_f16_wu_bytes = (vh * n_ch * 64 * 128 * 2).next_multiple_of(256);
                     let wy_f16_m_bytes = (vh * n_ch * 64 * 64 * 2).next_multiple_of(256);
                     let use_wy_f16 = use_gdn_f16io
+                        && gdn_mode != GdnStateMode::F16
                         && std::env::var_os("BAREKRNL_GDN_WY_F16").is_some()
                         && std::env::var_os("BAREKRNL_GDN_V2").is_none()
                         && std::env::var_os("BAREKRNL_GDN_WMMA16").is_none()
@@ -6042,7 +6611,7 @@ impl Qwen4Session {
                         && pf.moe_xh_u.bytes >= 2 * wy_f16_wu_bytes
                         && pf.y_moe.bytes >= wy_f16_m_bytes + wy_gl_bytes
                         && mid_ckpt_offset.is_none_or(|ck| ck.is_multiple_of(64));
-                    let absorb_out_wht = b_toks > 64
+                    let absorb_out_wht = (b_toks > 64 || use_gdn_f16io)
                         && self.rt.api.has_hipblaslt()
                         && out_proj.in_dim.is_multiple_of(128)
                         && out_proj.out_dim.is_multiple_of(128)
@@ -6152,10 +6721,10 @@ impl Qwen4Session {
                             &mut bi as *mut _ as *mut c_void,
                             &mut eps as *mut _ as *mut c_void,
                         ];
-                        let gdn_k = if self.adaptive.gdn_f16 {
-                            "gdn_step_verify_m_f16state_f32"
-                        } else {
-                            "gdn_step_verify_m_f32"
+                        let gdn_k = match gdn_mode {
+                            GdnStateMode::Bf16 => "gdn_step_verify_m_bf16state_f32",
+                            GdnStateMode::F16 => "gdn_step_verify_m_f16state_f32",
+                            GdnStateMode::F32 => "gdn_step_verify_m_f32",
                         };
                         self.rt.launch_kernel(gdn_k, (vh as u32, 1, 1), (512, 1, 1), 0, stream, &mut g_args)?;
                     } else {
@@ -6205,10 +6774,10 @@ impl Qwen4Session {
                                 &mut vhi as *mut _ as *mut c_void,
                                 &mut bi as *mut _ as *mut c_void,
                             ];
-                            let recur_k = if self.adaptive.gdn_f16 {
-                                "gdn_wy_recur_chunk_f16state_f32"
-                            } else {
-                                "gdn_wy_recur_chunk_f32"
+                            let recur_k = match gdn_mode {
+                                GdnStateMode::Bf16 => "gdn_wy_recur_chunk_bf16state_f32",
+                                GdnStateMode::F16 => "gdn_wy_recur_chunk_f16state_f32",
+                                GdnStateMode::F32 => "gdn_wy_recur_chunk_f32",
                             };
                             self.rt.launch_kernel(recur_k, (4, vh as u32, 1), (256, 1, 1), 0, stream, &mut wra)?;
                         } else if use_wy_f16 {
@@ -6266,8 +6835,13 @@ impl Qwen4Session {
                                 &mut ck_state_ptr as *mut _ as *mut c_void,
                                 &mut ck_state_len as *mut _ as *mut c_void,
                             ];
+                            let wy_f16_k = if gdn_mode == GdnStateMode::Bf16 {
+                                "gdn_wy_recur_f16_bf16state_k"
+                            } else {
+                                "gdn_wy_recur_f16_k"
+                            };
                             self.rt.launch_kernel(
-                                "gdn_wy_recur_f16_k",
+                                wy_f16_k,
                                 (4, vh as u32, 1),
                                 (256, 1, 1),
                                 0,
@@ -6276,7 +6850,7 @@ impl Qwen4Session {
                             )?;
                         } else {
                             let use_gdn_f32qk = use_gdn_f16io
-                                && !use_f16_gdn_state
+                                && use_gdn_f32_state
                                 && std::env::var_os("BAREKRNL_GDN_F32QK").is_some();
                             let mut v_t_zero = 0u64;
                             let prep_gx = (kh + 1) as u32;
@@ -6337,20 +6911,32 @@ impl Qwen4Session {
                             let (scan_k, scan_gx, scan_bx) = if use_gdn_f32qk {
                                 ("gdn_scan_prefill_f32qk_f16vo_k", (vh * 4) as u32, 128u32)
                             } else if use_gdn_f16io
-                                && !use_f16_gdn_state
-                                && std::env::var_os("BAREKRNL_GDN_V2").is_some()
+                                && use_gdn_f32_state
+                                && ((b_toks >= 2048 && std::env::var_os("BAREKRNL_NO_GDN_V2").is_none())
+                                    || std::env::var_os("BAREKRNL_GDN_V2").is_some())
                                 && std::env::var_os("BAREKRNL_GDN_WMMA16").is_none()
                             {
                                 ("gdn_scan_prefill_f16io_v2_k", (vh * 8) as u32, 64u32)
-                            } else if use_gdn_f16io && !use_f16_gdn_state && std::env::var_os("BAREKRNL_GDN_WMMA16").is_some() {
+                            } else if use_gdn_f16io
+                                && gdn_mode == GdnStateMode::Bf16
+                                && std::env::var_os("BAREKRNL_GDN_V2_BF16").is_some()
+                                && std::env::var_os("BAREKRNL_GDN_WMMA16").is_none()
+                                && std::env::var_os("BAREKRNL_GDN_W32").is_none()
+                            {
+                                ("gdn_scan_prefill_f16io_v2_bf16state_k", (vh * 8) as u32, 64u32)
+                            } else if use_gdn_f16io && use_gdn_f32_state && std::env::var_os("BAREKRNL_GDN_WMMA16").is_some() {
                                 ("gdn_scan_wmma16_f16io_f32", (vh * 4) as u32, 64u32)
-                            } else if use_gdn_f16io && !use_f16_gdn_state && std::env::var_os("BAREKRNL_GDN_W32").is_some() {
+                            } else if use_gdn_f16io && use_gdn_f32_state && std::env::var_os("BAREKRNL_GDN_W32").is_some() {
                                 ("gdn_scan_prefill_f16io_w32_k", (vh * 16) as u32, 32u32)
-                            } else if use_gdn_f16io && use_f16_gdn_state {
+                            } else if use_gdn_f16io && gdn_mode == GdnStateMode::Bf16 {
+                                ("gdn_scan_prefill_f16io_bf16state_f32", (vh * 4) as u32, 128u32)
+                            } else if use_gdn_f16io && gdn_mode == GdnStateMode::F16 {
                                 ("gdn_scan_prefill_f16io_f16state_f32", (vh * 4) as u32, 128u32)
                             } else if use_gdn_f16io {
                                 ("gdn_scan_prefill_f16io_f32", (vh * 4) as u32, 128u32)
-                            } else if use_f16_gdn_state {
+                            } else if gdn_mode == GdnStateMode::Bf16 {
+                                ("gdn_scan_prefill_bf16state_f32", (vh * 4) as u32, 128u32)
+                            } else if gdn_mode == GdnStateMode::F16 {
                                 ("gdn_scan_prefill_f16state_f32", (vh * 4) as u32, 128u32)
                             } else {
                                 ("gdn_scan_prefill_f32", (vh * 4) as u32, 128u32)
@@ -6358,8 +6944,10 @@ impl Qwen4Session {
                             if scan_k == "gdn_scan_prefill_f32qk_f16vo_k"
                                 || scan_k == "gdn_scan_prefill_f16io_f32"
                                 || scan_k == "gdn_scan_prefill_f16io_f16state_f32"
+                                || scan_k == "gdn_scan_prefill_f16io_bf16state_f32"
                                 || scan_k == "gdn_scan_prefill_f16io_w32_k"
                                 || scan_k == "gdn_scan_prefill_f16io_v2_k"
+                                || scan_k == "gdn_scan_prefill_f16io_v2_bf16state_k"
                                 || scan_k == "gdn_scan_wmma16_f16io_f32"
                             {
                                 let mut sa14 = [
@@ -6407,6 +6995,7 @@ impl Qwen4Session {
                             && !prefill_iu4_true_g128()
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                             && std::env::var_os("BAREKRNL_GDN_NORM_IU4").is_some();
+                        let gdn_norm_wht_f16 = (b_toks > 64 || use_gdn_f16io) && !need_gdn_out_lora;
                         if use_gdn_iu4_direct {
                             let (xq_out, sx_out, _) = iu4_x_slot_ptrs(pf.moe_gate_tmp.ptr, v_dim, b_toks);
                             let (mut suhp, mut xqo, mut sxo, mut z_f16_i, mut out_hb_i) = (
@@ -6439,7 +7028,7 @@ impl Qwen4Session {
                                 &mut nwa,
                             )?;
                             gdn_x_iu4_opt = Some((xq_out, sx_out));
-                        } else if b_toks > 64 && !need_gdn_out_lora {
+                        } else if gdn_norm_wht_f16 {
                             let (mut suhp, mut xhp, mut pk_i, mut z_f16_i, mut out_hb_i, mut z_svh_opt) = (
                                 out_proj.suh.as_ref().map_or(0, |b| b.ptr),
                                 pf.xh_out.ptr,
@@ -6504,7 +7093,7 @@ impl Qwen4Session {
                             t_stage = *t0;
                         }
                     }
-                    if ref_gdn || b_toks <= 64 || need_gdn_out_lora {
+                    if ref_gdn || (!use_gdn_f16io && b_toks <= 64) || need_gdn_out_lora {
                         launch_hadamard_prefill(
                             &self.rt,
                             pf.attn_out.ptr,
@@ -6784,7 +7373,8 @@ impl Qwen4Session {
                         && o_proj.in_dim.is_multiple_of(128)
                         && o_proj.out_dim.is_multiple_of(128)
                         && !self.has_attn_out_mod(l);
-                    let use_wht_qsa = b_toks > 64
+                    let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                    let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && b_toks >= 32))
                         && self.rt.api.has_hipblaslt()
                         && q_proj.in_dim.is_multiple_of(128)
                         && q_proj.out_dim.is_multiple_of(128)
@@ -6795,7 +7385,7 @@ impl Qwen4Session {
                         && indexer_qk_proj.in_dim.is_multiple_of(128)
                         && indexer_qk_proj.out_dim.is_multiple_of(128);
                     let qsa_q_is_f16 =
-                        if use_wht_qsa && b_toks > 64 && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
+                        if use_wht_qsa && (b_toks > 64 || (allow_small_iu4 && b_toks >= 32)) && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
                         if std::env::var_os("BAREKRNL_IU4_ALL_QSA").is_none() {
                             let max_kv_w_bytes = k_proj
                                 .out_dim
@@ -8156,8 +8746,9 @@ impl Qwen4Session {
         self.resident_tokens.truncate(pos0);
         self.resident_tokens.extend_from_slice(tokens);
         self.pos += b_toks;
-        if let (Some(tail_pos), Some(df_model), Some(df_st)) =
-            (dflash_from_pos, self.dflash_model.as_ref(), self.dflash_state.as_mut())
+        if !defer_dflash_ingest
+            && let (Some(tail_pos), Some(df_model), Some(df_st)) =
+                (dflash_from_pos, self.dflash_model.as_ref(), self.dflash_state.as_mut())
             && !self.active_addons.has_forward_mods()
         {
             let skip = tail_pos.saturating_sub(pos0).min(b_toks);
@@ -8174,6 +8765,1504 @@ impl Qwen4Session {
         } else {
             Ok((0, 0.0))
         }
+    }
+
+    /// Prefill 2..=4 fresh cohort requests (`total_toks <= 256`, `pos == 0`, no forward-mod addons/MM)
+    /// in a single packed pass so MoE/dense/LM weights are read once instead of `N` times.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_prefill_cohort_batch(
+        &mut self,
+        slots: &mut [Option<&mut crate::qwen4_cohort::SessionSlot>],
+        slot_prompts: &[&[u32]],
+        want_mtp: &[bool],
+        want_dflash: &[bool],
+        greedy_only: &[bool],
+    ) -> Result<(Vec<u32>, Vec<Option<Vec<f32>>>), String> {
+        let n_slots = slots.len();
+        if !(2..=4).contains(&n_slots)
+            || slot_prompts.len() != n_slots
+            || want_mtp.len() != n_slots
+            || want_dflash.len() != n_slots
+            || greedy_only.len() != n_slots
+        {
+            return Err("invalid cohort batch prefill arguments".into());
+        }
+        if self.active_addons.has_forward_mods() || self.active_addons.loop_active.is_some() {
+            return Err("cohort batch prefill does not support active forward mods".into());
+        }
+        let mut slot_offsets = Vec::with_capacity(n_slots);
+        let mut slot_lens = Vec::with_capacity(n_slots);
+        let mut flat_tokens = Vec::with_capacity(256);
+        for (si, &prompt) in slot_prompts.iter().enumerate() {
+            if prompt.is_empty() {
+                return Err("empty prompt in cohort batch prefill".into());
+            }
+            let cur_pos = match slots[si].as_deref() {
+                Some(sl) => sl.pos,
+                None => self.pos,
+            };
+            if cur_pos != 0 {
+                return Err(format!("cohort batch prefill slot {si} has non-zero pos {cur_pos}"));
+            }
+            slot_offsets.push(flat_tokens.len());
+            slot_lens.push(prompt.len());
+            flat_tokens.extend_from_slice(prompt);
+        }
+        let b_toks = flat_tokens.len();
+        if b_toks == 0 || b_toks > 256 || b_toks > PREFILL_CHUNK_CAP {
+            return Err(format!("invalid cohort batch prefill total tokens {b_toks}"));
+        }
+
+        self.model.wait_all_experts_ready()?;
+        for (si, &len_i) in slot_lens.iter().enumerate() {
+            if len_i > self.max_seq {
+                return Err(format!("prefill {len_i} exceeds max_seq {}", self.max_seq));
+            }
+            if let Some(sl) = slots[si].as_deref_mut() {
+                sl.ensure_kv_capacity(&self.rt, &self.model.cfg, self.max_seq, len_i)?;
+            } else {
+                self.ensure_kv_capacity(len_i)?;
+            }
+        }
+        self.ensure_prefill_workspace(b_toks)?;
+        self.ensure_spec_state()?;
+        let any_mtp = want_mtp.iter().any(|&b| b) && self.model.mtp.is_some();
+        let any_dflash = want_dflash.iter().any(|&b| b)
+            && self.dflash_model.is_some()
+            && self.dflash_state.is_some();
+        if any_dflash
+            && let (Some(df_model), Some(df_st)) = (self.dflash_model.as_ref(), self.dflash_state.as_mut())
+        {
+            df_st.ensure_aux_cap(&self.rt, df_model, b_toks)?;
+        }
+
+        let cfg = &self.model.cfg;
+        let d = cfg.hidden_size;
+        let s = cfg.hc_count;
+        let w_dim = s * d;
+        let n_layers = self.model.layers.len();
+        let stream = self.rt.stream;
+        let keep_all_h = any_mtp;
+
+        let df_aux_ptr = if any_dflash {
+            self.dflash_state.as_ref().map(|st| st.aux_buf_f32.ptr)
+        } else {
+            None
+        };
+
+        {
+            let pf = self.prefill.as_ref().ok_or("prefill workspace uninitialized")?;
+            self.rt.sync_stream_fast()?;
+
+            struct PleJoinGuard(Option<std::thread::JoinHandle<Result<(), String>>>);
+            impl Drop for PleJoinGuard {
+                fn drop(&mut self) {
+                    if let Some(h) = self.0.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            let ple_use_lt = b_toks > 16 && self.rt.api.has_hipblaslt();
+            let tok_slice = unsafe {
+                std::slice::from_raw_parts_mut(pf.tokens_uma.host_ptr() as *mut i32, b_toks)
+            };
+            for (dst, &src) in tok_slice.iter_mut().zip(flat_tokens.iter()) {
+                *dst = src as i32;
+            }
+            let mut ple_worker = PleJoinGuard(None);
+            if let Some(ptbl) = self.model.ple_table() {
+                let eos = cfg.eos_token_id;
+                let mut triples = Vec::with_capacity(b_toks);
+                for &prompt in slot_prompts {
+                    for (m, &u0) in prompt.iter().enumerate() {
+                        let prev1 = if m > 0 { prompt[m - 1] } else { eos };
+                        let u1 = if m == 0 || prev1 == eos { eos } else { prev1 };
+                        let prev2 = if m > 1 { prompt[m - 2] } else { eos };
+                        let u2 = if m < 2 || u1 == eos || prev2 == eos { eos } else { prev2 };
+                        triples.push((u0, u1, u2));
+                    }
+                }
+                if b_toks <= 4 {
+                    let ple_host = unsafe {
+                        std::slice::from_raw_parts_mut(pf.ple_e_uma.host_ptr() as *mut f32, b_toks * d)
+                    };
+                    let ple_f16_host = unsafe {
+                        std::slice::from_raw_parts_mut(pf.ple_e_f16_uma.host_ptr() as *mut u16, b_toks * d)
+                    };
+                    for (m, &(u0, u1, u2)) in triples.iter().enumerate() {
+                        let rng = m * d..(m + 1) * d;
+                        if ple_use_lt {
+                            ptbl.gather_token_f16_no_advise(u0, u1, u2, &mut ple_f16_host[rng])?;
+                        } else {
+                            ptbl.gather_token_pair_no_advise(
+                                u0,
+                                u1,
+                                u2,
+                                &mut ple_host[rng.clone()],
+                                &mut ple_f16_host[rng],
+                            )?;
+                        }
+                    }
+                } else {
+                    let model = self.model.clone();
+                    let f32_addr = pf.ple_e_uma.host_ptr() as usize;
+                    let f16_addr = pf.ple_e_f16_uma.host_ptr() as usize;
+                    ple_worker.0 = Some(std::thread::spawn(move || -> Result<(), String> {
+                        let ptbl_arc = model.ple_table().ok_or("missing ple_table")?;
+                        let ptbl = ptbl_arc.as_ref();
+                        let ple_host = unsafe { std::slice::from_raw_parts_mut(f32_addr as *mut f32, b_toks * d) };
+                        let ple_f16_host = unsafe { std::slice::from_raw_parts_mut(f16_addr as *mut u16, b_toks * d) };
+                        let n_threads = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(8)
+                            .min(32)
+                            .min(b_toks);
+                        let chunk_toks = b_toks.div_ceil(n_threads);
+                        std::thread::scope(|scope| -> Result<(), String> {
+                            let mut handles = Vec::with_capacity(n_threads);
+                            for ((tri_c, f32_c), f16_c) in triples
+                                .chunks(chunk_toks)
+                                .zip(ple_host.chunks_mut(chunk_toks * d))
+                                .zip(ple_f16_host.chunks_mut(chunk_toks * d))
+                            {
+                                handles.push(scope.spawn(move || -> Result<(), String> {
+                                    if ple_use_lt {
+                                        ptbl.gather_batch_f16_no_advise(tri_c, f16_c)?;
+                                    } else {
+                                        ptbl.gather_batch_pair_no_advise(tri_c, f32_c, f16_c)?;
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            for h in handles {
+                                h.join().map_err(|_| "PLE gather worker panicked".to_string())??;
+                            }
+                            Ok(())
+                        })
+                    }));
+                }
+            }
+
+            let mut emb_p = self.model.embed_tokens_bf16.ptr;
+            let mut t_p = pf.tokens_uma.dev_ptr();
+            let mut hp = pf.h_chunk.ptr;
+            let (mut di, mut si, mut wdi, mut bi) = (d as i32, s as i32, w_dim as i32, b_toks as i32);
+            let mut emb_args = [
+                &mut emb_p as *mut _ as *mut c_void,
+                &mut t_p as *mut _ as *mut c_void,
+                &mut hp as *mut _ as *mut c_void,
+                &mut di as *mut _ as *mut c_void,
+                &mut si as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "embed_tokens_m_f32",
+                ((d as u32).div_ceil(256), s as u32, b_toks as u32),
+                (256, 1, 1),
+                0,
+                stream,
+                &mut emb_args,
+            )?;
+
+            let dflash_taps = df_aux_ptr.and_then(|aux_ptr| {
+                self.dflash_model
+                    .as_ref()
+                    .map(|m| (m.tap_mode, &m.cfg.target_layer_ids, aux_ptr))
+            });
+            let mut hc_prepacked = false;
+            let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() {
+                0u64
+            } else {
+                pf.x_chunk.ptr
+            };
+            let prepack_next = b_toks > 64 && self.rt.api.has_hipblaslt();
+            let prepack_opt = if prepack_next {
+                Some((pf.hc_up_logits_f16.ptr, pf.hc_ss.ptr))
+            } else {
+                None
+            };
+            let min_hf16_layer = self.model.ple_weights.as_ref().map_or(1, |pw| pw.target_layer.max(1));
+            let fa2_t4_allowed = cfg.head_dim == 256 && std::env::var_os("BAREKRNL_FA2_T8").is_none();
+            let all_out_mult128 = self.model.layers.iter().skip(min_hf16_layer).all(|ly| match &ly.attn {
+                Qwen4AttnWeights::Gdn { out_proj, .. } => {
+                    out_proj.in_dim.is_multiple_of(128) && out_proj.out_dim.is_multiple_of(128)
+                }
+                Qwen4AttnWeights::Qsa { o_proj, .. } => {
+                    fa2_t4_allowed && o_proj.in_dim.is_multiple_of(128) && o_proj.out_dim.is_multiple_of(128)
+                }
+            });
+            let use_h_f16 = prepack_next && all_out_mult128 && std::env::var_os("BAREKRNL_HC_FP32").is_none();
+
+            for l in 0..n_layers {
+                let h_f16_active = use_h_f16 && l >= min_hf16_layer;
+                let layer = &self.model.layers[l];
+                if let Some(ref pw) = self.model.ple_weights
+                    && pw.target_layer == l
+                {
+                    if let Some(h) = ple_worker.0.take() {
+                        h.join().map_err(|_| "PLE gather worker panicked".to_string())??;
+                    }
+                    hc_prepacked = false;
+                    let (mut kp_out, mut vp_out) = (pf.ple_k.ptr, pf.ple_v.ptr);
+                    if ple_use_lt {
+                        self.rt.api.check(
+                            unsafe {
+                                (self.rt.api.hip_memcpy_async)(
+                                    pf.xh_a.ptr as *mut c_void,
+                                    pf.ple_e_f16_uma.dev_ptr() as *const c_void,
+                                    b_toks * d * 2,
+                                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                    stream,
+                                )
+                            },
+                            "memcpy_dtod(cohort_ple_e_f16)",
+                        )?;
+                        self.rt.hipblaslt_gemm_f16(
+                            pw.key_proj_f16.ptr, pf.xh_a.ptr, kp_out,
+                            b_toks as i32, w_dim as i32, d as i32, 1, 0, 0, 0, false, 1.0, 0.0, stream,
+                        )?;
+                        self.rt.hipblaslt_gemm_f16(
+                            pw.value_proj_f16.ptr, pf.xh_a.ptr, vp_out,
+                            b_toks as i32, d as i32, d as i32, 1, 0, 0, 0, false, 1.0, 0.0, stream,
+                        )?;
+                    } else {
+                        launch_f16_wmma_dense(&self.rt, pw.key_proj_f16.ptr, pf.ple_e_uma.dev_ptr(), kp_out, b_toks, w_dim, d, true, stream)?;
+                        launch_f16_wmma_dense(&self.rt, pw.value_proj_f16.ptr, pf.ple_e_uma.dev_ptr(), vp_out, b_toks, d, d, true, stream)?;
+                    }
+                    let (mut nk, mut nq, mut nc, mut um, mut nm, mut eps) = (
+                        pw.norm_key_f16.ptr,
+                        pw.norm_query_f16.ptr,
+                        pw.norm_conv_f16.ptr,
+                        pf.ple_u.ptr,
+                        pf.ple_n.ptr,
+                        cfg.rms_norm_eps,
+                    );
+                    let mut ps_args = [
+                        &mut kp_out as *mut _ as *mut c_void,
+                        &mut vp_out as *mut _ as *mut c_void,
+                        &mut hp as *mut _ as *mut c_void,
+                        &mut nk as *mut _ as *mut c_void,
+                        &mut nq as *mut _ as *mut c_void,
+                        &mut nc as *mut _ as *mut c_void,
+                        &mut um as *mut _ as *mut c_void,
+                        &mut nm as *mut _ as *mut c_void,
+                        &mut di as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void,
+                        &mut eps as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        if ple_use_lt { "ple_score_u_m_f16kv_f32" } else { "ple_score_u_m_f32" },
+                        (s as u32, b_toks as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut ps_args,
+                    )?;
+                    for si_slot in 0..n_slots {
+                        let off_i = slot_offsets[si_slot];
+                        let len_i = slot_lens[si_slot];
+                        let ple_hist_buf = match slots[si_slot].as_deref() {
+                            Some(sl) => &sl.ple_hist,
+                            None => &self.ple_hist,
+                        };
+                        let mut hp_s = pf.h_chunk.ptr + (off_i * w_dim * 4) as u64;
+                        let mut um_s = pf.ple_u.ptr + (off_i * w_dim * 4) as u64;
+                        let mut nm_s = pf.ple_n.ptr + (off_i * w_dim * 4) as u64;
+                        let mut ph_act = ple_hist_buf.ptr;
+                        let mut ph_tmp = pf.ple_hist_tmp.ptr;
+                        let mut cw = pw.conv1d_f16.ptr;
+                        let mut p0i = 0i32;
+                        let mut bi_s = len_i as i32;
+                        if len_i > 16 {
+                            let mut pc_args = [
+                                &mut hp_s as *mut _ as *mut c_void,
+                                &mut um_s as *mut _ as *mut c_void,
+                                &mut nm_s as *mut _ as *mut c_void,
+                                &mut ph_act as *mut _ as *mut c_void,
+                                &mut cw as *mut _ as *mut c_void,
+                                &mut wdi as *mut _ as *mut c_void,
+                                &mut p0i as *mut _ as *mut c_void,
+                                &mut bi_s as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "ple_conv_apply_prefill_f32",
+                                ((w_dim as u32).div_ceil(256), (len_i as u32).div_ceil(16), 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut pc_args,
+                            )?;
+                            let mut pka = [
+                                &mut ph_act as *mut _ as *mut c_void,
+                                &mut nm_s as *mut _ as *mut c_void,
+                                &mut wdi as *mut _ as *mut c_void,
+                                &mut p0i as *mut _ as *mut c_void,
+                                &mut bi_s as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "ple_hist_commit_k_f32",
+                                ((w_dim as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut pka,
+                            )?;
+                        } else {
+                            let mut pc_args = [
+                                &mut hp_s as *mut _ as *mut c_void,
+                                &mut um_s as *mut _ as *mut c_void,
+                                &mut nm_s as *mut _ as *mut c_void,
+                                &mut ph_act as *mut _ as *mut c_void,
+                                &mut ph_tmp as *mut _ as *mut c_void,
+                                &mut cw as *mut _ as *mut c_void,
+                                &mut wdi as *mut _ as *mut c_void,
+                                &mut p0i as *mut _ as *mut c_void,
+                                &mut bi_s as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "ple_conv_apply_m_f32",
+                                ((w_dim as u32).div_ceil(256), 1, 1),
+                                (256, 1, 1),
+                                0,
+                                stream,
+                                &mut pc_args,
+                            )?;
+                            self.rt.api.check(
+                                unsafe {
+                                    (self.rt.api.hip_memcpy_async)(
+                                        ple_hist_buf.ptr as *mut c_void,
+                                        pf.ple_hist_tmp.ptr as *const c_void,
+                                        ple_hist_buf.bytes,
+                                        HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                        stream,
+                                    )
+                                },
+                                "memcpy_dtod(cohort_ple_hist)",
+                            )?;
+                        }
+                    }
+                }
+
+                let x_chunk_layer = if dflash_taps.is_some_and(|(tm, tids, _)| tm.match_tap(tids, l, false).is_some()) {
+                    pf.x_chunk.ptr
+                } else {
+                    x_chunk_opt
+                };
+                run_hc_read_prefill(self, pf, &layer.attn_hc, x_chunk_layer, b_toks, hc_prepacked, stream)?;
+                if let Some((tm, tids, aux_ptr)) = dflash_taps
+                    && let Some(tap_idx) = tm.match_tap(tids, l, false)
+                {
+                    let (mut xp, mut ap, mut bi_i, mut d_i, mut kt_i, mut ti_i) = (
+                        pf.x_chunk.ptr,
+                        aux_ptr,
+                        b_toks as i32,
+                        d as i32,
+                        tids.len() as i32,
+                        tap_idx as i32,
+                    );
+                    let mut t_args = [
+                        &mut xp as *mut _ as *mut c_void,
+                        &mut ap as *mut _ as *mut c_void,
+                        &mut bi_i as *mut _ as *mut c_void,
+                        &mut d_i as *mut _ as *mut c_void,
+                        &mut kt_i as *mut _ as *mut c_void,
+                        &mut ti_i as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        "dflash_tap_copy_f32",
+                        (b_toks as u32, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        &mut t_args,
+                    )?;
+                }
+
+                match &layer.attn {
+                    Qwen4AttnWeights::Gdn {
+                        in_proj_qkv,
+                        in_proj_z,
+                        in_proj_ab_f16,
+                        conv1d_bf16,
+                        norm_bf16,
+                        a_log_bf16,
+                        dt_bias_bf16,
+                        out_proj,
+                    } => {
+                        let kh = cfg.linear_num_key_heads;
+                        let vh = cfg.linear_num_value_heads;
+                        let v_dim = vh * cfg.linear_value_head_dim;
+                        let qkv_dim = in_proj_qkv.out_dim;
+                        let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                        let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
+                        let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
+                        let use_wht_gdn = b_toks > 64
+                            && self.rt.api.has_hipblaslt()
+                            && in_proj_qkv.in_dim.is_multiple_of(128)
+                            && in_proj_qkv.out_dim.is_multiple_of(128)
+                            && in_proj_z.in_dim.is_multiple_of(128)
+                            && in_proj_z.out_dim.is_multiple_of(128);
+                        let mut aux_ab_launched = false;
+                        let use_iu4_gdn_proj = use_wht_gdn
+                            && b_toks > 64
+                            && prefill_iu4_layer_enabled(l, n_layers);
+                        if use_iu4_gdn_proj
+                            && !self.rt.aux_stream.is_null()
+                            && std::env::var_os("BAREKRNL_NO_AUX_OVERLAP").is_none()
+                        {
+                            let aux = self.rt.aux_stream;
+                            self.rt.record_event(pf.ev_gdn_fork[l].ev, stream)?;
+                            self.rt.stream_wait_event(aux, pf.ev_gdn_fork[l].ev)?;
+                            self.rt.hipblaslt_gemm_f16(
+                                in_proj_ab_f16.ptr, pf.x_chunk_f16.ptr, pf.ab_chunk.ptr,
+                                b_toks as i32, (2 * vh) as i32, d as i32,
+                                1, 0, 0, 0, true, 1.0, 0.0, aux,
+                            )?;
+                            self.rt.record_event(pf.ev_gdn_done[l].ev, aux)?;
+                            aux_ab_launched = true;
+                        }
+                        let (gdn_qkv_is_f16, gdn_z_is_f16, fuse_z_wht) = if use_iu4_gdn_proj {
+                            let (xq0, sx0, _) = iu4_x_slot_ptrs(pf.xh_a.ptr, d, b_toks);
+                            let (xq1, sx1, _) = iu4_x_slot_ptrs(pf.xh_b.ptr, d, b_toks);
+                            launch_hadamard2_iu4(
+                                &self.rt,
+                                pf.x_chunk_f16.ptr,
+                                in_proj_qkv.suh.as_ref().map_or(0, |b| b.ptr),
+                                in_proj_z.suh.as_ref().map_or(0, |b| b.ptr),
+                                xq0, sx0, xq1, sx1, d, b_toks, stream,
+                            )?;
+                            run_dense_exl3_iu4(
+                                &self.rt, in_proj_qkv, pf.x_chunk_f16.ptr, pf.qkv_raw.ptr,
+                                pf.w_f16_tmp.ptr, pf.y_raw_f16.ptr, b_toks, true, Some((xq0, sx0)), None, stream,
+                            )?;
+                            run_dense_exl3_iu4(
+                                &self.rt, in_proj_z, pf.x_chunk_f16.ptr, pf.z_chunk.ptr,
+                                pf.w_f16_tmp.ptr, pf.y_raw_f16.ptr, b_toks, true, Some((xq1, sx1)), None, stream,
+                            )?;
+                            (true, true, false)
+                        } else if use_wht_gdn {
+                            launch_exl3_dequant_wht_dense(&self.rt, in_proj_qkv, pf.w_f16_tmp.ptr, 0, stream)?;
+                            self.rt.hipblaslt_gemm_f16(
+                                pf.w_f16_tmp.ptr, pf.x_chunk_f16.ptr, pf.qkv_raw.ptr,
+                                bi, in_proj_qkv.out_dim as i32, in_proj_qkv.in_dim as i32,
+                                1, 0, 0, 0, false, 1.0, 0.0, stream,
+                            )?;
+                            launch_exl3_dequant_wht_dense(&self.rt, in_proj_z, pf.w_f16_tmp.ptr, 0, stream)?;
+                            self.rt.hipblaslt_gemm_f16(
+                                pf.w_f16_tmp.ptr, pf.x_chunk_f16.ptr, pf.z_chunk.ptr,
+                                bi, in_proj_z.out_dim as i32, in_proj_z.in_dim as i32,
+                                1, 0, 0, 0, false, 1.0, 0.0, stream,
+                            )?;
+                            (true, true, false)
+                        } else {
+                            if b_toks > 16 {
+                                let mut pack_mask = 0i32;
+                                if use_dense_192(&self.rt, in_proj_qkv, b_toks) { pack_mask |= 1; }
+                                if use_dense_192(&self.rt, in_proj_z, b_toks) { pack_mask |= 2; }
+                                launch_hadamard2_f16_prefill(
+                                    &self.rt, pf.x_chunk_f16.ptr,
+                                    in_proj_qkv.suh.as_ref().map_or(0, |b| b.ptr),
+                                    in_proj_z.suh.as_ref().map_or(0, |b| b.ptr),
+                                    pf.xh_a.ptr, pf.xh_b.ptr, d, b_toks, pack_mask, stream,
+                                )?;
+                            } else {
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, in_proj_qkv.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_a.ptr, d, b_toks, stream)?;
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, in_proj_z.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_b.ptr, d, b_toks, stream)?;
+                            }
+                            let qkv_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_qkv, w_tmp, y_tmp, b_toks);
+                            let z_f16 = b_toks > 64 && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
+                            let fz = b_toks > 64 && z_f16;
+                            launch_exl3_wmma_dense(&self.rt, in_proj_qkv, pf.xh_a.ptr, pf.qkv_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qkv_f16, stream)?;
+                            if fz {
+                                let (mut zp_tr, mut wf16, mut z_id, mut z_od, mut zk2, mut zcb, mut zmod, mut zsk) = (
+                                    in_proj_z.trellis.ptr, pf.w_f16_tmp.ptr, in_proj_z.in_dim as i32,
+                                    in_proj_z.out_dim as i32, in_proj_z.k2 as i32, in_proj_z.cb_id,
+                                    weight_mode(in_proj_z), in_proj_z.split_k as i32,
+                                );
+                                let mut dq_z = [
+                                    &mut zp_tr as *mut _ as *mut c_void, &mut wf16 as *mut _ as *mut c_void,
+                                    &mut z_id as *mut _ as *mut c_void, &mut z_od as *mut _ as *mut c_void,
+                                    &mut zk2 as *mut _ as *mut c_void, &mut zcb as *mut _ as *mut c_void,
+                                    &mut zmod as *mut _ as *mut c_void, &mut zsk as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "exl3_dequant_f16_k",
+                                    ((in_proj_z.out_dim / 128) as u32, in_proj_z.in_dim.div_ceil(64) as u32, 1),
+                                    (256, 1, 1), 0, stream, &mut dq_z,
+                                )?;
+                                self.rt.hipblaslt_gemm_f16(
+                                    wf16, pf.xh_b.ptr, pf.z_chunk.ptr, bi, z_od, z_id,
+                                    1, 0, 0, 0, false, 1.0, 0.0, stream,
+                                )?;
+                            } else {
+                                launch_exl3_wmma_dense(&self.rt, in_proj_z, pf.xh_b.ptr, pf.z_chunk.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, z_f16, stream)?;
+                            }
+                            (qkv_f16, z_f16, fz)
+                        };
+                        if aux_ab_launched {
+                            self.rt.stream_wait_event(stream, pf.ev_gdn_done[l].ev)?;
+                        } else if b_toks > 16 && self.rt.api.has_hipblaslt() {
+                            self.rt.hipblaslt_gemm_f16(
+                                in_proj_ab_f16.ptr, pf.x_chunk_f16.ptr, pf.ab_chunk.ptr,
+                                b_toks as i32, (2 * vh) as i32, d as i32,
+                                1, 0, 0, 0, true, 1.0, 0.0, stream,
+                            )?;
+                        } else {
+                            launch_f16_wmma_dense(&self.rt, in_proj_ab_f16.ptr, pf.x_chunk.ptr, pf.ab_chunk.ptr, b_toks, 2 * vh, d, true, stream)?;
+                        }
+
+                        let allow_gdn_f16io = (b_toks > 64 || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
+                            && self.rt.api.has_hipblaslt()
+                            && std::env::var_os("BAREKRNL_NO_GDN_F16IO").is_none()
+                            && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
+                        let use_scan_vt = (b_toks > 64 || allow_gdn_f16io)
+                            && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
+                        let gdn_mode = self.adaptive.gdn_mode();
+                        let use_gdn_f32_state = gdn_mode == GdnStateMode::F32;
+                        let use_gdn_f16io = allow_gdn_f16io && use_scan_vt;
+                        let absorb_out_wht = (b_toks > 64 || use_gdn_f16io)
+                            && self.rt.api.has_hipblaslt()
+                            && out_proj.in_dim.is_multiple_of(128)
+                            && out_proj.out_dim.is_multiple_of(128);
+                        let gdn_norm_wht_f16 = absorb_out_wht && (b_toks > 64 || use_gdn_f16io);
+
+                        let raw_elem = if gdn_qkv_is_f16 { 2usize } else { 4usize };
+                        let out_elem = if use_gdn_f16io { 2usize } else { 4usize };
+                        let z_elem = if gdn_z_is_f16 { 2usize } else { 4usize };
+
+                        for si_slot in 0..n_slots {
+                            let off_i = slot_offsets[si_slot];
+                            let len_i = slot_lens[si_slot];
+                            let ast = match slots[si_slot].as_deref() {
+                                Some(sl) => &sl.attn_states[l],
+                                None => &self.attn_states[l],
+                            };
+                            let AttnState::Gdn(st) = ast else {
+                                return Err("cohort batch prefill GDN state mismatch".into());
+                            };
+                            let mut bi_s = len_i as i32;
+                            let hist_out = if len_i > 128 { pf.conv_hist_tmp.ptr } else { st.conv_hist.ptr };
+                            let (mut rq, mut cq, mut chi, mut cho, mut cw, mut cdim, mut p0i, mut qkv_f16_i, mut vt_conv_p, mut qkdim_i, mut vh_conv_i) = (
+                                pf.qkv_raw.ptr + (off_i * qkv_dim * raw_elem) as u64,
+                                pf.qkv_conv.ptr + (off_i * qkv_dim * out_elem) as u64,
+                                st.conv_hist.ptr,
+                                hist_out,
+                                conv1d_bf16.ptr,
+                                qkv_dim as i32,
+                                0i32,
+                                (if gdn_qkv_is_f16 { 1i32 } else { 0i32 }) | (if use_gdn_f16io { 2i32 } else { 0i32 }),
+                                if use_scan_vt { pf.moe_xh_g.ptr } else { 0u64 },
+                                (kh * 128) as i32,
+                                vh as i32,
+                            );
+                            let (mut ck_zero, mut ck_len_zero) = (0u64, 0i32);
+                            let mut c_args = [
+                                &mut rq as *mut _ as *mut c_void, &mut cq as *mut _ as *mut c_void,
+                                &mut chi as *mut _ as *mut c_void, &mut cho as *mut _ as *mut c_void,
+                                &mut cw as *mut _ as *mut c_void, &mut cdim as *mut _ as *mut c_void,
+                                &mut p0i as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                &mut qkv_f16_i as *mut _ as *mut c_void, &mut vt_conv_p as *mut _ as *mut c_void,
+                                &mut qkdim_i as *mut _ as *mut c_void, &mut vh_conv_i as *mut _ as *mut c_void,
+                                &mut ck_zero as *mut _ as *mut c_void, &mut ck_len_zero as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "gdn_conv_silu_chunk_f32",
+                                ((qkv_dim as u32).div_ceil(1024), len_i.div_ceil(128) as u32, 1),
+                                (256, 1, 1), 0, stream, &mut c_args,
+                            )?;
+                            if len_i > 128 {
+                                self.rt.api.check(
+                                    unsafe {
+                                        (self.rt.api.hip_memcpy_async)(
+                                            st.conv_hist.ptr as *mut c_void,
+                                            pf.conv_hist_tmp.ptr as *const c_void,
+                                            st.conv_hist.bytes,
+                                            HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                            stream,
+                                        )
+                                    },
+                                    "memcpy_dtod(cohort_conv_hist)",
+                                )?;
+                            }
+
+                            let (mut abp, mut al, mut dtb, mut gq, mut gk, mut gg, mut gb) = (
+                                pf.ab_chunk.ptr + (off_i * 2 * vh * 4) as u64,
+                                a_log_bf16.ptr, dt_bias_bf16.ptr,
+                                pf.gdn_q.ptr, pf.gdn_k.ptr, pf.gdn_g.ptr, pf.gdn_beta.ptr,
+                            );
+                            let (mut khi, mut vhi, mut ab_sk, mut eps) = (kh as i32, vh as i32, 1i32, cfg.rms_norm_eps);
+                            let (mut zp, mut nw, mut stp) = (
+                                pf.z_chunk.ptr + (off_i * v_dim * z_elem) as u64,
+                                norm_bf16.ptr, st.state.ptr,
+                            );
+                            let mut aout = if use_scan_vt {
+                                pf.attn_out.ptr
+                            } else {
+                                pf.attn_out.ptr + (off_i * v_dim * 4) as u64
+                            };
+                            let use_gdn_f32qk = use_gdn_f16io
+                                && use_gdn_f32_state
+                                && std::env::var_os("BAREKRNL_GDN_F32QK").is_some();
+                            let mut v_t_zero = 0u64;
+                            let mut pa = [
+                                &mut cq as *mut _ as *mut c_void, &mut abp as *mut _ as *mut c_void,
+                                &mut al as *mut _ as *mut c_void, &mut dtb as *mut _ as *mut c_void,
+                                &mut gq as *mut _ as *mut c_void, &mut gk as *mut _ as *mut c_void,
+                                &mut gg as *mut _ as *mut c_void, &mut gb as *mut _ as *mut c_void,
+                                &mut khi as *mut _ as *mut c_void, &mut vhi as *mut _ as *mut c_void,
+                                &mut ab_sk as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                &mut eps as *mut _ as *mut c_void, &mut v_t_zero as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                if use_gdn_f32qk {
+                                    "gdn_prep_qk_ab_f16in_f32qk_f32"
+                                } else if use_gdn_f16io {
+                                    "gdn_prep_qk_ab_f16_f32"
+                                } else {
+                                    "gdn_prep_qk_ab_f32"
+                                },
+                                ((kh + 1) as u32, len_i.div_ceil(4) as u32, 1),
+                                (256, 1, 1), 0, stream, &mut pa,
+                            )?;
+
+                            let (mut v_t_scan, mut out_hb_i) = if use_scan_vt {
+                                (pf.moe_xh_g.ptr, 1i32)
+                            } else {
+                                (0u64, 0i32)
+                            };
+                            let (scan_k, scan_gx, scan_bx) = if use_gdn_f32qk {
+                                ("gdn_scan_prefill_f32qk_f16vo_k", (vh * 4) as u32, 128u32)
+                            } else if use_gdn_f16io && gdn_mode == GdnStateMode::Bf16 {
+                                ("gdn_scan_prefill_f16io_bf16state_f32", (vh * 4) as u32, 128u32)
+                            } else if use_gdn_f16io && gdn_mode == GdnStateMode::F16 {
+                                ("gdn_scan_prefill_f16io_f16state_f32", (vh * 4) as u32, 128u32)
+                            } else if use_gdn_f16io {
+                                ("gdn_scan_prefill_f16io_f32", (vh * 4) as u32, 128u32)
+                            } else if gdn_mode == GdnStateMode::Bf16 {
+                                ("gdn_scan_prefill_bf16state_f32", (vh * 4) as u32, 128u32)
+                            } else if gdn_mode == GdnStateMode::F16 {
+                                ("gdn_scan_prefill_f16state_f32", (vh * 4) as u32, 128u32)
+                            } else {
+                                ("gdn_scan_prefill_f32", (vh * 4) as u32, 128u32)
+                            };
+                            if use_gdn_f16io || use_gdn_f32qk {
+                                let mut sa14 = [
+                                    &mut cq as *mut _ as *mut c_void, &mut gq as *mut _ as *mut c_void,
+                                    &mut gk as *mut _ as *mut c_void, &mut gg as *mut _ as *mut c_void,
+                                    &mut gb as *mut _ as *mut c_void, &mut stp as *mut _ as *mut c_void,
+                                    &mut aout as *mut _ as *mut c_void, &mut khi as *mut _ as *mut c_void,
+                                    &mut vhi as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut v_t_scan as *mut _ as *mut c_void, &mut out_hb_i as *mut _ as *mut c_void,
+                                    &mut ck_zero as *mut _ as *mut c_void, &mut ck_len_zero as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(scan_k, (scan_gx, 1, 1), (scan_bx, 1, 1), 0, stream, &mut sa14)?;
+                            } else {
+                                let mut sa = [
+                                    &mut cq as *mut _ as *mut c_void, &mut gq as *mut _ as *mut c_void,
+                                    &mut gk as *mut _ as *mut c_void, &mut gg as *mut _ as *mut c_void,
+                                    &mut gb as *mut _ as *mut c_void, &mut stp as *mut _ as *mut c_void,
+                                    &mut aout as *mut _ as *mut c_void, &mut khi as *mut _ as *mut c_void,
+                                    &mut vhi as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut v_t_scan as *mut _ as *mut c_void, &mut out_hb_i as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(scan_k, (scan_gx, 1, 1), (scan_bx, 1, 1), 0, stream, &mut sa)?;
+                            }
+
+                            if gdn_norm_wht_f16 {
+                                let (mut suhp, mut xhp, mut pk_i, mut z_f16_i, mut out_hb_n, mut z_svh_opt) = (
+                                    out_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    pf.xh_out.ptr + (off_i * v_dim * 2) as u64,
+                                    0i32,
+                                    if gdn_z_is_f16 { 1i32 } else { 0i32 },
+                                    (if use_scan_vt { 1i32 } else { 0i32 })
+                                        | (if use_gdn_f16io { 2i32 } else { 0i32 })
+                                        | (if absorb_out_wht { 4i32 } else { 0i32 }),
+                                    if fuse_z_wht { in_proj_z.svh.as_ref().map_or(0u64, |b| b.ptr) } else { 0u64 },
+                                );
+                                let mut nwa = [
+                                    &mut aout as *mut _ as *mut c_void, &mut zp as *mut _ as *mut c_void,
+                                    &mut nw as *mut _ as *mut c_void, &mut suhp as *mut _ as *mut c_void,
+                                    &mut xhp as *mut _ as *mut c_void, &mut vhi as *mut _ as *mut c_void,
+                                    &mut bi_s as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+                                    &mut pk_i as *mut _ as *mut c_void, &mut z_f16_i as *mut _ as *mut c_void,
+                                    &mut out_hb_n as *mut _ as *mut c_void, &mut z_svh_opt as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "gdn_rmsnorm_silu_wht_f16_k",
+                                    (vh as u32, len_i.div_ceil(8) as u32, 1),
+                                    (256, 1, 1), 0, stream, &mut nwa,
+                                )?;
+                            } else {
+                                let mut nsa = [
+                                    &mut aout as *mut _ as *mut c_void, &mut zp as *mut _ as *mut c_void,
+                                    &mut nw as *mut _ as *mut c_void, &mut vhi as *mut _ as *mut c_void,
+                                    &mut bi_s as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "gdn_rmsnorm_silu_chunk_f32",
+                                    (vh as u32, len_i.div_ceil(8) as u32, 1),
+                                    (256, 1, 1), 0, stream, &mut nsa,
+                                )?;
+                            }
+                        }
+
+                        if !gdn_norm_wht_f16 {
+                            launch_hadamard_prefill(
+                                &self.rt,
+                                pf.attn_out.ptr,
+                                0,
+                                out_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                pf.xh_out.ptr,
+                                v_dim,
+                                b_toks,
+                                stream,
+                            )?;
+                        }
+                        if absorb_out_wht {
+                            let fuse_iu4_hc = h_f16_active
+                                && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
+                                && pf.y_raw_f16.bytes >= b_toks * s * (out_proj.out_dim / 128) * 4;
+                            let mut hc_done_in_gemm = false;
+                            if (b_toks > 64 || (l >= 4 && l + 2 < n_layers))
+                                && prefill_iu4_layer_enabled(l, n_layers)
+                                && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
+                            {
+                                let hc_opt = if fuse_iu4_hc {
+                                    hc_done_in_gemm = true;
+                                    Some(Iu4HcInject {
+                                        hc_h: 0,
+                                        hc_inj: pf.hc_inj.ptr,
+                                        hc_hi_f16: pf.hc_up_logits_f16.ptr,
+                                        hc_ss: if prepack_next { pf.y_raw_f16.ptr } else { 0 },
+                                        hc_streams: s,
+                                    })
+                                } else {
+                                    None
+                                };
+                                run_dense_exl3_iu4(
+                                    &self.rt, out_proj, pf.xh_out.ptr, pf.y_raw_f16.ptr,
+                                    pf.w_f16_tmp.ptr, pf.moe_gate_tmp.ptr, b_toks, true, None, hc_opt, stream,
+                                )?;
+                            } else {
+                                launch_exl3_dequant_wht_dense(&self.rt, out_proj, pf.w_f16_tmp.ptr, 0, stream)?;
+                                self.rt.hipblaslt_gemm_f16(
+                                    pf.w_f16_tmp.ptr, pf.xh_out.ptr, pf.y_raw_f16.ptr,
+                                    bi, out_proj.out_dim as i32, out_proj.in_dim as i32,
+                                    1, 0, 0, 0, false, 1.0, 0.0, stream,
+                                )?;
+                            }
+                            if hc_done_in_gemm {
+                                if prepack_next {
+                                    let (mut partp, mut hcssp, mut hcs, mut nblks) = (
+                                        pf.y_raw_f16.ptr, pf.hc_ss.ptr, s as i32, (out_proj.out_dim / 128) as i32,
+                                    );
+                                    let mut rargs = [
+                                        &mut partp as *mut _ as *mut c_void, &mut hcssp as *mut _ as *mut c_void,
+                                        &mut bi as *mut _ as *mut c_void, &mut hcs as *mut _ as *mut c_void,
+                                        &mut nblks as *mut _ as *mut c_void,
+                                    ];
+                                    self.rt.launch_kernel(
+                                        "hc_ss_reduce_nblks_k",
+                                        (((b_toks * s) as u32).div_ceil(256), 1, 1),
+                                        (256, 1, 1), 0, stream, &mut rargs,
+                                    )?;
+                                }
+                            } else {
+                                let (mut yptr, mut hchp, mut hcip, mut odi, mut hcs) = (
+                                    pf.y_raw_f16.ptr, pf.h_chunk.ptr, pf.hc_inj.ptr, out_proj.out_dim as i32, s as i32,
+                                );
+                                let (mut hchip, mut hcssp, mut h_f16_i) = (
+                                    if h_f16_active || prepack_next { pf.hc_up_logits_f16.ptr } else { 0u64 },
+                                    if prepack_next { pf.hc_ss.ptr } else { 0u64 },
+                                    if h_f16_active { 1i32 } else { 0i32 },
+                                );
+                                let mut hca = [
+                                    &mut yptr as *mut _ as *mut c_void, &mut hchp as *mut _ as *mut c_void,
+                                    &mut hcip as *mut _ as *mut c_void, &mut bi as *mut _ as *mut c_void,
+                                    &mut odi as *mut _ as *mut c_void, &mut hcs as *mut _ as *mut c_void,
+                                    &mut hchip as *mut _ as *mut c_void, &mut hcssp as *mut _ as *mut c_void,
+                                    &mut h_f16_i as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "hc_inject_f16_tok_k", (b_toks as u32, 1, 1), (256, 1, 1), 0, stream, &mut hca,
+                                )?;
+                            }
+                        } else {
+                            launch_exl3_wmma_dense(
+                                &self.rt, out_proj, pf.xh_out.ptr, 0, pf.h_chunk.ptr, pf.hc_inj.ptr,
+                                prepack_opt, Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
+                                Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)), b_toks, s, false, stream,
+                            )?;
+                        }
+                    }
+                    Qwen4AttnWeights::Qsa {
+                        q_proj,
+                        k_proj,
+                        v_proj,
+                        o_proj,
+                        q_norm_bf16,
+                        k_norm_bf16,
+                        indexer_qk_proj,
+                        indexer_q_norm_bf16,
+                        indexer_k_norm_bf16,
+                    } => {
+                        let n_q = cfg.num_attention_heads;
+                        let n_kv = cfg.num_key_value_heads;
+                        let q_hd = cfg.head_dim;
+                        let idx_h = cfg.indexer_n_heads;
+                        let idx_hd = cfg.indexer_head_dim;
+                        let cr = cfg.indexer_compress_ratio.max(1);
+                        let q_out_dim = n_q * q_hd;
+                        let kv_out_dim = n_kv * q_hd;
+                        let idx_qk_dim = (idx_h + cfg.indexer_kv_heads) * idx_hd;
+                        let rot_dim = ((q_hd as f32) * cfg.partial_rotary_factor).round() as i32;
+                        let rope_theta = cfg.rope_parameters.rope_theta;
+
+                        let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
+                        let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
+                        let use_t8_qreg_fa2 = b_toks >= 64
+                            && q_hd == 256
+                            && self.rt.api.has_hipblaslt()
+                            && std::env::var_os("BAREKRNL_FA2_T8").is_some()
+                            && std::env::var_os("BAREKRNL_FA2_T4").is_none();
+                        let use_t16_fa2 = b_toks >= 64
+                            && q_hd == 256
+                            && self.rt.api.has_hipblaslt()
+                            && !use_t8_qreg_fa2
+                            && std::env::var_os("BAREKRNL_FA2_T4").is_none();
+                        let use_qlds_fa2 = b_toks >= 64
+                            && q_hd == 256
+                            && self.rt.api.has_hipblaslt()
+                            && !use_t8_qreg_fa2
+                            && !use_t16_fa2;
+                        let use_fast_fa2 = use_t8_qreg_fa2 || use_t16_fa2 || use_qlds_fa2;
+                        let absorb_o_wht = use_fast_fa2
+                            && o_proj.in_dim.is_multiple_of(128)
+                            && o_proj.out_dim.is_multiple_of(128);
+                        let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                        let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
+                            && self.rt.api.has_hipblaslt()
+                            && q_proj.in_dim.is_multiple_of(128) && q_proj.out_dim.is_multiple_of(128)
+                            && k_proj.in_dim.is_multiple_of(128) && k_proj.out_dim.is_multiple_of(128)
+                            && v_proj.in_dim.is_multiple_of(128) && v_proj.out_dim.is_multiple_of(128)
+                            && indexer_qk_proj.in_dim.is_multiple_of(128) && indexer_qk_proj.out_dim.is_multiple_of(128);
+                        let qsa_q_is_f16 = if use_wht_qsa && prefill_iu4_layer_enabled(l, n_layers) {
+                            let max_kv_w_bytes = k_proj.out_dim.max(v_proj.out_dim).max(indexer_qk_proj.out_dim) * d * 2;
+                            let use_aux_qsa_kv = !self.rt.aux_stream.is_null()
+                                && std::env::var_os("BAREKRNL_NO_AUX_OVERLAP").is_none()
+                                && max_kv_w_bytes <= pf.shared_w_tmp.bytes;
+                            if use_aux_qsa_kv {
+                                let aux = self.rt.aux_stream;
+                                self.rt.record_event(pf.ev_gdn_fork[l].ev, stream)?;
+                                self.rt.stream_wait_event(aux, pf.ev_gdn_fork[l].ev)?;
+                                for (w, dst_ptr) in [
+                                    (k_proj, pf.k_raw.ptr),
+                                    (v_proj, pf.v_raw.ptr),
+                                    (indexer_qk_proj, pf.idx_qk.ptr),
+                                ] {
+                                    launch_exl3_dequant_wht_dense(&self.rt, w, pf.shared_w_tmp.ptr, 0, aux)?;
+                                    self.rt.hipblaslt_gemm_f16(
+                                        pf.shared_w_tmp.ptr, pf.x_chunk_f16.ptr, dst_ptr,
+                                        bi, w.out_dim as i32, w.in_dim as i32,
+                                        1, 0, 0, 0, false, 1.0, 0.0, aux,
+                                    )?;
+                                }
+                                self.rt.record_event(pf.ev_gdn_done[l].ev, aux)?;
+                                run_dense_exl3_iu4(
+                                    &self.rt, q_proj, pf.x_chunk_f16.ptr, pf.q_proj.ptr,
+                                    pf.w_f16_tmp.ptr, pf.xh_a.ptr, b_toks, true, None, None, stream,
+                                )?;
+                                self.rt.stream_wait_event(stream, pf.ev_gdn_done[l].ev)?;
+                            } else {
+                                run_dense_exl3_iu4(
+                                    &self.rt, q_proj, pf.x_chunk_f16.ptr, pf.q_proj.ptr,
+                                    pf.w_f16_tmp.ptr, pf.xh_a.ptr, b_toks, true, None, None, stream,
+                                )?;
+                                for (w, dst_ptr) in [
+                                    (k_proj, pf.k_raw.ptr),
+                                    (v_proj, pf.v_raw.ptr),
+                                    (indexer_qk_proj, pf.idx_qk.ptr),
+                                ] {
+                                    launch_exl3_dequant_wht_dense(&self.rt, w, pf.w_f16_tmp.ptr, 0, stream)?;
+                                    self.rt.hipblaslt_gemm_f16(
+                                        pf.w_f16_tmp.ptr, pf.x_chunk_f16.ptr, dst_ptr,
+                                        bi, w.out_dim as i32, w.in_dim as i32,
+                                        1, 0, 0, 0, false, 1.0, 0.0, stream,
+                                    )?;
+                                }
+                            }
+                            true
+                        } else if use_wht_qsa {
+                            for (w, dst_ptr) in [
+                                (q_proj, pf.q_proj.ptr),
+                                (k_proj, pf.k_raw.ptr),
+                                (v_proj, pf.v_raw.ptr),
+                                (indexer_qk_proj, pf.idx_qk.ptr),
+                            ] {
+                                launch_exl3_dequant_wht_dense(&self.rt, w, pf.w_f16_tmp.ptr, 0, stream)?;
+                                self.rt.hipblaslt_gemm_f16(
+                                    pf.w_f16_tmp.ptr, pf.x_chunk_f16.ptr, dst_ptr,
+                                    bi, w.out_dim as i32, w.in_dim as i32,
+                                    1, 0, 0, 0, false, 1.0, 0.0, stream,
+                                )?;
+                            }
+                            true
+                        } else {
+                            if b_toks > 16 {
+                                let mut pack_mask = 0i32;
+                                if use_dense_192(&self.rt, q_proj, b_toks) { pack_mask |= 1; }
+                                if use_dense_192(&self.rt, k_proj, b_toks) { pack_mask |= 2; }
+                                if use_dense_192(&self.rt, v_proj, b_toks) { pack_mask |= 4; }
+                                if use_dense_192(&self.rt, indexer_qk_proj, b_toks) { pack_mask |= 8; }
+                                launch_hadamard4_f16_prefill(
+                                    &self.rt, pf.x_chunk_f16.ptr,
+                                    q_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    k_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    v_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    indexer_qk_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    pf.xh_a.ptr, pf.xh_b.ptr, pf.xh_c.ptr, pf.xh_d.ptr,
+                                    d, b_toks, pack_mask, stream,
+                                )?;
+                            } else {
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, q_proj.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_a.ptr, d, b_toks, stream)?;
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, k_proj.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_b.ptr, d, b_toks, stream)?;
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, v_proj.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_c.ptr, d, b_toks, stream)?;
+                                launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, indexer_qk_proj.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_d.ptr, d, b_toks, stream)?;
+                            }
+                            let qf16 = uses_hipblaslt_epilogue(&self.rt, q_proj, w_tmp, y_tmp, b_toks);
+                            launch_exl3_wmma_dense(&self.rt, q_proj, pf.xh_a.ptr, pf.q_proj.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qf16, stream)?;
+                            launch_exl3_wmma_dense(&self.rt, k_proj, pf.xh_b.ptr, pf.k_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, false, stream)?;
+                            launch_exl3_wmma_dense(&self.rt, v_proj, pf.xh_c.ptr, pf.v_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, false, stream)?;
+                            launch_exl3_wmma_dense(&self.rt, indexer_qk_proj, pf.xh_d.ptr, pf.idx_qk.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, false, stream)?;
+                            qf16
+                        };
+
+                        let q_in_elem = if qsa_q_is_f16 { 2usize } else { 4usize };
+                        let kv_in_elem = if use_wht_qsa { 2usize } else { 4usize };
+                        let g_elem = if use_fast_fa2 { 2usize } else { 4usize };
+                        let fa2_out_elem = if absorb_o_wht { 2usize } else { 4usize };
+                        let prep_gx = (n_q + n_kv + idx_h + 1) as u32;
+                        let fa2_gx = (n_kv * (n_q / n_kv).div_ceil(12)) as u32;
+                        let mut qis_f16 = (if qsa_q_is_f16 { 1i32 } else { 0i32 })
+                            | (if use_wht_qsa { 2i32 } else { 0i32 })
+                            | (if use_fast_fa2 { 4i32 } else { 0i32 })
+                            | (if self.qsa_kv_f16 { 8i32 } else { 0i32 });
+                        let (mut qnp, mut knp, mut iqnp) = (q_norm_bf16.ptr, k_norm_bf16.ptr, indexer_q_norm_bf16.ptr);
+                        let (mut nqi, mut nkvi, mut hdi, mut ihi, mut ihdi, mut rdi, mut rth, mut p0i, mut eps) = (
+                            n_q as i32, n_kv as i32, q_hd as i32, idx_h as i32, idx_hd as i32,
+                            rot_dim, rope_theta, 0i32, cfg.rms_norm_eps,
+                        );
+                        let top_k_blocks = (cfg.indexer_budget / cr).max(1);
+                        let (mut iknp, mut b0i, mut cri, mut tkbi) = (
+                            indexer_k_norm_bf16.ptr, 0i32, cr as i32, top_k_blocks as i32,
+                        );
+
+                        for si_slot in 0..n_slots {
+                            let off_i = slot_offsets[si_slot];
+                            let len_i = slot_lens[si_slot];
+                            let ast = match slots[si_slot].as_deref() {
+                                Some(sl) => &sl.attn_states[l],
+                                None => &self.attn_states[l],
+                            };
+                            let AttnState::Qsa(qst) = ast else {
+                                return Err("cohort batch prefill QSA state mismatch".into());
+                            };
+                            let mut bi_s = len_i as i32;
+                            let mut qpp = pf.q_proj.ptr + (off_i * n_q * 2 * q_hd * q_in_elem) as u64;
+                            let mut krp = pf.k_raw.ptr + (off_i * kv_out_dim * kv_in_elem) as u64;
+                            let mut vrp = pf.v_raw.ptr + (off_i * kv_out_dim * kv_in_elem) as u64;
+                            let mut iqkp = pf.idx_qk.ptr + (off_i * idx_qk_dim * kv_in_elem) as u64;
+                            let mut qop = pf.q_split.ptr + (off_i * q_out_dim * 4) as u64;
+                            let mut gop = pf.q_gate.ptr + (off_i * q_out_dim * g_elem) as u64;
+                            let mut iqop = pf.idx_q.ptr + (off_i * idx_h * idx_hd * 4) as u64;
+                            let (mut kcp, mut vcp, mut ikrp) = (qst.k_cache.ptr, qst.v_cache.ptr, qst.idx_k_raw.ptr);
+                            let (mut q16p_prep, mut k16p_prep, mut v16p_prep) = (
+                                if b_toks > 64 { pf.moe_xh_g.ptr + (off_i * q_out_dim * 2) as u64 } else { 0u64 },
+                                if !self.qsa_kv_f16 && b_toks > 64 { pf.k_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
+                                if !self.qsa_kv_f16 && b_toks > 64 { pf.v_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
+                            );
+                            let mut p_args = [
+                                &mut qpp as *mut _ as *mut c_void, &mut krp as *mut _ as *mut c_void,
+                                &mut vrp as *mut _ as *mut c_void, &mut iqkp as *mut _ as *mut c_void,
+                                &mut qnp as *mut _ as *mut c_void, &mut knp as *mut _ as *mut c_void,
+                                &mut iqnp as *mut _ as *mut c_void, &mut qop as *mut _ as *mut c_void,
+                                &mut gop as *mut _ as *mut c_void, &mut iqop as *mut _ as *mut c_void,
+                                &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                                &mut ikrp as *mut _ as *mut c_void,
+                                &mut nqi as *mut _ as *mut c_void, &mut nkvi as *mut _ as *mut c_void,
+                                &mut hdi as *mut _ as *mut c_void, &mut ihi as *mut _ as *mut c_void,
+                                &mut ihdi as *mut _ as *mut c_void, &mut rdi as *mut _ as *mut c_void,
+                                &mut rth as *mut _ as *mut c_void, &mut p0i as *mut _ as *mut c_void,
+                                &mut bi_s as *mut _ as *mut c_void, &mut eps as *mut _ as *mut c_void,
+                                &mut qis_f16 as *mut _ as *mut c_void, &mut q16p_prep as *mut _ as *mut c_void,
+                                &mut k16p_prep as *mut _ as *mut c_void, &mut v16p_prep as *mut _ as *mut c_void,
+                            ];
+                            self.rt.launch_kernel(
+                                "qsa_prep_cache_chunk_f32",
+                                (prep_gx, len_i.div_ceil(8) as u32, 1),
+                                (256, 1, 1), 0, stream, &mut p_args,
+                            )?;
+                            let n_pool = len_i / cr;
+                            if n_pool > 0 {
+                                let mut ikpc = qst.idx_k_pool.ptr;
+                                let mut pool_args = [
+                                    &mut ikrp as *mut _ as *mut c_void, &mut iknp as *mut _ as *mut c_void,
+                                    &mut ikpc as *mut _ as *mut c_void, &mut b0i as *mut _ as *mut c_void,
+                                    &mut ihdi as *mut _ as *mut c_void, &mut rdi as *mut _ as *mut c_void,
+                                    &mut rth as *mut _ as *mut c_void, &mut cri as *mut _ as *mut c_void,
+                                    &mut eps as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel("qsa_pool_idx_chunk_f32", (n_pool as u32, 1, 1), (128, 1, 1), 0, stream, &mut pool_args)?;
+                            }
+
+                            let (mut sb_ptr, mut sc_ptr) = (0u64, 0u64);
+                            let mut fa2_out = if absorb_o_wht {
+                                pf.xh_out.ptr + (off_i * q_out_dim * fa2_out_elem) as u64
+                            } else {
+                                pf.attn_out.ptr + (off_i * q_out_dim * fa2_out_elem) as u64
+                            };
+                            let (mut k16p, mut v16p) = if self.qsa_kv_f16 {
+                                (qst.k_cache.ptr, qst.v_cache.ptr)
+                            } else if b_toks > 64 {
+                                (k16p_prep, v16p_prep)
+                            } else {
+                                (0u64, 0u64)
+                            };
+                            if use_t8_qreg_fa2 {
+                                let mut io_flags = 1i32 | (if absorb_o_wht { 2i32 } else { 0i32 });
+                                let mut fa2_args = [
+                                    &mut qop as *mut _ as *mut c_void, &mut gop as *mut _ as *mut c_void,
+                                    &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                                    &mut sb_ptr as *mut _ as *mut c_void, &mut sc_ptr as *mut _ as *mut c_void,
+                                    &mut fa2_out as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut p0i as *mut _ as *mut c_void, &mut nqi as *mut _ as *mut c_void,
+                                    &mut nkvi as *mut _ as *mut c_void, &mut hdi as *mut _ as *mut c_void,
+                                    &mut cri as *mut _ as *mut c_void, &mut tkbi as *mut _ as *mut c_void,
+                                    &mut q16p_prep as *mut _ as *mut c_void, &mut k16p as *mut _ as *mut c_void,
+                                    &mut v16p as *mut _ as *mut c_void, &mut io_flags as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "fa2_wmma_qsa_gqa12_t8_qreg_f32",
+                                    (len_i.div_ceil(8) as u32, fa2_gx, 1),
+                                    (384, 1, 1), 0, stream, &mut fa2_args,
+                                )?;
+                            } else if use_t16_fa2 {
+                                let mut io_flags = 1i32 | (if absorb_o_wht { 2i32 } else { 0i32 });
+                                let mut fa2_args = [
+                                    &mut qop as *mut _ as *mut c_void, &mut gop as *mut _ as *mut c_void,
+                                    &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                                    &mut sb_ptr as *mut _ as *mut c_void, &mut sc_ptr as *mut _ as *mut c_void,
+                                    &mut fa2_out as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut p0i as *mut _ as *mut c_void, &mut nqi as *mut _ as *mut c_void,
+                                    &mut nkvi as *mut _ as *mut c_void, &mut hdi as *mut _ as *mut c_void,
+                                    &mut cri as *mut _ as *mut c_void, &mut tkbi as *mut _ as *mut c_void,
+                                    &mut q16p_prep as *mut _ as *mut c_void, &mut k16p as *mut _ as *mut c_void,
+                                    &mut v16p as *mut _ as *mut c_void, &mut io_flags as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "fa2_wmma_qsa_gqa12_t16_f32",
+                                    (len_i.div_ceil(16) as u32, fa2_gx, 1),
+                                    (512, 1, 1), 0, stream, &mut fa2_args,
+                                )?;
+                            } else if use_qlds_fa2 {
+                                let mut io_flags = 1i32 | (if absorb_o_wht { 2i32 } else { 0i32 });
+                                let mut fa2_args = [
+                                    &mut qop as *mut _ as *mut c_void, &mut gop as *mut _ as *mut c_void,
+                                    &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                                    &mut sb_ptr as *mut _ as *mut c_void, &mut sc_ptr as *mut _ as *mut c_void,
+                                    &mut fa2_out as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut p0i as *mut _ as *mut c_void, &mut nqi as *mut _ as *mut c_void,
+                                    &mut nkvi as *mut _ as *mut c_void, &mut hdi as *mut _ as *mut c_void,
+                                    &mut cri as *mut _ as *mut c_void, &mut tkbi as *mut _ as *mut c_void,
+                                    &mut q16p_prep as *mut _ as *mut c_void, &mut k16p as *mut _ as *mut c_void,
+                                    &mut v16p as *mut _ as *mut c_void, &mut io_flags as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "fa2_wmma_qsa_gqa12_t4_qlds_f32",
+                                    (fa2_gx, len_i.div_ceil(4) as u32, 1),
+                                    (128, 1, 1), 0, stream, &mut fa2_args,
+                                )?;
+                            } else {
+                                let mut fa2_args = [
+                                    &mut qop as *mut _ as *mut c_void, &mut gop as *mut _ as *mut c_void,
+                                    &mut kcp as *mut _ as *mut c_void, &mut vcp as *mut _ as *mut c_void,
+                                    &mut sb_ptr as *mut _ as *mut c_void, &mut sc_ptr as *mut _ as *mut c_void,
+                                    &mut fa2_out as *mut _ as *mut c_void, &mut bi_s as *mut _ as *mut c_void,
+                                    &mut p0i as *mut _ as *mut c_void, &mut nqi as *mut _ as *mut c_void,
+                                    &mut nkvi as *mut _ as *mut c_void, &mut hdi as *mut _ as *mut c_void,
+                                    &mut cri as *mut _ as *mut c_void, &mut tkbi as *mut _ as *mut c_void,
+                                    &mut q16p_prep as *mut _ as *mut c_void, &mut k16p as *mut _ as *mut c_void,
+                                    &mut v16p as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "fa2_wmma_qsa_gqa12_f32",
+                                    (fa2_gx, len_i.div_ceil(4) as u32, 1),
+                                    (256, 1, 1), 0, stream, &mut fa2_args,
+                                )?;
+                            }
+                        }
+
+                        if absorb_o_wht {
+                            let fuse_iu4_hc = h_f16_active
+                                && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
+                                && pf.y_raw_f16.bytes >= b_toks * s * (o_proj.out_dim / 128) * 4;
+                            let mut hc_done_in_gemm = false;
+                            if (b_toks > 64 || (l >= 4 && l + 2 < n_layers))
+                                && prefill_iu4_layer_enabled(l, n_layers)
+                                && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
+                            {
+                                let hc_opt = if fuse_iu4_hc {
+                                    hc_done_in_gemm = true;
+                                    Some(Iu4HcInject {
+                                        hc_h: 0,
+                                        hc_inj: pf.hc_inj.ptr,
+                                        hc_hi_f16: pf.hc_up_logits_f16.ptr,
+                                        hc_ss: if prepack_next { pf.y_raw_f16.ptr } else { 0 },
+                                        hc_streams: s,
+                                    })
+                                } else {
+                                    None
+                                };
+                                run_dense_exl3_iu4(
+                                    &self.rt, o_proj, pf.xh_out.ptr, pf.y_raw_f16.ptr,
+                                    pf.w_f16_tmp.ptr, pf.moe_gate_tmp.ptr, b_toks, true, None, hc_opt, stream,
+                                )?;
+                            } else {
+                                launch_exl3_dequant_wht_dense(&self.rt, o_proj, pf.w_f16_tmp.ptr, 0, stream)?;
+                                self.rt.hipblaslt_gemm_f16(
+                                    pf.w_f16_tmp.ptr, pf.xh_out.ptr, pf.y_raw_f16.ptr,
+                                    bi, o_proj.out_dim as i32, o_proj.in_dim as i32,
+                                    1, 0, 0, 0, false, 1.0, 0.0, stream,
+                                )?;
+                            }
+                            if hc_done_in_gemm {
+                                if prepack_next {
+                                    let (mut partp, mut hcssp, mut hcs, mut nblks) = (
+                                        pf.y_raw_f16.ptr, pf.hc_ss.ptr, s as i32, (o_proj.out_dim / 128) as i32,
+                                    );
+                                    let mut rargs = [
+                                        &mut partp as *mut _ as *mut c_void, &mut hcssp as *mut _ as *mut c_void,
+                                        &mut bi as *mut _ as *mut c_void, &mut hcs as *mut _ as *mut c_void,
+                                        &mut nblks as *mut _ as *mut c_void,
+                                    ];
+                                    self.rt.launch_kernel(
+                                        "hc_ss_reduce_nblks_k",
+                                        (((b_toks * s) as u32).div_ceil(256), 1, 1),
+                                        (256, 1, 1), 0, stream, &mut rargs,
+                                    )?;
+                                }
+                            } else {
+                                let (mut yptr, mut hchp, mut hcip, mut odi, mut hcs) = (
+                                    pf.y_raw_f16.ptr, pf.h_chunk.ptr, pf.hc_inj.ptr, o_proj.out_dim as i32, s as i32,
+                                );
+                                let (mut hchip, mut hcssp, mut h_f16_i) = (
+                                    if h_f16_active || prepack_next { pf.hc_up_logits_f16.ptr } else { 0u64 },
+                                    if prepack_next { pf.hc_ss.ptr } else { 0u64 },
+                                    if h_f16_active { 1i32 } else { 0i32 },
+                                );
+                                let mut hca = [
+                                    &mut yptr as *mut _ as *mut c_void, &mut hchp as *mut _ as *mut c_void,
+                                    &mut hcip as *mut _ as *mut c_void, &mut bi as *mut _ as *mut c_void,
+                                    &mut odi as *mut _ as *mut c_void, &mut hcs as *mut _ as *mut c_void,
+                                    &mut hchip as *mut _ as *mut c_void, &mut hcssp as *mut _ as *mut c_void,
+                                    &mut h_f16_i as *mut _ as *mut c_void,
+                                ];
+                                self.rt.launch_kernel(
+                                    "hc_inject_f16_tok_k", (b_toks as u32, 1, 1), (256, 1, 1), 0, stream, &mut hca,
+                                )?;
+                            }
+                        } else {
+                            if use_dense_192(&self.rt, o_proj, b_toks) {
+                                launch_hadamard_packed_prefill(
+                                    &self.rt, pf.attn_out.ptr, 0, o_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    pf.xh_out.ptr, q_out_dim, b_toks, stream,
+                                )?;
+                            } else {
+                                launch_hadamard_prefill(
+                                    &self.rt, pf.attn_out.ptr, 0, o_proj.suh.as_ref().map_or(0, |b| b.ptr),
+                                    pf.xh_out.ptr, q_out_dim, b_toks, stream,
+                                )?;
+                            }
+                            launch_exl3_wmma_dense(
+                                &self.rt, o_proj, pf.xh_out.ptr, 0, pf.h_chunk.ptr, pf.hc_inj.ptr,
+                                prepack_opt, Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes)),
+                                Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes)), b_toks, s, false, stream,
+                            )?;
+                        }
+                    }
+                }
+
+                let prepack_after_moe = prepack_next && l + 1 < n_layers;
+                run_moe_prefill(self, pf, layer, l, b_toks, prepack_next, prepack_after_moe, h_f16_active, false, stream)?;
+                if let Some((tm, tids, aux_ptr)) = dflash_taps
+                    && let Some(tap_idx) = tm.match_tap(tids, l, true)
+                {
+                    let (mut h32, mut h16) = if h_f16_active {
+                        (0u64, pf.hc_up_logits_f16.ptr)
+                    } else {
+                        (pf.h_chunk.ptr, 0u64)
+                    };
+                    let (mut ap, mut mi_i, mut si_i, mut di_i, mut mp_i, mut kt_i, mut ti_i) = (
+                        aux_ptr, b_toks as i32, s as i32, d as i32, b_toks as i32,
+                        tids.len() as i32, tap_idx as i32,
+                    );
+                    let mut m_args = [
+                        &mut h32 as *mut _ as *mut c_void, &mut h16 as *mut _ as *mut c_void,
+                        &mut ap as *mut _ as *mut c_void, &mut mi_i as *mut _ as *mut c_void,
+                        &mut si_i as *mut _ as *mut c_void, &mut di_i as *mut _ as *mut c_void,
+                        &mut mp_i as *mut _ as *mut c_void, &mut kt_i as *mut _ as *mut c_void,
+                        &mut ti_i as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        "dflash_tap_hc_mean_f32", (b_toks as u32, 1, 1), (256, 1, 1), 0, stream, &mut m_args,
+                    )?;
+                }
+                hc_prepacked = prepack_after_moe;
+            }
+
+            if keep_all_h && use_h_f16 && n_layers > min_hf16_layer {
+                let (mut hhism, mut hchunkp) = (pf.hc_up_logits_f16.ptr, pf.h_chunk.ptr);
+                let mut unpack_args = [
+                    &mut hhism as *mut _ as *mut c_void,
+                    &mut hchunkp as *mut _ as *mut c_void,
+                    &mut di as *mut _ as *mut c_void,
+                    &mut si as *mut _ as *mut c_void,
+                    &mut bi as *mut _ as *mut c_void,
+                ];
+                self.rt.launch_kernel(
+                    "hc_unpack_chunk_f16_to_f32_k",
+                    (b_toks as u32, s as u32, 1),
+                    (256, 1, 1), 0, stream, &mut unpack_args,
+                )?;
+            }
+
+            let sp = self.spec.as_ref().ok_or("spec workspace missing")?;
+            for si_slot in 0..n_slots {
+                let last_row = slot_offsets[si_slot] + slot_lens[si_slot] - 1;
+                let dst_h = sp.h_m.ptr + (si_slot * w_dim * 4) as u64;
+                if !keep_all_h && use_h_f16 && n_layers > min_hf16_layer {
+                    let (mut hhism, mut hbout, mut gm_last) = (
+                        pf.hc_up_logits_f16.ptr,
+                        dst_h,
+                        last_row as i32,
+                    );
+                    let mut ex_args = [
+                        &mut hhism as *mut _ as *mut c_void,
+                        &mut hbout as *mut _ as *mut c_void,
+                        &mut di as *mut _ as *mut c_void,
+                        &mut si as *mut _ as *mut c_void,
+                        &mut bi as *mut _ as *mut c_void,
+                        &mut gm_last as *mut _ as *mut c_void,
+                    ];
+                    self.rt.launch_kernel(
+                        "hc_extract_last_f16_to_f32_k",
+                        (s as u32, 1, 1),
+                        (256, 1, 1), 0, stream, &mut ex_args,
+                    )?;
+                } else {
+                    let src_h = pf.h_chunk.ptr + (last_row * w_dim * 4) as u64;
+                    self.rt.api.check(
+                        unsafe {
+                            (self.rt.api.hip_memcpy_async)(
+                                dst_h as *mut c_void,
+                                src_h as *const c_void,
+                                w_dim * 4,
+                                HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                stream,
+                            )
+                        },
+                        "memcpy_dtod(cohort_pf_last_h)",
+                    )?;
+                }
+            }
+
+            crate::qwen4_spec::run_hc_read_m(self, sp, &self.model.final_hc, sp.x_m.ptr, n_slots, stream)?;
+            let lm_slots = [(self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_lm_m.ptr)];
+            self.rt.launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, n_slots, stream)?;
+            if sp.lm_head_ring_m.is_none() && self.model.lm_head.out_dim.is_multiple_of(128) {
+                crate::qwen4_spec::launch_exl3_wmma_m16(
+                    &self.rt, &self.model.lm_head, sp.xh_lm_m.ptr, sp.logits_m.ptr, 0, 0, n_slots, 0, stream,
+                )?;
+            } else {
+                let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
+                self.rt.launch_exl3_ring_flow_m_k2(
+                    rg_lm.jobs_dev.ptr, rg_lm.items_dev.ptr, rg_lm.n_items, n_slots as i32, rg_lm.grid_x, rg_lm.max_k2, stream,
+                )?;
+            }
+            let mut lp = sp.logits_m.ptr;
+            let mut pvp = sp.argmax_part_vals_m.ptr;
+            let mut pip = sp.argmax_part_ids_m.ptr;
+            let mut vs = cfg.vocab_size as i32;
+            let mut ap_args = [
+                &mut lp as *mut _ as *mut c_void, &mut pvp as *mut _ as *mut c_void,
+                &mut pip as *mut _ as *mut c_void, &mut vs as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "argmax_partial_m_f32", (128, n_slots as u32, 1), (256, 1, 1), 0, stream, &mut ap_args,
+            )?;
+            let mut oa = sp.acc_tokens_uma.dev_ptr();
+            let mut nsi = n_slots as i32;
+            let mut am_args = [
+                &mut pvp as *mut _ as *mut c_void, &mut pip as *mut _ as *mut c_void,
+                &mut oa as *mut _ as *mut c_void, &mut nsi as *mut _ as *mut c_void,
+            ];
+            self.rt.launch_kernel(
+                "argmax_m_from_partial_f32", (n_slots as u32, 1, 1), (128, 1, 1), 0, stream, &mut am_args,
+            )?;
+        }
+
+        self.rt.sync_stream_fast()?;
+        let vocab = self.model.cfg.vocab_size;
+        let first_toks: Vec<u32> = {
+            let sp = self.spec.as_ref().unwrap();
+            unsafe { std::slice::from_raw_parts(sp.acc_tokens_uma.host_ptr() as *const u32, n_slots) }.to_vec()
+        };
+        let mut logits_out: Vec<Option<Vec<f32>>> = Vec::with_capacity(n_slots);
+        let logits_base_ptr = self.spec.as_ref().unwrap().logits_m.ptr;
+        for (si_slot, &is_g) in greedy_only.iter().enumerate() {
+            if is_g {
+                logits_out.push(None);
+            } else {
+                let mut raw = vec![0u8; vocab * 4];
+                self.rt.api.check(
+                    unsafe {
+                        (self.rt.api.hip_memcpy)(
+                            raw.as_mut_ptr() as *mut c_void,
+                            (logits_base_ptr + (si_slot * vocab * 4) as u64) as *const c_void,
+                            raw.len(),
+                            HIP_MEMCPY_DEVICE_TO_HOST,
+                        )
+                    },
+                    "download cohort batch prefill logits",
+                )?;
+                let v: Vec<f32> = raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
+                logits_out.push(Some(v));
+            }
+        }
+
+        let addon_hash = self.active_addons.addon_hash;
+        for (si_slot, &prompt) in slot_prompts.iter().enumerate() {
+            let len_i = slot_lens[si_slot];
+            match slots[si_slot].as_deref_mut() {
+                Some(sl) => {
+                    sl.pos = len_i;
+                    sl.rope_pos_delta = 0;
+                    sl.resident_addon_hash = addon_hash;
+                    sl.token_history.clear();
+                    sl.token_history.extend_from_slice(prompt);
+                    sl.resident_tokens.clear();
+                    sl.resident_tokens.extend_from_slice(prompt);
+                    sl.mtp_warmed_pos = usize::MAX;
+                    sl.mtp_pos = 0;
+                    if !want_dflash[si_slot] {
+                        if let Some(ref mut df) = sl.dflash_state {
+                            df.reset();
+                        }
+                    }
+                }
+                None => {
+                    self.pos = len_i;
+                    self.rope_pos_delta = 0;
+                    self.resident_addon_hash = addon_hash;
+                    self.token_history.clear();
+                    self.token_history.extend_from_slice(prompt);
+                    self.resident_tokens.clear();
+                    self.resident_tokens.extend_from_slice(prompt);
+                    if let Some(ref mut sp_mut) = self.spec {
+                        sp_mut.mtp_warmed_pos = usize::MAX;
+                        sp_mut.mtp_pos = 0;
+                    }
+                    if !want_dflash[si_slot] {
+                        if let Some(ref mut df) = self.dflash_state {
+                            df.reset();
+                        }
+                    }
+                }
+            }
+        }
+
+        if any_mtp {
+            let pf_h_ptr = self.prefill.as_ref().unwrap().h_chunk.ptr;
+            let hm_ptr = self.spec.as_ref().unwrap().h_m.ptr;
+            let mut segs: Vec<(usize, u64, Vec<u32>, usize)> = Vec::new();
+            for (si_slot, &prompt) in slot_prompts.iter().enumerate() {
+                if want_mtp[si_slot] {
+                    let h_last_dst = match slots[si_slot].as_deref() {
+                        Some(sl) => sl.mtp_h_trunk_last.as_ref().map_or(0u64, |b| b.ptr),
+                        None => self.spec.as_ref().unwrap().mtp_h_trunk_last.ptr,
+                    };
+                    if h_last_dst != 0 {
+                        let h_last_src = hm_ptr + (si_slot * w_dim * 4) as u64;
+                        self.rt.api.check(
+                            unsafe {
+                                (self.rt.api.hip_memcpy_async)(
+                                    h_last_dst as *mut c_void,
+                                    h_last_src as *const c_void,
+                                    w_dim * 4,
+                                    HIP_MEMCPY_DEVICE_TO_DEVICE,
+                                    stream,
+                                )
+                            },
+                            "copy cohort_pf mtp_h_trunk_last",
+                        )?;
+                    }
+                    if prompt.len() >= 2 {
+                        segs.push((
+                            si_slot,
+                            pf_h_ptr + (slot_offsets[si_slot] * w_dim * 4) as u64,
+                            prompt[1..].to_vec(),
+                            0,
+                        ));
+                    }
+                }
+            }
+            if !segs.is_empty() {
+                self.sync_cohort_mtp_batch(slots, &segs)?;
+            }
+            for (si_slot, &len_i) in slot_lens.iter().enumerate() {
+                if want_mtp[si_slot] && len_i >= 2 {
+                    match slots[si_slot].as_deref_mut() {
+                        Some(sl) => {
+                            sl.mtp_pos = len_i - 1;
+                            sl.mtp_warmed_pos = len_i;
+                        }
+                        None => {
+                            if let Some(ref mut sp_mut) = self.spec {
+                                sp_mut.mtp_pos = len_i - 1;
+                                sp_mut.mtp_warmed_pos = len_i;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let (Some(aux_ptr), Some(df_model)) = (df_aux_ptr, self.dflash_model.as_ref()) {
+            let k_taps = df_model.cfg.target_layer_ids.len();
+            let rt_ref = &self.rt;
+            let mut none_slot: Option<(usize, usize)> = None;
+            for si_slot in 0..n_slots {
+                if !want_dflash[si_slot] {
+                    continue;
+                }
+                let off_i = slot_offsets[si_slot];
+                let len_i = slot_lens[si_slot];
+                if let Some(sl) = slots[si_slot].as_deref_mut() {
+                    if let Some(ref mut df_st) = sl.dflash_state {
+                        let src_ptr = aux_ptr + (off_i * k_taps * d * 4) as u64;
+                        df_st.copy_aux_from_ptr(rt_ref, df_model, src_ptr, len_i, stream)?;
+                        df_st.ingest_target_context(rt_ref, df_model, len_i, 0, stream)?;
+                    }
+                } else {
+                    none_slot = Some((off_i, len_i));
+                }
+            }
+            if let (Some((off_i, len_i)), Some(df_st)) = (none_slot, self.dflash_state.as_mut()) {
+                df_st.ingest_target_context_slice(rt_ref, df_model, off_i, len_i, 0, stream)?;
+            }
+        }
+
+        self.rt.sync_stream_fast()?;
+        Ok((first_toks, logits_out))
     }
 
     /// Chunked WMMA + WY-GDN + FA2 prefill (`B <= 8192`) with optional HybridRadixCache reuse.
@@ -8217,11 +10306,56 @@ impl Qwen4Session {
     pub fn prefill_chunked_with_mtp_mode_dflash_mm(
         &mut self,
         tokens: &[u32],
-        mut cache: Option<&mut HybridRadixCache>,
+        cache: Option<&mut HybridRadixCache>,
         warm_mtp_now: bool,
         defer_single_chunk_mtp: bool,
         want_dflash: bool,
         mm: Option<&MultimodalPrefillInput>,
+    ) -> Result<(u32, usize, f64), String> {
+        self.prefill_chunked_with_mtp_mode_dflash_mm_ex(
+            tokens,
+            cache,
+            warm_mtp_now,
+            defer_single_chunk_mtp,
+            want_dflash,
+            mm,
+            true,
+        )
+    }
+
+    pub fn prefill_chunked_with_mtp_mode_dflash_mm_ex(
+        &mut self,
+        tokens: &[u32],
+        cache: Option<&mut HybridRadixCache>,
+        warm_mtp_now: bool,
+        defer_single_chunk_mtp: bool,
+        want_dflash: bool,
+        mm: Option<&MultimodalPrefillInput>,
+        allow_exact_resume: bool,
+    ) -> Result<(u32, usize, f64), String> {
+        self.prefill_chunked_with_mtp_mode_dflash_defer_ex(
+            tokens,
+            cache,
+            warm_mtp_now,
+            defer_single_chunk_mtp,
+            want_dflash,
+            false,
+            mm,
+            allow_exact_resume,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_chunked_with_mtp_mode_dflash_defer_ex(
+        &mut self,
+        tokens: &[u32],
+        mut cache: Option<&mut HybridRadixCache>,
+        warm_mtp_now: bool,
+        defer_single_chunk_mtp: bool,
+        want_dflash: bool,
+        defer_single_chunk_dflash: bool,
+        mm: Option<&MultimodalPrefillInput>,
+        allow_exact_resume: bool,
     ) -> Result<(u32, usize, f64), String> {
         if tokens.is_empty() {
             return Err("empty prompt for prefill_chunked".into());
@@ -8237,6 +10371,21 @@ impl Qwen4Session {
         let mut start = 0usize;
         let addon_hash = self.active_addons.addon_hash;
         let allow_radix = self.active_addons.loop_active.is_none();
+        if allow_radix && allow_exact_resume && mm.is_none()
+            && let Some(ref mut c) = cache
+            && let Some(ckpt) = c.match_exact_for(addon_hash, tokens)
+            && let Some(ftok) = ckpt.exact_first_tok
+        {
+            self.restore_hybrid_checkpoint(&ckpt)?;
+            if let Some(ref mtp_ckpt) = ckpt.mtp {
+                self.restore_mtp_checkpoint(mtp_ckpt, ckpt.kv_len)?;
+            } else if let Some(ref mut sp) = self.spec {
+                sp.state_bank = 0;
+                sp.mtp_warmed_pos = usize::MAX;
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            return Ok((ftok, tokens.len(), ms));
+        }
         if allow_radix
             && let Some(ref mut c) = cache
             && let Some(ckpt) = c.match_prefix_any_for(addon_hash, tokens)
@@ -8252,7 +10401,7 @@ impl Qwen4Session {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|n| n.clamp(256, PREFILL_CHUNK_CAP))
-            .unwrap_or(PREFILL_CHUNK_CAP);
+            .unwrap_or_else(|| self.plug_calib.prefill_chunk_cap.clamp(256, PREFILL_CHUNK_CAP));
         let rem = tokens.len() - start;
         self.ensure_prefill_workspace(rem.min(chunk_cap))?;
         let has_shared_lora_small = mm.is_none()
@@ -8315,7 +10464,7 @@ impl Qwen4Session {
         {
             let penult = tokens.len() - 1;
             if start == penult {
-                let tok_id = if df_tail_pos.is_some() || mm.is_some() {
+                let tok_id = if mm.is_some() {
                     self.run_prefill_chunk_diag_ex_mm(
                         &tokens[penult..],
                         true,
@@ -8323,6 +10472,21 @@ impl Qwen4Session {
                         None,
                         false,
                         df_tail_pos,
+                        false,
+                        mm,
+                    )?
+                    .0
+                } else if df_tail_pos.is_some() && self.model.is_all_experts_ready() {
+                    self.prefill_last_token_with_dflash(tokens[penult], penult)?
+                } else if df_tail_pos.is_some() {
+                    self.run_prefill_chunk_diag_ex_mm(
+                        &tokens[penult..],
+                        true,
+                        None,
+                        None,
+                        false,
+                        df_tail_pos,
+                        false,
                         mm,
                     )?
                     .0
@@ -8332,16 +10496,21 @@ impl Qwen4Session {
                 next_tok = tok_id;
             } else {
                 let mut cur = start;
+                let mut chunk_idx = 0usize;
                 while cur < penult {
                     let end = (cur + chunk_cap).min(penult);
                     let chunk_df = df_tail_pos.filter(|&tp| end > tp);
-                    let _ = self.run_prefill_chunk_diag_ex_mm(
-                        &tokens[cur..end],
+                    let _ = self.run_prefill_chunk_with_ring(
+                        tokens,
+                        cur,
+                        end,
+                        penult,
+                        chunk_cap,
+                        chunk_idx,
                         false,
-                        None,
-                        None,
                         keep_all_h,
                         chunk_df,
+                        false,
                         mm,
                     )?;
                     if warm_mtp && end > cur {
@@ -8349,10 +10518,13 @@ impl Qwen4Session {
                         self.sync_mtp_batch(pf_h_ptr, &tokens[cur + 1..end + 1], cur)?;
                     }
                     cur = end;
+                    chunk_idx += 1;
                 }
-                let ckpt = self.capture_hybrid_checkpoint()?;
-                c.insert_checkpoint_for(addon_hash, &tokens[..penult], ckpt);
-                let tok_id = if df_tail_pos.is_some() || mm.is_some() {
+                if mm.is_some() {
+                    let ckpt = self.capture_hybrid_checkpoint()?;
+                    c.insert_checkpoint_for(addon_hash, &tokens[..penult], ckpt);
+                }
+                let tok_id = if mm.is_some() {
                     self.run_prefill_chunk_diag_ex_mm(
                         &tokens[penult..],
                         true,
@@ -8360,6 +10532,21 @@ impl Qwen4Session {
                         None,
                         false,
                         df_tail_pos,
+                        false,
+                        mm,
+                    )?
+                    .0
+                } else if df_tail_pos.is_some() && self.model.is_all_experts_ready() {
+                    self.prefill_last_token_with_dflash(tokens[penult], penult)?
+                } else if df_tail_pos.is_some() {
+                    self.run_prefill_chunk_diag_ex_mm(
+                        &tokens[penult..],
+                        true,
+                        None,
+                        None,
+                        false,
+                        df_tail_pos,
+                        false,
                         mm,
                     )?
                     .0
@@ -8367,6 +10554,11 @@ impl Qwen4Session {
                     self.forward_token_fast(tokens[penult])?.0
                 };
                 next_tok = tok_id;
+                if mm.is_none() && self.pos == tokens.len() {
+                    let mut ckpt = self.capture_hybrid_checkpoint()?;
+                    ckpt.exact_first_tok = Some(tok_id);
+                    c.insert_checkpoint_for(addon_hash, tokens, ckpt);
+                }
                 if warm_mtp || (defer_single_chunk_mtp && single_chunk && mtp_enabled) {
                     let w_dim = self.model.cfg.hc_count * self.model.cfg.hidden_size;
                     let stream = self.rt.stream;
@@ -8388,24 +10580,38 @@ impl Qwen4Session {
                         let sp = self.spec.as_mut().unwrap();
                         sp.mtp_pos = penult;
                         sp.mtp_warmed_pos = tokens.len();
+                        if mm.is_none()
+                            && self.pos == tokens.len()
+                            && let Ok(Some(mtp_ckpt)) = self.capture_mtp_checkpoint()
+                        {
+                            c.attach_mtp_exact_for(addon_hash, tokens, mtp_ckpt);
+                        }
                     }
                 }
             }
         } else {
             let mut cur = start;
+            let mut chunk_idx = 0usize;
             while cur < tokens.len() {
                 let end = (cur + chunk_cap).min(tokens.len());
                 let is_last = end == tokens.len();
                 let chunk_df = df_tail_pos.filter(|&tp| end > tp);
-                let (tok_id, _val) = self.run_prefill_chunk_diag_ex_mm(
-                    &tokens[cur..end],
+                let defer_df_chunk =
+                    defer_single_chunk_dflash && single_chunk && start == 0 && is_last && chunk_df.is_some();
+                let (tok_id, _val) = self.run_prefill_chunk_with_ring(
+                    tokens,
+                    cur,
+                    end,
+                    tokens.len(),
+                    chunk_cap,
+                    chunk_idx,
                     is_last,
-                    None,
-                    None,
                     keep_all_h,
                     chunk_df,
+                    defer_df_chunk,
                     mm,
                 )?;
+                chunk_idx += 1;
                 if is_last {
                     next_tok = tok_id;
                 }
@@ -8462,6 +10668,24 @@ impl Qwen4Session {
 
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         Ok((next_tok, start, ms))
+    }
+
+    pub(crate) fn warm_dflash_from_prefill_aux(&mut self, plen: usize) -> Result<(), String> {
+        if self.active_addons.has_forward_mods() {
+            return Ok(());
+        }
+        let (Some(df_model), Some(df_st)) = (self.dflash_model.as_ref(), self.dflash_state.as_mut()) else {
+            return Ok(());
+        };
+        if df_st.ctx_len > 0 || plen == 0 {
+            return Ok(());
+        }
+        let tail_pos = plen.saturating_sub(df_model.cfg.sliding_window);
+        let n_ing = plen - tail_pos;
+        if n_ing > 0 && df_st.ctx_len <= tail_pos {
+            df_st.ingest_target_context_slice(&self.rt, df_model, 0, n_ing, tail_pos, self.rt.stream)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn warm_mtp_from_prefill_h_chunk(&mut self, tokens: &[u32]) -> Result<(), String> {
@@ -8966,14 +11190,38 @@ mod hybrid_radix_tests {
             kv_len: tokens.len(),
             rope_pos_delta: 0,
             tokens: tokens.to_vec(),
-            gdn_states: vec![vec![0u8; payload_bytes]],
-            conv_hists: Vec::new(),
-            ple_hist: Vec::new(),
-            qsa_k: Vec::new(),
-            qsa_v: Vec::new(),
-            qsa_idx_k_raw: Vec::new(),
-            qsa_idx_k_pool: Vec::new(),
+            exact_first_tok: None,
+            mtp: None,
+            payload: CheckpointPayload::Synthetic {
+                bytes: payload_bytes,
+            },
         }
+    }
+
+    #[test]
+    fn match_exact_returns_only_full_prompt_with_first_tok() {
+        let mut cache = HybridRadixCache::with_budget(8, 64 * 1024 * 1024);
+        let p: Vec<u32> = (100..228).collect();
+        let mut ckpt = fake_ckpt(&p, 1024);
+        ckpt.exact_first_tok = Some(4242);
+        cache.insert_checkpoint_for(0, &p, ckpt);
+
+        let exact = cache
+            .match_exact_for(0, &p)
+            .expect("expected exact prompt match");
+        assert_eq!(exact.kv_len, p.len());
+        assert_eq!(exact.exact_first_tok, Some(4242));
+
+        let shorter = &p[..p.len() - 1];
+        assert!(cache.match_exact_for(0, shorter).is_none());
+
+        let mut longer = p.clone();
+        longer.push(999);
+        assert!(cache.match_exact_for(0, &longer).is_none());
+        let prefix_hit = cache
+            .match_prefix_any_for(0, &longer)
+            .expect("expected prefix hit for extended prompt");
+        assert_eq!(prefix_hit.kv_len, p.len());
     }
 
     #[test]
@@ -9015,9 +11263,9 @@ mod hybrid_radix_tests {
         let mut ext = p.clone();
         ext.push(999);
         let c0 = cache.match_prefix_any_for(0, &ext).expect("hash 0 hit");
-        assert_eq!(c0.gdn_states[0].len(), 256);
+        assert!(matches!(c0.payload, CheckpointPayload::Synthetic { bytes: 256 }));
         let c1 = cache.match_prefix_any_for(0xDEADBEEF, &ext).expect("steered hash hit");
-        assert_eq!(c1.gdn_states[0].len(), 512);
+        assert!(matches!(c1.payload, CheckpointPayload::Synthetic { bytes: 512 }));
         assert!(cache.match_prefix_any_for(0xCAFEBABE, &ext).is_none(), "unseen addon hash must miss");
     }
 }

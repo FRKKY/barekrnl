@@ -23,9 +23,62 @@ __device__ __forceinline__ float bf16_to_f32(uint16_t u) {
 }
 
 __device__ __forceinline__ uint16_t f32_to_bf16_bits(float v) {
-    uint32_t u = __float_as_uint(v);
-    uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
+    const uint32_t u = __float_as_uint(v);
+#if defined(__AMDGCN__)
+    uint32_t out;
+    __asm__(
+        "v_bfe_u32 %0, %1, 16, 1\n\t"
+        "v_add_u32 %0, 0x7fff, %0\n\t"
+        "v_add_u32 %0, %1, %0\n\t"
+        "v_lshrrev_b32 %0, 16, %0"
+        : "=&v"(out)
+        : "v"(u)
+    );
+    return static_cast<uint16_t>(out);
+#else
+    const uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
     return static_cast<uint16_t>((u + rounding) >> 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
+    return static_cast<uint32_t>(f32_to_bf16_bits(lo)) | (static_cast<uint32_t>(f32_to_bf16_bits(hi)) << 16);
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const float* s) {
+    return make_uint4(
+        pack_bf16x2(s[0], s[1]),
+        pack_bf16x2(s[2], s[3]),
+        pack_bf16x2(s[4], s[5]),
+        pack_bf16x2(s[6], s[7])
+    );
+}
+
+__device__ __forceinline__ void unpack_bf16x8(uint4 v, float* s) {
+    s[0] = __uint_as_float(v.x << 16);
+    s[1] = __uint_as_float(v.x & 0xFFFF0000u);
+    s[2] = __uint_as_float(v.y << 16);
+    s[3] = __uint_as_float(v.y & 0xFFFF0000u);
+    s[4] = __uint_as_float(v.z << 16);
+    s[5] = __uint_as_float(v.z & 0xFFFF0000u);
+    s[6] = __uint_as_float(v.w << 16);
+    s[7] = __uint_as_float(v.w & 0xFFFF0000u);
+}
+
+__device__ __forceinline__ void store_nt_u32x4(void* ptr, uint4 v) {
+#if defined(__AMDGCN__)
+    const u32x4 uv = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(uv, reinterpret_cast<u32x4*>(ptr));
+#else
+    *reinterpret_cast<uint4*>(ptr) = v;
+#endif
+}
+
+__device__ __forceinline__ float bf16_round_f32(float v) {
+    uint32_t u = __float_as_uint(v);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return __uint_as_float((u & 0xFFFF0000u) | 0x00400000u);
+    uint32_t rounding = ((u >> 16) & 1u) + 0x7FFFu;
+    return __uint_as_float((u + rounding) & 0xFFFF0000u);
 }
 
 __device__ __forceinline__ float f16_bits_to_f32(uint16_t u) {

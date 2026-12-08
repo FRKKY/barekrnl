@@ -191,7 +191,6 @@ fn search_lib_candidates(name: &str) -> Vec<PathBuf> {
         out.push(PathBuf::from(dir).join(name));
     }
     out.push(PathBuf::from("/opt/rocm/lib").join(name));
-    out.push(PathBuf::from("/opt/rocm/lib").join(name));
     out.push(PathBuf::from("/opt/rocm/lib64").join(name));
     out.push(PathBuf::from(name));
     out

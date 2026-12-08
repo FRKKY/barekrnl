@@ -5724,6 +5724,7 @@ fn test_moe_pair_192_td_iu4_parity() {
         &mut inti as *mut _ as *mut c_void, &mut toti as *mut _ as *mut c_void,
         &mut emod as *mut _ as *mut c_void, &mut tr_unit as *mut _ as *mut c_void,
         &mut svhs as *mut _ as *mut c_void,
+        &mut ts0 as *mut _ as *mut c_void, &mut loc0 as *mut _ as *mut c_void,
     ];
     rt.launch_kernel("exl3_wmma_moe_pair_192_td_iu4_k", ((inter / 128) as u32, 2, 1), (512, 1, 1), 0, st, &mut pa)
         .unwrap();

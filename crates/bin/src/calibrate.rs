@@ -50,31 +50,35 @@ pub fn run_calibrate(model_dir: &Path, prompt: &str, hc_q4: bool) -> Result<(), 
     let tok = Tokenizer::from_hf_tokenizer_json(&model_dir.join("tokenizer.json"))?;
     let prompt_ids = tok.encode(prompt, true);
     let decode_steps = 18usize;
+    let base_f32 = AdaptiveConfig {
+        gdn_bf16: false,
+        ..AdaptiveConfig::default()
+    };
     let mut sess = Qwen4Session::new_with_adaptive(
         rt,
         model,
         prompt_ids.len() + decode_steps + 64,
-        AdaptiveConfig::default(),
+        base_f32,
     )?;
 
     let (ref_logits, ref_toks, ref_tok_s) =
-        eval_config(&mut sess, &prompt_ids, decode_steps, AdaptiveConfig::default())?;
+        eval_config(&mut sess, &prompt_ids, decode_steps, base_f32)?;
     println!("CALIBRATE_BASELINE (hc_q4={hc_q4}): tok_s={ref_tok_s:.2} top1={}", ref_toks[0]);
 
     let candidates = [
-        AdaptiveConfig { enabled: true, tau: 0.000, k_min: 10, gdn_f16: true },
-        AdaptiveConfig { enabled: true, tau: 0.010, k_min: 8, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 8, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 7, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 7, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 6, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.045, k_min: 6, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.060, k_min: 5, gdn_f16: false },
-        AdaptiveConfig { enabled: true, tau: 0.010, k_min: 8, gdn_f16: true },
-        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 7, gdn_f16: true },
-        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 6, gdn_f16: true },
-        AdaptiveConfig { enabled: true, tau: 0.045, k_min: 6, gdn_f16: true },
-        AdaptiveConfig { enabled: true, tau: 0.060, k_min: 5, gdn_f16: true },
+        AdaptiveConfig { enabled: true, tau: 0.000, k_min: 10, gdn_f16: true, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.010, k_min: 8, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 8, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 7, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 7, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 6, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.045, k_min: 6, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.060, k_min: 5, gdn_f16: false, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.010, k_min: 8, gdn_f16: true, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.020, k_min: 7, gdn_f16: true, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.030, k_min: 6, gdn_f16: true, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.045, k_min: 6, gdn_f16: true, gdn_bf16: false },
+        AdaptiveConfig { enabled: true, tau: 0.060, k_min: 5, gdn_f16: true, gdn_bf16: false },
     ];
     let mut best: Option<(AdaptiveConfig, f32, f64, usize)> = None;
     for cfg in candidates {

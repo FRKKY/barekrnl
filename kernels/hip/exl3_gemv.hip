@@ -1858,6 +1858,129 @@ __device__ __forceinline__ void sg_unit_k6(
     sg_unit_kt<12, N, DS>(j, cb, xw, rows, pjc, pold);
 }
 
+// Coalesced 640B (1x b128 + 1x b32) LDS-staged, 1-step-ahead pipelined K5 (k2=10) unit.
+// Replaces 12x uncoalesced b32 loads in sg_unit_kt<10, N, 1> while preserving bitwise dot order.
+template <int N>
+__device__ __forceinline__ void sg_unit_k5_lds(
+    const SgLinJob& j,
+    int cb,
+    uint32_t* xw,
+    uint32_t* wl,
+    int rows = N,
+    uint32_t* pjc = nullptr,
+    uint32_t* pold = nullptr
+) {
+    constexpr int K2 = 10;
+    constexpr int T = 40;
+    const int lane = threadIdx.x & 31;
+    const int q = lane & 3;
+    const int A = __builtin_amdgcn_readfirstlane(j.in_dim >> 4);
+    const int steps = A >> 2;
+
+    const int e0 = (8 * lane + 1) * 5;
+    const int s_bit = e0 - 16;
+    const int dw = (s_bit - 1 >= 0) ? ((s_bit - 1) >> 5) : -((32 - s_bit) >> 5);
+    const int d0 = ((dw % T) + T) % T;
+    const int d1 = (d0 + 1 < T) ? (d0 + 1) : (d0 + 1 - T);
+    const int d2 = (d0 + 2 < T) ? (d0 + 2) : (d0 + 2 - T);
+    const uint32_t sh = 32u - static_cast<uint32_t>(s_bit - (dw << 5));
+
+    const uint32_t* tiles = reinterpret_cast<const uint32_t*>(j.tiles) + static_cast<size_t>(cb) * A * T;
+    const __amdgpu_buffer_rsrc_t rs = make_exl3_rsrc(tiles, static_cast<uint32_t>(A) * 160u);
+
+    auto load_k5_step = [&](int s, sg_u32x4& w4, uint32_t& w1) {
+        const uint32_t base_so = static_cast<uint32_t>(s * 640);
+        w4 = __builtin_amdgcn_raw_buffer_load_b128(rs, static_cast<uint32_t>(lane * 16), base_so, kNtBufPolicy);
+        w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, static_cast<uint32_t>(512 + lane * 4), base_so, kNtBufPolicy);
+    };
+
+    const SgX<N> xs(j, A, lane, rows);
+    constexpr int NX = SgX<N>::NX;
+    sg_u32x4 x0[NX];
+    sg_u32x4 xr[NX];
+    xs.load(0, x0);
+    sg_u32x4 cur4 = {};
+    uint32_t cur1 = 0u;
+    load_k5_step(0, cur4, cur1);
+    if (steps > 1) xs.load(1, xr);
+    xs.store(xw, xw + 2 * N * 32, x0, lane);
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+
+    float acc[N][2];
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        acc[r][0] = 0.0f;
+        acc[r][1] = 0.0f;
+    }
+
+    for (int s = 0; s < steps; ++s) {
+        if (pjc != nullptr && s == 0) {
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__AMDGCN__)
+            __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+            uint32_t o = 0;
+            if (lane == 0) {
+                o = __hip_atomic_fetch_add(pjc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            }
+            *pold = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(__shfl(static_cast<int>(o), 0)));
+        }
+
+        *reinterpret_cast<sg_u32x4*>(&wl[lane * 4]) = cur4;
+        wl[128 + lane] = cur1;
+        if (s + 1 < steps) {
+            xs.store(xw + ((s + 1) & 1) * N * 32, xw + 2 * N * 32, xr, lane);
+        }
+        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront");
+
+        sg_u32x4 nxt4 = {};
+        uint32_t nxt1 = 0u;
+        if (s + 1 < steps) {
+            load_k5_step(s + 1, nxt4, nxt1);
+        }
+        if (s + 2 < steps) {
+            xs.load(s + 2, xr);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        const uint32_t* xsl = xw + (s & 1) * N * 32 + q * 8;
+#pragma nounroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t* tg = wl + g * T;
+            __half2 pg[4];
+            decode_lane_h2<K2, 0>(tg[d0], tg[d1], tg[d2], sh, pg);
+#pragma unroll
+            for (int r = 0; r < N; ++r) {
+                const uint32_t* xr_ptr = xsl + r * 32 + 2 * g;
+                const __half2 ha = sg_as_h2(xr_ptr[0]);
+                const __half2 hb = sg_as_h2(xr_ptr[1]);
+                acc[r][0] = exl3_dot2(pg[0], ha, acc[r][0]);
+                acc[r][0] = exl3_dot2(pg[1], hb, acc[r][0]);
+                acc[r][1] = exl3_dot2(pg[2], ha, acc[r][1]);
+                acc[r][1] = exl3_dot2(pg[3], hb, acc[r][1]);
+            }
+        }
+        cur4 = nxt4;
+        cur1 = nxt1;
+    }
+
+    float* out = reinterpret_cast<float*>(j.partial);
+    const int col = 16 * cb + (lane >> 2);
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        float v0 = acc[r][0];
+        v0 += __shfl_xor(v0, 1, 32);
+        v0 += __shfl_xor(v0, 2, 32);
+        float v1 = acc[r][1];
+        v1 += __shfl_xor(v1, 1, 32);
+        v1 += __shfl_xor(v1, 2, 32);
+        if (q == 0 && r < rows) {
+            out[static_cast<size_t>(r) * j.out_dim + col] = v0;
+            out[static_cast<size_t>(r) * j.out_dim + col + 8] = v1;
+        }
+    }
+}
+
 template <int N, int DK4, int DK6>
 __device__ __forceinline__ void sg_unit_dispatch(
     int k2,
@@ -3778,7 +3901,8 @@ __device__ __forceinline__ void ring_load_m_k(
     };
 
 #define RLM_LD(R, S) \
-    R##0 = ld(S, 0); R##1 = ld(S, 1); R##2 = ld(S, 2); \
+    R##0 = ld(S, 0); R##1 = ld(S, 1); \
+    if constexpr (K > 2) R##2 = ld(S, 2); \
     if constexpr (K > 3) R##3 = ld(S, 3); \
     if constexpr (K > 4) R##4 = ld(S, 4); \
     if constexpr (K > 5) R##5 = ld(S, 5); \
@@ -3789,7 +3913,8 @@ __device__ __forceinline__ void ring_load_m_k(
         control.wait_writable(gseq); \
         uint32_t* slot = payload + (gseq % 3u) * SLOT_WORDS; \
         uint4* dst = reinterpret_cast<uint4*>(slot) + loader * 32 + lane; \
-        dst[0] = R##0; dst[64] = R##1; dst[128] = R##2; \
+        dst[0] = R##0; dst[64] = R##1; \
+        if constexpr (K > 2) dst[128] = R##2; \
         if constexpr (K > 3) dst[192] = R##3; \
         if constexpr (K > 4) dst[256] = R##4; \
         if constexpr (K > 5) dst[320] = R##5; \
@@ -3919,7 +4044,8 @@ __device__ __forceinline__ void exl3_ring_stream_m_impl(
             const int span = (job.in_dim >> 4) / job.split_k;
             const int count = span >> 2;
             for (int p = 0, m_base = 0; p < n_passes; ++p, m_base += MT) {
-                if (K == 3) ring_load_m_k<3, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
+                if (K == 2) ring_load_m_k<2, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
+                else if (K == 3) ring_load_m_k<3, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
                 else if (K == 4) ring_load_m_k<4, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
                 else if (K == 5) ring_load_m_k<5, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
                 else ring_load_m_k<6, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base);
@@ -3942,7 +4068,8 @@ __device__ __forceinline__ void exl3_ring_stream_m_impl(
 
         for (int p = 0, m_base = 0; p < n_passes; ++p, m_base += MT) {
             float acc0[MT], acc1[MT];
-            if (K == 3) ring_compute_m_k<3, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
+            if (K == 2) ring_compute_m_k<2, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
+            else if (K == 3) ring_compute_m_k<3, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
             else if (K == 4) ring_compute_m_k<4, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
             else if (K == 5) ring_compute_m_k<5, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
             else ring_compute_m_k<6, MT, SLOT_WORDS>(job, item, payload, control, seq, M, m_base, acc0, acc1);
@@ -4435,6 +4562,156 @@ void moe_group_experts_m_k(
             metas_out[u] = meta;
             ++n_shared;
         }
+        counts_out[0] = n_routed + n_shared;
+        counts_out[1] = n_routed;
+        counts_out[2] = n_shared;
+        counts_out[3] = 0;
+    }
+}
+
+// Group `(token, slot)` pairs into 8-row per-expert work chunks for `M <= 64`, `top_k <= 8`, `num_experts <= 512`.
+// Grid: `(1, 1, 1)`, Block: `(256, 1, 1)`.
+extern "C" __global__ __launch_bounds__(256)
+void moe_group_experts_m64_k(
+    const int* __restrict__ expert_ids_m, // [M, top_k]
+    const int* __restrict__ active_k_opt, // [M] or nullptr
+    int M,
+    int top_k,
+    int num_experts,
+    MoeBatchJobMeta* __restrict__ metas_out,
+    int* __restrict__ tok_slot_map,       // [M, top_k + 1] -> (job_u << 8) | r
+    int* __restrict__ counts_out          // [4]: [total_jobs, n_routed_jobs, n_shared_jobs, 0]
+) {
+    __shared__ uint32_t s_keys[512];
+    __shared__ int s_cnt[512];
+    __shared__ int s_job_off[512];
+    __shared__ int s_ak[64];
+    __shared__ int s_moff[65];
+    __shared__ int s_n_routed;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int e = tid; e < 512; e += 256) {
+        s_cnt[e] = 0;
+    }
+    if (tid == 0) {
+        int acc = 0;
+        s_moff[0] = 0;
+        for (int m = 0; m < M; ++m) {
+            const int ak = active_k_opt ? active_k_opt[m] : top_k;
+            s_ak[m] = ak;
+            acc += ak;
+            s_moff[m + 1] = acc;
+        }
+    }
+    __syncthreads();
+
+    const int n_pairs = s_moff[M];
+    const int total_slots = M * top_k;
+    for (int idx = tid; idx < total_slots; idx += 256) {
+        const int m = idx / top_k;
+        const int w = idx - m * top_k;
+        if (w < s_ak[m]) {
+            const int ex = expert_ids_m[idx];
+            s_keys[s_moff[m] + w] = (static_cast<uint32_t>(ex) << 12) | (static_cast<uint32_t>(m) << 4) | static_cast<uint32_t>(w);
+            if (ex >= 0 && ex < 512) {
+                atomicAdd(&s_cnt[ex], 1);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        const int lane = tid;
+        int running = 0;
+        for (int base = 0; base < num_experts; base += 32) {
+            const int e = base + lane;
+            const int v = (e < num_experts) ? ((s_cnt[e] + 7) >> 3) : 0;
+            int incl = v;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const int prev = __shfl_up(incl, off, 32);
+                if (lane >= off) incl += prev;
+            }
+            if (e < num_experts) {
+                s_job_off[e] = running + (incl - v);
+            }
+            running += __shfl(incl, 31, 32);
+        }
+        if (lane == 0) {
+            s_n_routed = running;
+        }
+    }
+    __syncthreads();
+
+    const int slot_stride = top_k + 1;
+    const int n_routed = s_n_routed;
+    for (int e = tid; e < num_experts; e += 256) {
+        if (s_cnt[e] <= 0) continue;
+        const int base_job = s_job_off[e];
+        int chunk = 0;
+        int r = 0;
+        uint32_t packed = 0u;
+        uint32_t packed_hi = 0u;
+        for (int i = 0; i < n_pairs; ++i) {
+            const uint32_t k = s_keys[i];
+            if (static_cast<int>(k >> 12) == e) {
+                const int m = static_cast<int>((k >> 4) & 0xFFu);
+                const int w = static_cast<int>(k & 0xFu);
+                if (r < 4) {
+                    packed |= static_cast<uint32_t>(m) << (8 * r);
+                } else {
+                    packed_hi |= static_cast<uint32_t>(m) << (8 * (r - 4));
+                }
+                tok_slot_map[m * slot_stride + w] = ((base_job + chunk) << 8) | r;
+                ++r;
+                if (r == 8) {
+                    MoeBatchJobMeta meta;
+                    meta.expert_id = e;
+                    meta.rows = 8;
+                    meta.tok_packed = packed;
+                    meta.pad = packed_hi;
+                    metas_out[base_job + chunk] = meta;
+                    ++chunk;
+                    r = 0;
+                    packed = 0u;
+                    packed_hi = 0u;
+                }
+            }
+        }
+        if (r > 0) {
+            MoeBatchJobMeta meta;
+            meta.expert_id = e;
+            meta.rows = r;
+            meta.tok_packed = packed;
+            meta.pad = packed_hi;
+            metas_out[base_job + chunk] = meta;
+        }
+    }
+
+    const int n_shared = (M + 7) >> 3;
+    for (int j = tid; j < n_shared; j += 256) {
+        const int m0 = j << 3;
+        const int cnt = (M - m0 < 8) ? (M - m0) : 8;
+        uint32_t packed = 0u;
+        uint32_t packed_hi = 0u;
+        const int u = n_routed + j;
+        for (int r = 0; r < cnt; ++r) {
+            const int m = m0 + r;
+            if (r < 4) {
+                packed |= static_cast<uint32_t>(m) << (8 * r);
+            } else {
+                packed_hi |= static_cast<uint32_t>(m) << (8 * (r - 4));
+            }
+            tok_slot_map[m * slot_stride + top_k] = (u << 8) | r;
+        }
+        MoeBatchJobMeta meta;
+        meta.expert_id = -1;
+        meta.rows = cnt;
+        meta.tok_packed = packed;
+        meta.pad = packed_hi;
+        metas_out[u] = meta;
+    }
+    if (tid == 0) {
         counts_out[0] = n_routed + n_shared;
         counts_out[1] = n_routed;
         counts_out[2] = n_shared;
@@ -5037,6 +5314,171 @@ void moe_sg_decode_m_f32(
     const int* __restrict__ counts
 ) {
     moe_sg_decode_m_impl<true>(gu, dn, ctl, counts);
+}
+
+template <bool AllowM8>
+__device__ __forceinline__ void moe_sg_decode_k5_k8_m_impl(
+    const SgLinJob* __restrict__ gu,
+    const SgLinJob* __restrict__ dn,
+    uint32_t* __restrict__ ctl,
+    const int* __restrict__ counts
+) {
+    __shared__ uint32_t xl[8][2 * (AllowM8 ? 8 : 4) * 32 + 32];
+    __shared__ uint32_t wl_blk[8][160];
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    uint32_t* xw = xl[wave];
+    uint32_t* wl = wl_blk[wave];
+
+    const int nj = __builtin_amdgcn_readfirstlane(counts[0]);
+    const int n_routed = __builtin_amdgcn_readfirstlane(counts[1]);
+    const int n_shared = __builtin_amdgcn_readfirstlane(counts[2]);
+    if (nj <= 0) return;
+    if (blockIdx.x == 0 && threadIdx.x == 0) lookahead_hold(4u);
+
+    const int inter = __builtin_amdgcn_readfirstlane(dn[0].in_dim);
+    const int hidden = __builtin_amdgcn_readfirstlane(dn[0].out_dim);
+    const int n_mid = inter >> 7;
+    const int gu_units = 2 * (inter >> 4);
+    const int dn_units = hidden >> 4;
+    const uint32_t n_gu = static_cast<uint32_t>(nj) * static_cast<uint32_t>(gu_units);
+    const uint32_t total = n_gu + static_cast<uint32_t>(nj) * static_cast<uint32_t>(dn_units);
+
+    auto claim = [&]() -> uint32_t {
+        uint32_t v = 0;
+        if (lane == 0) v = atomicAdd(ctl, 1u);
+        return static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(__shfl(static_cast<int>(v), 0)));
+    };
+
+    uint32_t* pjc = nullptr;
+    int pu = 0;
+    int pblk = 0;
+    uint32_t pold = 0;
+    auto pmid = [&](uint32_t old) {
+        if (old == 15u) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            sg_mid_block_m(gu[2 * pu], gu[2 * pu + 1], dn[pu], pblk);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__AMDGCN__)
+            __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+            if (lane == 0) {
+                __hip_atomic_fetch_add(ctl + 2 + kSgJobWords * pu + 15, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+    };
+    auto pflush = [&]() {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+#if defined(__AMDGCN__)
+        __asm__ volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+#endif
+        uint32_t old = 0;
+        if (lane == 0) {
+            old = __hip_atomic_fetch_add(pjc, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        old = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(__shfl(static_cast<int>(old), 0)));
+        pmid(old);
+        pjc = nullptr;
+    };
+
+    uint32_t c = claim();
+    while (c < total) {
+        const bool is_gu = c < n_gu;
+        const uint32_t cc = is_gu ? c : (c - n_gu);
+        const int unit_span = is_gu ? gu_units : dn_units;
+        const int li = __builtin_amdgcn_readfirstlane(static_cast<int>(cc / static_cast<uint32_t>(unit_span)));
+        const int k = __builtin_amdgcn_readfirstlane(static_cast<int>(cc - static_cast<uint32_t>(li * unit_span)));
+        const int u = __builtin_amdgcn_readfirstlane(
+            is_gu
+                ? (li < n_shared ? (n_routed + li) : (li - n_shared))
+                : li
+        );
+        const int blk = __builtin_amdgcn_readfirstlane(k >> 4);
+        const int is_up = __builtin_amdgcn_readfirstlane((k >> 3) & 1);
+        const SgLinJob& j = is_gu ? gu[2 * u + is_up] : dn[u];
+        const int cb = __builtin_amdgcn_readfirstlane(is_gu ? (8 * blk + (k & 7)) : k);
+        uint32_t* jc = ctl + 2 + kSgJobWords * u;
+
+        if (!is_gu) {
+            if (pjc != nullptr) pflush();
+            if (lane == 0) {
+                while (__hip_atomic_load(jc + 15, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < static_cast<uint32_t>(n_mid)) {
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        }
+
+        const int k2 = __builtin_amdgcn_readfirstlane(j.k2);
+        const int jrows = __builtin_amdgcn_readfirstlane(j.rows);
+        if (k2 == 10) {
+            if (jrows <= 1) {
+                sg_unit_k5_lds<1>(j, cb, xw, wl, 1, is_gu ? pjc : nullptr, &pold);
+            } else if constexpr (!AllowM8) {
+                sg_unit_k5_lds<4>(j, cb, xw, wl, jrows, is_gu ? pjc : nullptr, &pold);
+            } else if (jrows <= 4) {
+                sg_unit_k5_lds<4>(j, cb, xw, wl, jrows, is_gu ? pjc : nullptr, &pold);
+            } else {
+                sg_unit_k5_lds<8>(j, cb, xw, wl, jrows, is_gu ? pjc : nullptr, &pold);
+            }
+        } else if (k2 == 16) {
+            if (jrows <= 1) {
+                sg_unit_kt<16, 1, 1>(j, cb, xw, 1, is_gu ? pjc : nullptr, &pold);
+            } else if constexpr (!AllowM8) {
+                sg_unit_kt<16, 4, 1>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
+            } else if (jrows <= 4) {
+                sg_unit_kt<16, 4, 1>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
+            } else {
+                sg_unit_kt<16, 8, 1>(j, cb, xw, jrows, is_gu ? pjc : nullptr, &pold);
+            }
+        } else {
+            __builtin_trap();
+        }
+
+        if (is_gu) {
+            if (pjc != nullptr) {
+                pmid(pold);
+            }
+            pjc = jc + blk;
+            pu = u;
+            pblk = blk;
+        }
+        c = claim();
+    }
+    if (pjc != nullptr) pflush();
+
+    uint32_t last = 0;
+    if (lane == 0) {
+        last = (atomicAdd(ctl + 1, 1u) == gridDim.x * 8 - 1) ? 1u : 0u;
+    }
+    if (__builtin_amdgcn_readfirstlane(__shfl(static_cast<int>(last), 0)) != 0) {
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+        const int n_words = 2 + kSgJobWords * nj;
+        for (int i = lane; i < n_words; i += 32) {
+            ctl[i] = 0u;
+        }
+        if (lane == 0) lookahead_hold(0u);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
+void moe_sg_decode_k5_k8_m4_f32(
+    const SgLinJob* __restrict__ gu,
+    const SgLinJob* __restrict__ dn,
+    uint32_t* __restrict__ ctl,
+    const int* __restrict__ counts
+) {
+    moe_sg_decode_k5_k8_m_impl<false>(gu, dn, ctl, counts);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void moe_sg_decode_k5_k8_m8_f32(
+    const SgLinJob* __restrict__ gu,
+    const SgLinJob* __restrict__ dn,
+    uint32_t* __restrict__ ctl,
+    const int* __restrict__ counts
+) {
+    moe_sg_decode_k5_k8_m_impl<true>(gu, dn, ctl, counts);
 }
 
 // Batched MoE down WHT128 + svh combine + HC inject across M tokens using `tok_slot_map`.

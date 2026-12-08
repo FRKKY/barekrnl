@@ -155,6 +155,8 @@ struct OpenAiChatReq {
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
     #[serde(default)]
     logit_bias: Option<HashMap<String, f32>>,
@@ -465,7 +467,12 @@ async fn handle_openai_completions(
     let prompt_tokens = m.tokenizer.encode(&req.prompt, false);
     let gen_req = GenerationRequest {
         prompt_tokens,
-        max_tokens: req.max_tokens.unwrap_or(256),
+        max_tokens: req.max_tokens.unwrap_or_else(|| {
+            std::env::var("BAREKRNL_DEFAULT_MAX_TOKENS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(16384)
+        }),
         sampling: SamplingParams {
             temperature: req.temperature.unwrap_or(0.0),
             seed: req.seed.unwrap_or(42),
@@ -880,6 +887,11 @@ pub struct Qwen4AppState {
     pub api_key: Option<String>,
     pub max_context: usize,
     pub gpu_arch: String,
+    pub gpu_cus: u32,
+    pub cpu_threads: usize,
+    pub xdna_report: barekrnl_amd::XdnaProbeReport,
+    pub ple_ring_stats: Arc<crate::uma_ple_ring::UmaPleRingStats>,
+    pub plug_calib: Option<crate::plug_calib::PlugCalibration>,
 }
 
 const MAX_VISION_BODY_BYTES: usize = 256 * 1024 * 1024;
@@ -1185,6 +1197,16 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
             "out_hidden_size": 0,
         }),
     };
+    let active_backend = barekrnl_amd::backend_for_kind(barekrnl_core::formats::ModelFormatKind::Exl3);
+    let registered_backends: Vec<String> = [
+        barekrnl_core::formats::ModelFormatKind::Exl3,
+        barekrnl_core::formats::ModelFormatKind::Gguf,
+        barekrnl_core::formats::ModelFormatKind::SafeTensors,
+        barekrnl_core::formats::ModelFormatKind::Nvfp4,
+    ]
+    .into_iter()
+    .map(|k| barekrnl_amd::backend_for_kind(k).name().to_string())
+    .collect();
     Json(serde_json::json!({
         "status": "ok",
         "model": st.model_id,
@@ -1204,6 +1226,26 @@ async fn q4_handle_health(State(st): State<Qwen4AppState>) -> impl IntoResponse 
             "calls": df_calls,
             "mean_al": df_al,
         },
+        "hardware": {
+            "cpu_threads": st.cpu_threads,
+            "gpu_cus": st.gpu_cus,
+            "dma_copy_stream": true,
+            "uma_ple_ring": {
+                "enabled": true,
+                "double_buffered": true,
+                "prefill_overlapped_chunks": st.ple_ring_stats.prefill_overlapped_chunks.load(std::sync::atomic::Ordering::Relaxed),
+                "decode_ring_steps": st.ple_ring_stats.decode_ring_steps.load(std::sync::atomic::Ordering::Relaxed),
+            },
+            "xdna_npu": st.xdna_report,
+        },
+        "quant_backend": {
+            "active": active_backend.name(),
+            "registered": registered_backends,
+            "supported_formats": [
+                "EXL3", "Q4_K", "Q6_K", "Q8_0", "F16", "BF16", "FP8E4M3FN", "FP8E4M3FNUZ", "MXFP4"
+            ],
+        },
+        "calibration": st.plug_calib,
     }))
 }
 
@@ -1395,6 +1437,15 @@ async fn q4_handle_openai_chat(
         }
     }
     let stops = parse_stops(&req.stop);
+    let thinking_budget = req.thinking_budget.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|k| k.get("thinking_budget"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+    });
+    let want_logprobs = req.logprobs.unwrap_or(false);
+    let top_logprobs_n = req.top_logprobs.unwrap_or(0);
     let cohort_req = CohortRequest {
         prompt_tokens,
         max_tokens,
@@ -1412,6 +1463,9 @@ async fn q4_handle_openai_chat(
         json_schema: extract_json_schema(&req.response_format),
         stop_sequences: stops.clone(),
         enable_thinking,
+        thinking_budget,
+        logprobs: want_logprobs,
+        top_logprobs: top_logprobs_n,
         addon_plan,
         mm: mm_input,
     };
@@ -1433,9 +1487,24 @@ async fn q4_handle_openai_chat(
         let mut reasoning = String::new();
         let mut tool_calls: Vec<serde_json::Value> = Vec::new();
         let mut cur_tool: Option<(String, String, String)> = None;
+        let mut lp_content: Vec<serde_json::Value> = Vec::new();
         let mut done_info = (0usize, 0usize, "stop", 0.0f64, 0.0f64);
         while let Some(ev) = c_stream.rx.recv().await {
             match ev {
+                CohortEvent::Logprob(lp) => {
+                    let s = st.tokenizer.decode(&[lp.token_id]);
+                    let bytes: Vec<u8> = s.as_bytes().to_vec();
+                    let tops: Vec<serde_json::Value> = lp
+                        .top_logprobs
+                        .iter()
+                        .map(|&(tid, lpv)| {
+                            let ts = st.tokenizer.decode(&[tid]);
+                            let tb: Vec<u8> = ts.as_bytes().to_vec();
+                            serde_json::json!({"token": ts, "logprob": lpv, "bytes": tb})
+                        })
+                        .collect();
+                    lp_content.push(serde_json::json!({"token": s, "logprob": lp.logprob, "bytes": bytes, "top_logprobs": tops}));
+                }
                 CohortEvent::Delta(bytes) => {
                     for d in parser.push_bytes(&bytes) {
                         match d {
@@ -1485,15 +1554,19 @@ async fn q4_handle_openai_chat(
         if !tool_calls.is_empty() {
             msg_obj["tool_calls"] = serde_json::Value::Array(tool_calls);
         }
+        let mut choice_obj = serde_json::json!({
+            "index": 0,
+            "message": msg_obj,
+            "finish_reason": final_finish_reason
+        });
+        if want_logprobs {
+            choice_obj["logprobs"] = serde_json::json!({"content": lp_content});
+        }
         return Json(serde_json::json!({
             "id": "chatcmpl-barekrnl-qwen4",
             "object": "chat.completion",
             "model": model_name,
-            "choices": [{
-                "index": 0,
-                "message": msg_obj,
-                "finish_reason": final_finish_reason
-            }],
+            "choices": [choice_obj],
             "usage": {
                 "prompt_tokens": prompt_len,
                 "completion_tokens": comp_len,
@@ -1508,12 +1581,37 @@ async fn q4_handle_openai_chat(
         .into_response();
     }
 
+    let tok_for_sse = st.tokenizer.clone();
     let sse = async_stream_gen(move |tx| async move {
         let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
         let mut done_info = (0usize, 0usize, "stop");
         let mut saw_tool_call = false;
         while let Some(ev) = c_stream.rx.recv().await {
             match ev {
+                CohortEvent::Logprob(lp) => {
+                    if want_logprobs {
+                        let s = tok_for_sse.decode(&[lp.token_id]);
+                        let bytes: Vec<u8> = s.as_bytes().to_vec();
+                        let tops: Vec<serde_json::Value> = lp
+                            .top_logprobs
+                            .iter()
+                            .map(|&(tid, lpv)| {
+                                let ts = tok_for_sse.decode(&[tid]);
+                                let tb: Vec<u8> = ts.as_bytes().to_vec();
+                                serde_json::json!({"token": ts, "logprob": lpv, "bytes": tb})
+                            })
+                            .collect();
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-barekrnl-qwen4",
+                            "object": "chat.completion.chunk",
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": {}, "logprobs": {"content": [{"token": s, "logprob": lp.logprob, "bytes": bytes, "top_logprobs": tops}]}}]
+                        });
+                        if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 CohortEvent::Delta(bytes) => {
                     for d in parser.push_bytes(&bytes) {
                         if matches!(d, StreamDelta::ToolCallStart { .. }) {
@@ -1593,7 +1691,11 @@ async fn q4_handle_openai_completions(
     if prompt_tokens.is_empty() || prompt_len >= st.max_context {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
     }
-    let max_tokens = req.max_tokens.unwrap_or(256).min(st.max_context.saturating_sub(prompt_len).max(1));
+    let default_max_tokens = std::env::var("BAREKRNL_DEFAULT_MAX_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(16384);
+    let max_tokens = req.max_tokens.unwrap_or(default_max_tokens).min(st.max_context.saturating_sub(prompt_len).max(1));
     let mut c_stream = match st.cohort.submit(CohortRequest {
         prompt_tokens,
         max_tokens,
@@ -1605,6 +1707,9 @@ async fn q4_handle_openai_completions(
         json_schema: None,
         stop_sequences: Vec::new(),
         enable_thinking: false,
+        thinking_budget: None,
+        logprobs: false,
+        top_logprobs: 0,
         addon_plan,
         mm: None,
     }) {
@@ -1615,6 +1720,7 @@ async fn q4_handle_openai_completions(
     let mut info = (0usize, 0usize, "stop", 0.0f64, 0.0f64);
     while let Some(ev) = c_stream.rx.recv().await {
         match ev {
+            CohortEvent::Logprob(_) => {}
             CohortEvent::Delta(b) => bytes_out.extend_from_slice(&b),
             CohortEvent::Done { completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s, .. } => {
                 info = (completion_tokens, cached_prefix_tokens, finish_reason, ttft_ms, decode_tok_s);
@@ -1701,6 +1807,12 @@ async fn q4_handle_anthropic_messages(
         Err(resp) => return resp,
     };
     let stops = req.stop_sequences.clone().unwrap_or_default();
+    let thinking_budget = req
+        .thinking
+        .as_ref()
+        .and_then(|t| t.get("budget_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
     let mut c_stream = match st.cohort.submit(CohortRequest {
         prompt_tokens,
         max_tokens,
@@ -1713,6 +1825,9 @@ async fn q4_handle_anthropic_messages(
         json_schema: None,
         stop_sequences: stops.clone(),
         enable_thinking,
+        thinking_budget,
+        logprobs: false,
+        top_logprobs: 0,
         addon_plan,
         mm: None,
     }) {
@@ -1736,6 +1851,7 @@ async fn q4_handle_anthropic_messages(
         let mut done_info = (prompt_len, 0usize, 0usize, "end_turn");
         while let Some(ev) = c_stream.rx.recv().await {
             match ev {
+                CohortEvent::Logprob(_) => {}
                 CohortEvent::Delta(bytes) => {
                     for d in parser.push_bytes(&bytes) {
                         match d {
@@ -1834,6 +1950,7 @@ async fn q4_handle_anthropic_messages(
         let mut saw_tool_call = false;
         while let Some(ev) = c_stream.rx.recv().await {
             match ev {
+                CohortEvent::Logprob(_) => {}
                 CohortEvent::Delta(bytes) => {
                     for d in parser.push_bytes(&bytes) {
                         if matches!(d, StreamDelta::ToolCallStart { .. }) {

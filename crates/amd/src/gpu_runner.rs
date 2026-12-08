@@ -952,11 +952,14 @@ impl HipRuntime {
                     "exl3_gemm_front8_splitk_f32",
                     "reduce_splitk_f32",
                     "moe_group_experts_m_k",
+                    "moe_group_experts_m64_k",
                     "moe_route_and_group_m_f32",
                     "moe_sg_xh_and_prep_m_f16",
                     "moe_sg_decode_m_f32",
                     "moe_sg_decode_m4_f32",
                     "moe_sg_decode_m8_f32",
+                    "moe_sg_decode_k5_k8_m4_f32",
+                    "moe_sg_decode_k5_k8_m8_f32",
                     "moe_down_combine_hc_write_m_f32",
                     "lookahead_init_k",
                     "lookahead_reset_k",
@@ -987,6 +990,7 @@ impl HipRuntime {
                     "gdn_step_full_v2_f32",
                     "gdn_step_full_v2_nogate_f32",
                     "gdn_step_full_v2_f16state_f32",
+                    "gdn_step_full_v2_bf16state_f32",
                     "qsa_prep_cache_f32",
                     "qsa_prep_cache_f16kv_f32",
                     "qsa_score_blocks_f32",
@@ -1018,6 +1022,21 @@ impl HipRuntime {
                     "hc_pack_fn_q8_frag_k",
                     "hc_pack_up_q8_frag_k",
                     "hc_w2_q8_m8_f32",
+                    "hc_w2_q8_m8_d2048_l256_f32",
+                    "hc_w2_down_mid_q8_m8_f32",
+                    "hc_w2_up_q8_m8_f32",
+                    "hc_w2_down_mid_q8_m8_d2048_l256_f32",
+                    "hc_w2_up_q8_m8_d2048_l256_f32",
+                    "hc_q8_dots_d2048_l256_r1_f32",
+                    "hc_q8_dots_d2048_l256_r2_f32",
+                    "hc_q8_dots_d2048_l256_r3_f32",
+                    "hc_q8_dots_d2048_l256_r4_f32",
+                    "hc_q8_dots_d2048_l256_r8_f32",
+                    "hc_q8_mix_d2048_l256_r1_f32",
+                    "hc_q8_mix_d2048_l256_r2_f32",
+                    "hc_q8_mix_d2048_l256_r3_f32",
+                    "hc_q8_mix_d2048_l256_r4_f32",
+                    "hc_q8_mix_d2048_l256_r8_f32",
                     "hc_down_frag_wmma_m8_f32",
                     "hc_down_frag_wmma_hi_m8_f32",
                     "hc_mid_frag_m8_f32",
@@ -1032,6 +1051,9 @@ impl HipRuntime {
                     "hc_down_bw_m8_f32",
                     "hc_mid_bw_m8_f32",
                     "hc_up_bw_m8_f32",
+                    "hc_down_bw_d2048_m8_f32",
+                    "hc_mid_bw_d2048_m8_f32",
+                    "hc_up_bw_d2048_m8_f32",
                     "hc_pack_h_f16_ss_m_f32",
                     "hc_down_inject_q8_f16x_m4_f32",
                     "hc_down_inject_q8_f16x_m6_f32",
@@ -1071,13 +1093,19 @@ impl HipRuntime {
                     "gdn_conv_commit_all_f32",
                     "gdn_step_verify_m_f32",
                     "gdn_step_verify_m_f16state_f32",
+                    "gdn_step_verify_m_bf16state_f32",
                     "gdn_step_verify_deferred_m_f32",
                     "gdn_step_verify_deferred_m_f16state_f32",
+                    "gdn_step_verify_deferred_m_bf16state_f32",
                     "gdn_verify_fused_m_f32",
                     "gdn_verify_fused_m_f16state_f32",
+                    "gdn_verify_fused_m_bf16state_f32",
+                    "gdn_verify_rolesplit_bf16_f32",
+                    "gdn_verify_rolesplit_cohort_bf16_f32",
                     "warm_device_pages_k",
                     "gdn_step_commit_k_f32",
                     "gdn_step_commit_k_f16state_f32",
+                    "gdn_step_commit_k_bf16state_f32",
                     "qsa_prep_cache_m_f32",
                     "qsa_prep_cache_m_meta_f32",
                     "qsa_prep_cache_m_f16kv_f32",
@@ -1086,6 +1114,8 @@ impl HipRuntime {
                     "qsa_attend_verify_m_meta_f32",
                     "qsa_attend_verify_m_f16kv_f32",
                     "qsa_attend_verify_m_meta_f16kv_f32",
+                    "qsa_attend_verify_m_legacy_f16kv_f32",
+                    "qsa_attend_verify_m_meta_legacy_f16kv_f32",
                     "qsa_attend_split_f16kv_m_f32",
                     "qsa_attend_split_f16kv_m_meta_f32",
                     "qsa_attend_split_reduce_m_f32",
@@ -1098,6 +1128,24 @@ impl HipRuntime {
                     "mtp_add_stream_embed_m_f32",
                     "mtp_advance_meta_f32",
                     "gemv_q2_128_lmhead_f32",
+                    "gemv_q2_128_lmhead_m_f32",
+                    "gemv_f16_f16in_m8_f32",
+                    "gemv_q8_64_f16in_m8_f32",
+                    "gemv_q8_64_f16in_m16_f32",
+                    "gemv_q8_64_f16in_b8_f32",
+                    "gemv_q4_64_f16in_m1_f32",
+                    "gemv_q4_64_f16in_m2_f32",
+                    "gemv_q4_64_f16in_m3_f32",
+                    "gemv_q4_64_f16in_m4_f32",
+                    "gemv_q4_64_f16in_m5_f32",
+                    "gemv_q4_64_f16in_m6_f32",
+                    "gemv_q4_64_f16in_m7_f32",
+                    "gemv_q4_64_f16in_m8_f32",
+                    "gemv_q4_64_f16in_m10_f32",
+                    "gemv_q4_64_f16in_m12_f32",
+                    "gemv_q4_64_f16in_m16_f32",
+                    "gemv_q4_64_f16in_b8_f32",
+                    "q2_block_top8_f32",
                     "argmax_partial_m_f32",
                     "verify_greedy_from_argmax_m",
                     "argmax_m_from_partial_f32",
@@ -1115,7 +1163,9 @@ impl HipRuntime {
                     "dflash_residual_add_f32",
                     "dflash_grouped_conv_f32",
                     "dflash_qk_norm_rope_store_f32",
+                    "dflash_qk_norm_rope_store_meta_f32",
                     "dflash_swa_gqa_f32",
+                    "dflash_swa_gqa_meta_f32",
                     "dflash_swiglu_f32_f16",
                     "dflash_topk16_stage1_f32",
                     "dflash_topk16_stage2_f32",
@@ -1232,13 +1282,16 @@ impl HipRuntime {
                     "moe_hc_inject_acc_f32_k",
                     "f16_wmma_dense_f32",
                     "hc_dequant_fn_f16_k",
+                    "hc_dequant_fn_q4_f16_k",
                     "hc_dequant_fn_fb_f16_k",
                     "hc_ss_down_prefill_f16_wmma_f32",
                     "hc_ss_down_384_f16_wmma_f32",
                     "hc_ss_down_384_fb_f16_wmma_f32",
                     "hc_prep_t_inj_prefill_f32",
                     "hc_dequant_up_f16_k",
+                    "hc_dequant_up_q4_f16_k",
                     "hc_dequant_up_fb_f16_k",
+                    "hc_dequant_up_fb_q4_f16_k",
                     "hc_up_wmma_mix_prefill_f16_f32",
                     "hc_up_mix_fb_prefill_f16_f32",
                     "hc_up_mix_fb64_prefill_f16_f32",
@@ -1286,6 +1339,7 @@ impl HipRuntime {
                     "hc_up_mix_fb_d64_k",
                     "hc_up_mix_fb_d64_v2_k",
                     "hc_up_mix_fb_d64_v3_k",
+                    "hc_up_mix_fb_d64_v4_k",
                     "hc_up_mix_d256_m32_k",
                     "moe_merge_tiles_96_to_192_k",
                     "exl3_wmma_moe_gate_96_k128_wht_k4_k",
@@ -1324,9 +1378,15 @@ impl HipRuntime {
                     "exl3_wmma_moe_up_swiglu_192_td_iu4_k",
                     "exl3_wmma_moe_down_192_td_iu4_k",
                     "exl3_wmma_moe_pair_192_td_iu4_k",
+                    "exl3_wmma_moe_gate_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_up_swiglu_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_down_192_td_iu4_k5_k",
+                    "exl3_wmma_moe_pair_192_td_iu4_k5_k",
                     "exl3_wmma_moe_gate_192_k128_wht_k4_k",
                     "exl3_wmma_moe_up_swiglu_192_k128_wht_k4_k",
                     "exl3_lm_head_to_q2_128_k",
+                    "exl3_lm_head_to_q4_64_k",
+                    "exl3_lm_head_rescore_top8_k",
                     "hc_ss_reduce_nblks_k",
                 ][..],
             ),
@@ -1338,7 +1398,9 @@ impl HipRuntime {
                     "gdn_wy_prep_f16_k",
                     "gdn_wy_recur_chunk_f32",
                     "gdn_wy_recur_chunk_f16state_f32",
+                    "gdn_wy_recur_chunk_bf16state_f32",
                     "gdn_wy_recur_f16_k",
+                    "gdn_wy_recur_f16_bf16state_k",
                     "gdn_rmsnorm_silu_chunk_f32",
                     "gdn_rmsnorm_silu_wht_f16_k",
                     "gdn_rmsnorm_silu_iu4_g64_k",
@@ -1347,11 +1409,14 @@ impl HipRuntime {
                     "gdn_prep_qk_ab_f16in_f32qk_f32",
                     "gdn_scan_prefill_f32",
                     "gdn_scan_prefill_f16state_f32",
+                    "gdn_scan_prefill_bf16state_f32",
                     "gdn_scan_prefill_f16io_f32",
                     "gdn_scan_prefill_f16io_f16state_f32",
+                    "gdn_scan_prefill_f16io_bf16state_f32",
                     "gdn_scan_prefill_f16io_w32_k",
                     "gdn_scan_prefill_f32qk_f16vo_k",
                     "gdn_scan_prefill_f16io_v2_k",
+                    "gdn_scan_prefill_f16io_v2_bf16state_k",
                     "gdn_scan_wmma16_f16io_f32",
                 ][..],
             ),
@@ -3000,6 +3065,19 @@ impl HipRuntime {
         grid_x: u32,
         stream: HipStream,
     ) -> Result<(), String> {
+        self.launch_exl3_ring_flow_m_k2(jobs_dev, items_dev, n_items, m_tokens, grid_x, 12, stream)
+    }
+
+    pub fn launch_exl3_ring_flow_m_k2(
+        &self,
+        jobs_dev: u64,
+        items_dev: u64,
+        n_items: i32,
+        m_tokens: i32,
+        grid_x: u32,
+        max_k2: i32,
+        stream: HipStream,
+    ) -> Result<(), String> {
         let mut jp = jobs_dev;
         let mut ip = items_dev;
         let mut ni = n_items;
@@ -3010,8 +3088,10 @@ impl HipRuntime {
             &mut ni as *mut _ as *mut c_void,
             &mut mp as *mut _ as *mut c_void,
         ];
-        let use_stream = std::env::var_os("BAREKRNL_RING_STREAM").is_some();
-        let use_sg_dense = std::env::var_os("BAREKRNL_SG_DENSE").is_some();
+        let use_sg_dense = std::env::var_os("BAREKRNL_SG_DENSE").is_some() && max_k2 <= 12;
+        let use_stream = std::env::var_os("BAREKRNL_NO_RING_STREAM").is_none()
+            && !use_sg_dense
+            && max_k2 <= 12;
         let (kname, bx) = if use_stream {
             let k = if m_tokens <= 4 {
                 "exl3_ring_flow_m4_f"
@@ -3190,6 +3270,40 @@ impl HipRuntime {
             &mut co as *mut _ as *mut c_void,
         ];
         self.launch_kernel("moe_group_experts_m_k", (1, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_group_experts_m64(
+        &self,
+        expert_ids_m_dev: u64,
+        active_k_opt_dev: u64,
+        m_tokens: i32,
+        top_k: i32,
+        num_experts: i32,
+        metas_out_dev: u64,
+        tok_slot_map_dev: u64,
+        counts_out_dev: u64,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let mut eid = expert_ids_m_dev;
+        let mut ak = active_k_opt_dev;
+        let mut mp = m_tokens;
+        let mut tk = top_k;
+        let mut ne = num_experts;
+        let mut mo = metas_out_dev;
+        let mut tsm = tok_slot_map_dev;
+        let mut co = counts_out_dev;
+        let mut args = [
+            &mut eid as *mut _ as *mut c_void,
+            &mut ak as *mut _ as *mut c_void,
+            &mut mp as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+            &mut ne as *mut _ as *mut c_void,
+            &mut mo as *mut _ as *mut c_void,
+            &mut tsm as *mut _ as *mut c_void,
+            &mut co as *mut _ as *mut c_void,
+        ];
+        self.launch_kernel("moe_group_experts_m64_k", (1, 1, 1), (256, 1, 1), 0, stream, &mut args)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3381,6 +3495,43 @@ impl HipRuntime {
             &mut ct as *mut _ as *mut c_void,
         ];
         let k_name = if m_toks <= 4 {
+            "moe_sg_decode_m4_f32"
+        } else {
+            "moe_sg_decode_m8_f32"
+        };
+        self.launch_kernel(k_name, (grid_x, 1, 1), (256, 1, 1), 0, stream, &mut args)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_sg_decode_m_k2(
+        &self,
+        gu_dev: u64,
+        dn_dev: u64,
+        ctl_dev: u64,
+        counts_dev: u64,
+        m_toks: usize,
+        routed_k2: i32,
+        shared_k2: i32,
+        grid_x: u32,
+        stream: HipStream,
+    ) -> Result<(), String> {
+        let mut gu = gu_dev;
+        let mut dn = dn_dev;
+        let mut ctl = ctl_dev;
+        let mut ct = counts_dev;
+        let mut args = [
+            &mut gu as *mut _ as *mut c_void,
+            &mut dn as *mut _ as *mut c_void,
+            &mut ctl as *mut _ as *mut c_void,
+            &mut ct as *mut _ as *mut c_void,
+        ];
+        let k_name = if m_toks <= 4
+            && routed_k2 == 10
+            && shared_k2 == 16
+            && std::env::var_os("BAREKRNL_NO_MOE_SG_K5_LDS").is_none()
+        {
+            "moe_sg_decode_k5_k8_m4_f32"
+        } else if m_toks <= 4 {
             "moe_sg_decode_m4_f32"
         } else {
             "moe_sg_decode_m8_f32"
