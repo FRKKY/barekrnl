@@ -97,38 +97,54 @@ __device__ __forceinline__ void tile_row_dot_m(
             }
         }
     } else if constexpr (Fmt == TileWeightFmt::Q6_K) {
+        // Each lane owns four consecutive `ql` bytes (eight weights) per block, so a block costs one
+        // u32 of low nibbles, one u32 of high bits and two float4 of x instead of byte-wide loads.
+        // Half n, byte column l: weight l uses ql[l] low nibble, l+32 uses ql[l+32] low, l+64 and
+        // l+96 use the high nibbles; qh[l] carries the four 2-bit tops; scale index (l>>4) + {0,2,4,6}.
         const int nb = in_dim >> 8;
         const BlockQ6_K* __restrict__ blks = reinterpret_cast<const BlockQ6_K*>(row_ptr);
+        const int half = lane >> 4;
+        const int hi_col = (lane >> 3) & 1;
+        const int g4 = (lane & 7) << 2;
+        const int ql_off = half * 64 + hi_col * 32 + g4;
+        const int qh_off = half * 32 + g4;
+        const int sc_off = half * 8 + (g4 >> 4) + hi_col * 2;
+        const int qh_sh = hi_col * 2;
+        const int k_off = half * 128 + hi_col * 32 + g4;
         for (int b = 0; b < nb; ++b) {
             const BlockQ6_K& blk = blks[b];
+            uint32_t qlw, qhw;
+            __builtin_memcpy(&qlw, blk.ql + ql_off, 4);
+            __builtin_memcpy(&qhw, blk.qh + qh_off, 4);
             const float d = f16_bits_to_f32(blk.d);
-            const int is = lane >> 4;
+            const float d_lo = d * static_cast<float>(blk.sc[sc_off]);
+            const float d_hi = d * static_cast<float>(blk.sc[sc_off + 4]);
+            float w_lo[4], w_hi[4];
 #pragma unroll
-            for (int n128 = 0; n128 < 2; ++n128) {
-                const uint8_t* qlp = blk.ql + n128 * 64;
-                const uint8_t* qhp = blk.qh + n128 * 32;
-                const int8_t* scp = blk.sc + n128 * 8;
-                const uint8_t qlo0 = qlp[lane];
-                const uint8_t qlo1 = qlp[lane + 32];
-                const uint8_t qh = qhp[lane];
-                const int i1 = static_cast<int>((qlo0 & 0x0Fu) | ((qh & 3u) << 4)) - 32;
-                const int i2 = static_cast<int>((qlo1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32;
-                const int i3 = static_cast<int>((qlo0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32;
-                const int i4 = static_cast<int>((qlo1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32;
-                const float w1 = d * static_cast<float>(scp[is + 0]) * static_cast<float>(i1);
-                const float w2 = d * static_cast<float>(scp[is + 2]) * static_cast<float>(i2);
-                const float w3 = d * static_cast<float>(scp[is + 4]) * static_cast<float>(i3);
-                const float w4 = d * static_cast<float>(scp[is + 6]) * static_cast<float>(i4);
-                const int base_k = (b << 8) + n128 * 128 + lane;
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t qb = (qlw >> (8 * i)) & 0xFFu;
+                const uint32_t hb = ((qhw >> (8 * i)) & 0xFFu) >> qh_sh;
+                w_lo[i] = d_lo * static_cast<float>(static_cast<int>((qb & 0x0Fu) | ((hb & 3u) << 4)) - 32);
+                w_hi[i] = d_hi * static_cast<float>(static_cast<int>((qb >> 4) | (((hb >> 4) & 3u) << 4)) - 32);
+            }
+            const int k = (b << 8) + k_off;
 #pragma unroll
-                for (int m = 0; m < MaxM; ++m) {
-                    if (m < M) {
-                        const float* xm = x_m + static_cast<size_t>(m) * in_dim;
-                        acc[m] = __builtin_fmaf(w1, xm[base_k + 0], acc[m]);
-                        acc[m] = __builtin_fmaf(w2, xm[base_k + 32], acc[m]);
-                        acc[m] = __builtin_fmaf(w3, xm[base_k + 64], acc[m]);
-                        acc[m] = __builtin_fmaf(w4, xm[base_k + 96], acc[m]);
-                    }
+            for (int m = 0; m < MaxM; ++m) {
+                if (m < M) {
+                    const float* xm = x_m + static_cast<size_t>(m) * in_dim + k;
+                    float4 xl, xh;
+                    __builtin_memcpy(&xl, xm, 16);
+                    __builtin_memcpy(&xh, xm + 64, 16);
+                    float t = acc[m];
+                    t = __builtin_fmaf(w_lo[0], xl.x, t);
+                    t = __builtin_fmaf(w_lo[1], xl.y, t);
+                    t = __builtin_fmaf(w_lo[2], xl.z, t);
+                    t = __builtin_fmaf(w_lo[3], xl.w, t);
+                    t = __builtin_fmaf(w_hi[0], xh.x, t);
+                    t = __builtin_fmaf(w_hi[1], xh.y, t);
+                    t = __builtin_fmaf(w_hi[2], xh.z, t);
+                    t = __builtin_fmaf(w_hi[3], xh.w, t);
+                    acc[m] = t;
                 }
             }
         }
