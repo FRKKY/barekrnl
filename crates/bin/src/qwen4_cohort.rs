@@ -3956,6 +3956,8 @@ impl CohortScheduler {
         dflash_acc_toks: Arc<AtomicU64>,
     ) {
         let _ = session.ensure_spec_state();
+        let gguf = session.model.is_gguf();
+        let spec_mode = if gguf { "none" } else { spec_mode };
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
         if session.state_key != 0
             && let Some((tier, found)) = crate::state_spill::DiskTier::from_env(session.state_key)
@@ -3980,7 +3982,8 @@ impl CohortScheduler {
                 }
             }
         }
-        if !pool.is_empty()
+        if !gguf
+            && !pool.is_empty()
             && std::env::var_os("BAREKRNL_NO_COHORT_GRAPH").is_none()
             && std::env::var_os("BAREKRNL_NO_GRAPH_WARMUP").is_none()
             && std::env::var_os("BAREKRNL_SKIP_WARMUP").is_none()
@@ -4355,7 +4358,7 @@ impl CohortScheduler {
                     && batch_idxs
                         .iter()
                         .any(|&i| active[i].req.prompt_tokens.len() <= 64 || active[i].in_thinking);
-                if batch_idxs.len() >= 2 && !skip_two_short_batch {
+                if batch_idxs.len() >= 2 && !skip_two_short_batch && !gguf {
                     let t_bpf = Instant::now();
                     let n_b = batch_idxs.len();
                     let addon_plan = active[batch_idxs[0]].req.addon_plan.clone();
@@ -5126,10 +5129,12 @@ impl CohortScheduler {
             // Batched decode applies one lm_head LoRA plan to every row; trunk addons or mixed
             // plans take the per-job path below.
             let common_hash = active[decode_indices[0]].req.addon_plan.addon_hash;
-            if decode_indices.iter().any(|&i| {
-                let p = &active[i].req.addon_plan;
-                p.has_trunk_mods() || p.addon_hash != common_hash
-            }) {
+            if gguf
+                || decode_indices.iter().any(|&i| {
+                    let p = &active[i].req.addon_plan;
+                    p.has_trunk_mods() || p.addon_hash != common_hash
+                })
+            {
                 for &job_idx in &decode_indices {
                     if let Err(e) = ensure_idx_in_session(&mut active, &mut pool, job_idx, session) {
                         let _ = active[job_idx].tx.blocking_send(CohortEvent::Error(e));

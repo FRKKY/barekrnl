@@ -329,3 +329,88 @@ DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_f16_f32, TileWeightFmt::F16)
 DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_bf16_f32, TileWeightFmt::BF16)
 DEFINE_TILE_MOE_KERNEL(tile_moe_grouped_fp8_fn_f32, TileWeightFmt::FP8E4M3FN)
 
+
+// Single-token routed MoE straight from raw GGUF expert stacks ([num_experts, rows, cols] contiguous).
+// gate/up: mid[slot * inter + r] = silu(Wg[e][r] . x) * (Wu[e][r] . x), e = expert_ids[slot].
+template <TileWeightFmt Fmt>
+__device__ __forceinline__ void moe_gguf_gate_up_core(
+    const uint8_t* __restrict__ wg,
+    const uint8_t* __restrict__ wu,
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ x,
+    float* __restrict__ mid,
+    int inter,
+    int in_dim,
+    int row_stride_bytes,
+    uint64_t expert_stride_bytes,
+    int top_k
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
+    const int slot = static_cast<int>(blockIdx.y);
+    if (row >= inter || slot >= top_k) return;
+    const size_t off = static_cast<size_t>(expert_ids[slot]) * expert_stride_bytes
+        + static_cast<size_t>(row) * row_stride_bytes;
+    float ag[1] = {0.0f};
+    float au[1] = {0.0f};
+    tile_row_dot_m<Fmt, 1>(wg + off, x, in_dim, 1, lane, ag);
+    tile_row_dot_m<Fmt, 1>(wu + off, x, in_dim, 1, lane, au);
+    const float g = wave_sum_f32(ag[0]);
+    const float u = wave_sum_f32(au[0]);
+    if (lane == 0) {
+        mid[static_cast<size_t>(slot) * inter + row] = g / (1.0f + expf(-g)) * u;
+    }
+}
+
+// down + combine: out[r] = shared_weight * shared_down[r] + sum_slot expert_weights[slot] * (Wd[e][r] . mid[slot]).
+template <TileWeightFmt Fmt>
+__device__ __forceinline__ void moe_gguf_down_combine_core(
+    const uint8_t* __restrict__ wd,
+    const int* __restrict__ expert_ids,
+    const float* __restrict__ expert_weights,
+    const float* __restrict__ mid,
+    const float* __restrict__ shared_down,
+    const float* __restrict__ shared_weight,
+    float* __restrict__ out,
+    int out_dim,
+    int inter,
+    int row_stride_bytes,
+    uint64_t expert_stride_bytes,
+    int top_k
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int row = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    for (int slot = 0; slot < top_k; ++slot) {
+        const size_t off = static_cast<size_t>(expert_ids[slot]) * expert_stride_bytes
+            + static_cast<size_t>(row) * row_stride_bytes;
+        float acc[1] = {0.0f};
+        tile_row_dot_m<Fmt, 1>(wd + off, mid + static_cast<size_t>(slot) * inter, inter, 1, lane, acc);
+        total = __builtin_fmaf(expert_weights[slot], acc[0], total);
+    }
+    total = wave_sum_f32(total);
+    if (lane == 0) {
+        out[row] = __builtin_fmaf(shared_weight[0], shared_down[row], total);
+    }
+}
+
+#define DEFINE_MOE_GGUF_KERNELS(GU_NAME, DN_NAME, FMT) \
+extern "C" __global__ __launch_bounds__(256) \
+void GU_NAME(const uint8_t* __restrict__ wg, const uint8_t* __restrict__ wu, const int* __restrict__ expert_ids, \
+    const float* __restrict__ x, float* __restrict__ mid, int inter, int in_dim, int row_stride_bytes, \
+    uint64_t expert_stride_bytes, int top_k) { \
+    moe_gguf_gate_up_core<FMT>(wg, wu, expert_ids, x, mid, inter, in_dim, row_stride_bytes, expert_stride_bytes, top_k); \
+} \
+extern "C" __global__ __launch_bounds__(256) \
+void DN_NAME(const uint8_t* __restrict__ wd, const int* __restrict__ expert_ids, const float* __restrict__ expert_weights, \
+    const float* __restrict__ mid, const float* __restrict__ shared_down, const float* __restrict__ shared_weight, \
+    float* __restrict__ out, int out_dim, int inter, int row_stride_bytes, uint64_t expert_stride_bytes, int top_k) { \
+    moe_gguf_down_combine_core<FMT>(wd, expert_ids, expert_weights, mid, shared_down, shared_weight, out, out_dim, inter, \
+        row_stride_bytes, expert_stride_bytes, top_k); \
+}
+
+DEFINE_MOE_GGUF_KERNELS(moe_gguf_gate_up_q6_k_f32, moe_gguf_down_combine_q6_k_f32, TileWeightFmt::Q6_K)
+DEFINE_MOE_GGUF_KERNELS(moe_gguf_gate_up_q8_0_f32, moe_gguf_down_combine_q8_0_f32, TileWeightFmt::Q8_0)

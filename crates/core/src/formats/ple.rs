@@ -35,9 +35,73 @@ pub struct PleNgramTable {
     head_vocab_sizes: Vec<u64>,
     multipliers: [u64; 3],
     head_bias: Vec<f32>,
+    /// Rows are raw BF16 `[head_dim]` (GGUF `per_layer_token_embd.weight`), no trellis, no bias.
+    bf16_raw: bool,
 }
 
 impl PleNgramTable {
+    /// Open an uncompressed BF16 GGUF engram table; hashing metadata comes from the body GGUF (`qwen4exp.ple.*`).
+    pub fn open_bf16_gguf(engram: &Path, body: &crate::formats::gguf::GgufFile) -> Result<Self, String> {
+        use crate::formats::gguf::{GgmlType, GgufFile, GgufValue};
+        let g = GgufFile::open(engram)?;
+        let t = g
+            .tensors
+            .get("per_layer_token_embd.weight")
+            .ok_or_else(|| format!("missing per_layer_token_embd.weight in {}", engram.display()))?;
+        if t.ggml_type != GgmlType::BF16 || t.dims.len() != 2 {
+            return Err(format!("engram tensor must be 2-D BF16, got {:?} {:?}", t.ggml_type, t.dims));
+        }
+        let (head_dim, rows) = (t.dims[0], t.dims[1]);
+        let arr = |k: &str| -> Result<Vec<u64>, String> {
+            match body.metadata.get(k) {
+                Some(GgufValue::Array(a)) => a
+                    .iter()
+                    .map(|v| v.as_usize().map(|u| u as u64).ok_or_else(|| format!("non-int in {k}")))
+                    .collect(),
+                _ => Err(format!("missing array metadata {k}")),
+            }
+        };
+        let head_offsets = arr("qwen4exp.ple.head_offsets")?;
+        let head_vocab_sizes = arr("qwen4exp.ple.head_vocab_sizes")?;
+        let mul = arr("qwen4exp.ple.layer_multipliers")?;
+        let num_heads = head_offsets.len();
+        if mul.len() < 3 || num_heads == 0 || num_heads != head_vocab_sizes.len() || head_dim == 0 {
+            return Err("bad qwen4exp.ple.* metadata".into());
+        }
+        let f = File::open(engram).map_err(|e| format!("open {}: {e}", engram.display()))?;
+        let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", engram.display()))?;
+        let off = t.data_offset as usize;
+        let need = rows
+            .checked_mul(head_dim * 2)
+            .and_then(|b| b.checked_add(off))
+            .ok_or("engram size overflow")?;
+        if mmap.len() < need {
+            return Err(format!("{} truncated: {} < {need}", engram.display(), mmap.len()));
+        }
+        Ok(Self {
+            mmap,
+            shards: vec![(off, rows)],
+            shard_rows: rows,
+            row_stride_bytes: head_dim * 2,
+            rows,
+            cols: head_dim,
+            k_bits: 0,
+            num_heads,
+            head_dim,
+            head_offsets,
+            head_vocab_sizes,
+            multipliers: [mul[0], mul[1], mul[2]],
+            head_bias: Vec::new(),
+            bf16_raw: true,
+        })
+    }
+
+    /// Element `d` of a raw BF16 row, rounded to f16 (same output precision as the trellis path).
+    #[inline]
+    fn bf16_at(&self, row: usize, d: usize) -> f16 {
+        f16::from_f32(half::bf16::from_bits(self.read_row_u16(row, d)).to_f32())
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", path.display()))?;
@@ -171,6 +235,7 @@ impl PleNgramTable {
             head_vocab_sizes,
             multipliers,
             head_bias,
+            bf16_raw: false,
         })
     }
 
@@ -267,6 +332,12 @@ impl PleNgramTable {
             return Err(format!("PLE embed_dim {expected} > 4096"));
         };
         for (h, &row) in head_rows[..self.num_heads].iter().enumerate() {
+            if self.bf16_raw {
+                for (d, val) in buf[h * self.head_dim..(h + 1) * self.head_dim].iter_mut().enumerate() {
+                    *val = self.bf16_at(row, d).to_f32();
+                }
+                continue;
+            }
             let scale = f16::from_bits(self.read_row_u16(row, 0)).to_f32();
             let dst = &mut buf[h * self.head_dim..(h + 1) * self.head_dim];
             let bias_base = h * self.head_dim;
@@ -299,8 +370,18 @@ impl PleNgramTable {
             ));
         }
         for (h, &row) in head_rows[..self.num_heads].iter().enumerate() {
-            let scale = f16::from_bits(self.read_row_u16(row, 0)).to_f32();
             let base = h * self.head_dim;
+            if self.bf16_raw {
+                for d in 0..self.head_dim {
+                    let hval = self.bf16_at(row, d);
+                    out_f16[base + d] = hval.to_bits();
+                    if let Some(ref mut f32_slice) = out_f32 {
+                        f32_slice[base + d] = hval.to_f32();
+                    }
+                }
+                continue;
+            }
+            let scale = f16::from_bits(self.read_row_u16(row, 0)).to_f32();
             let dst16 = &mut out_f16[base..base + self.head_dim];
             if let Some(ref mut f32_slice) = out_f32 {
                 let dst32 = &mut f32_slice[base..base + self.head_dim];
@@ -348,6 +429,12 @@ impl PleNgramTable {
 
     #[inline]
     fn decode_row_f16_into(&self, h: usize, row: usize, syms_buf: &mut [u32], dst16: &mut [u16]) {
+        if self.bf16_raw {
+            for (d, v) in dst16[..self.head_dim].iter_mut().enumerate() {
+                *v = self.bf16_at(row, d).to_bits();
+            }
+            return;
+        }
         let lut = mul1_lut();
         let hd = self.head_dim;
         let k_bits = self.k_bits;
@@ -562,6 +649,36 @@ impl PleFp8GgufTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `PLE_EXL3=<ngram_embedding.safetensors> PLE_BF16=<engram.gguf> PLE_BODY=<model.gguf> cargo test -p barekrnl-core bf16_engram -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bf16_engram_matches_exl3_trellis() {
+        let e = PleNgramTable::open(Path::new(&std::env::var("PLE_EXL3").unwrap())).unwrap();
+        let body = crate::formats::gguf::GgufFile::open(Path::new(&std::env::var("PLE_BODY").unwrap())).unwrap();
+        let b = PleNgramTable::open_bf16_gguf(Path::new(&std::env::var("PLE_BF16").unwrap()), &body).unwrap();
+        assert_eq!(e.embed_dim(), b.embed_dim());
+        assert_eq!((&e.head_offsets, &e.head_vocab_sizes, e.multipliers), (&b.head_offsets, &b.head_vocab_sizes, b.multipliers));
+        let n = e.embed_dim();
+        let (mut x, mut y, mut y16) = (vec![0f32; n], vec![0f32; n], vec![0u16; n]);
+        let mut min_cos = 1f64;
+        for i in 0..200u32 {
+            let (u0, u1, u2) = (i * 1237 % 248000, i * 7919 % 248000, i * 104729 % 248000);
+            e.gather_token(u0, u1, u2, &mut x).unwrap();
+            b.gather_token(u0, u1, u2, &mut y).unwrap();
+            b.gather_batch_f16_no_advise(&[(u0, u1, u2)], &mut y16).unwrap();
+            assert!(y.iter().zip(&y16).all(|(a, &q)| *a == f16::from_bits(q).to_f32()));
+            let (mut d, mut xx, mut yy) = (0f64, 0f64, 0f64);
+            for (a, c) in x.iter().zip(&y) {
+                d += (*a as f64) * (*c as f64);
+                xx += (*a as f64).powi(2);
+                yy += (*c as f64).powi(2);
+            }
+            min_cos = min_cos.min(d / (xx.sqrt() * yy.sqrt()).max(1e-30));
+        }
+        println!("bf16 engram vs exl3 trellis: min_cos={min_cos:.6} over 200 trigrams");
+        assert!(min_cos > 0.95, "min_cos {min_cos}");
+    }
 
     #[test]
     fn test_decode_fp8_e4m3fn() {
