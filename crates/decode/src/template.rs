@@ -148,6 +148,116 @@ struct TextOnlyChatMessage<'a> {
     name: &'a Option<String>,
 }
 
+/// Qwen4's template effort word for the client's thinking switch and OpenAI effort word.
+/// Mirrors `encoding_qwen4.py` (`THINKING_MAPPING`) with Crucible's aliases for the OpenAI words.
+pub fn qwen4_effort(enable_thinking: bool, word: Option<&str>) -> &'static str {
+    if !enable_thinking {
+        return "off";
+    }
+    match word {
+        Some("off" | "none") => "off",
+        Some("low" | "minimal") => "low",
+        Some("xhigh" | "max") => "xhigh",
+        _ => "high",
+    }
+}
+
+/// `json.dumps(v, ensure_ascii=False)`: the model saw tool schemas with Python's `", "` / `": "`.
+fn py_json(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::Array(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                py_json(x, out);
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(o) => {
+            out.push('{');
+            for (i, (k, x)) in o.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::Value::String(k.clone()).to_string());
+                out.push_str(": ");
+                py_json(x, out);
+            }
+            out.push('}');
+        }
+        _ => out.push_str(&v.to_string()),
+    }
+}
+
+fn py_text(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::String(s) => out.push_str(s),
+        _ => py_json(v, out),
+    }
+}
+
+/// The leading system turn of every Qwen4 prompt: the effort line, then the tools block.
+fn qwen4_system_prefix(out: &mut String, tools: Option<&[serde_json::Value]>, effort: &str) {
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push('.');
+    let tools = tools.unwrap_or_default();
+    if !tools.is_empty() {
+        out.push_str(
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for t in tools {
+            let is_wrapped = t.get("type").and_then(|x| x.as_str()) == Some("function") && t.get("function").is_some();
+            if is_wrapped {
+                py_json(t, out);
+            } else {
+                let function = t.get("function").unwrap_or(t);
+                py_json(&serde_json::json!({"type": "function", "function": function}), out);
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+             <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n\
+             {parameter-value}\n</parameter>\n</function>\n</tool_call>",
+        );
+    }
+    out.push_str("<|im_end|>\n");
+}
+
+fn qwen4_tool_call(out: &mut String, call: &serde_json::Value) {
+    let function = call.get("function").filter(|f| f.is_object()).unwrap_or(call);
+    out.push_str("<tool_call>\n<function=");
+    out.push_str(function.get("name").and_then(|x| x.as_str()).unwrap_or(""));
+    out.push_str(">\n");
+    // OpenAI sends arguments as a JSON string, transformers as an object.
+    let parsed;
+    let arguments = match function.get("arguments") {
+        Some(serde_json::Value::String(s)) => {
+            parsed = serde_json::from_str::<serde_json::Value>(s.trim())
+                .unwrap_or_else(|_| serde_json::json!({ "": s }));
+            Some(&parsed)
+        }
+        other => other,
+    };
+    let objects: Vec<&serde_json::Value> = match arguments {
+        Some(serde_json::Value::Array(items)) => items.iter().collect(),
+        Some(v) => vec![v],
+        None => vec![],
+    };
+    for (k, v) in objects.iter().filter_map(|o| o.as_object()).flatten() {
+        out.push_str("<parameter=");
+        out.push_str(k);
+        out.push_str(">\n");
+        py_text(v, out);
+        out.push_str("\n</parameter>\n");
+    }
+    out.push_str("</function>\n</tool_call>");
+}
+
 pub struct ChatTemplateEngine {
     env: Environment<'static>,
     has_template: bool,
@@ -286,6 +396,56 @@ impl ChatTemplateEngine {
         })
     }
 
+    /// Text-only port of `Qwen4ChatEncoder.encode` from the model's `encoding_qwen4.py`,
+    /// pinned to its output by `qwen4_port_matches_official_encoder`.
+    // ponytail: tool results are not reordered to match call ids; add when a client sends them out of order.
+    pub fn render_qwen4(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+        effort: &str,
+    ) -> String {
+        let mut out = String::new();
+        qwen4_system_prefix(&mut out, tools, effort);
+        for m in messages {
+            let role = if m.role == "developer" { "system" } else { m.role.as_str() };
+            out.push_str("<|im_start|>");
+            out.push_str(role);
+            out.push('\n');
+            let body = m.content_text();
+            match role {
+                "assistant" if body.trim().starts_with("<think>") => {
+                    out.push_str(body.trim());
+                }
+                "assistant" => {
+                    out.push_str("<think>");
+                    out.push_str(m.reasoning_content.as_deref().unwrap_or("").trim());
+                    out.push_str("</think>");
+                    out.push_str(body.trim());
+                }
+                "tool" => {
+                    out.push_str(&body);
+                    out.push('\n');
+                }
+                _ => out.push_str(&body),
+            }
+            if role == "assistant" {
+                for call in m.tool_calls.iter().flatten() {
+                    qwen4_tool_call(&mut out, call);
+                }
+            }
+            out.push_str("<|im_end|>\n");
+        }
+        if add_generation_prompt {
+            out.push_str("<|im_start|>assistant\n<think>");
+            if effort == "off" {
+                out.push_str("</think>");
+            }
+        }
+        out
+    }
+
     pub fn render(
         &self,
         messages: &[ChatMessage],
@@ -293,6 +453,10 @@ impl ChatTemplateEngine {
         add_generation_prompt: bool,
         enable_thinking: bool,
     ) -> Result<String, String> {
+        if !self.has_template && self.is_qwen4 {
+            let effort = qwen4_effort(enable_thinking, None);
+            return Ok(self.render_qwen4(messages, tools, add_generation_prompt, effort));
+        }
         if !self.has_template {
             // Clean ChatML fallback when no template file exists
             let mut out = String::new();
@@ -362,14 +526,36 @@ impl ChatTemplateEngine {
         add_generation_prompt: bool,
         enable_thinking: bool,
     ) -> Result<(Vec<PromptSegment>, bool), String> {
+        let effort = qwen4_effort(enable_thinking, None);
+        self.render_multimodal_segments_with_effort(messages, tools, add_generation_prompt, effort)
+    }
+
+    /// `effort` is a Qwen4 template word from [`qwen4_effort`]; `"off"` disables thinking.
+    pub fn render_multimodal_segments_with_effort(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&[serde_json::Value]>,
+        add_generation_prompt: bool,
+        effort: &str,
+    ) -> Result<(Vec<PromptSegment>, bool), String> {
+        let enable_thinking = effort != "off";
         let has_visual = messages.iter().any(|m| m.has_visual_parts());
         if !has_visual {
-            let txt = self.render(messages, tools, add_generation_prompt, enable_thinking)?;
+            let txt = if !self.has_template && self.is_qwen4 {
+                self.render_qwen4(messages, tools, add_generation_prompt, effort)
+            } else {
+                self.render(messages, tools, add_generation_prompt, enable_thinking)?
+            };
             return Ok((vec![PromptSegment::Text(txt)], false));
         }
 
         let mut segs: Vec<PromptSegment> = Vec::new();
         let mut text_buf = String::new();
+        if self.is_qwen4 {
+            // ponytail: visual turns get the official system prefix (effort line + tools) but keep
+            // the plain per-message rendering below; port tool turns here if vision agents need them.
+            qwen4_system_prefix(&mut text_buf, tools, effort);
+        }
         for m in messages {
             text_buf.push_str("<|im_start|>");
             text_buf.push_str(&m.role);
@@ -474,6 +660,30 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_port_matches_official_encoder() {
+        // Golden strings come from the model's own `encoding_qwen4.py` (`render_string`).
+        let golden: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/qwen4_tools_golden.json")).unwrap();
+        let eng = ChatTemplateEngine::from_raw(None, String::new(), "<|im_end|>".into())
+            .unwrap()
+            .with_qwen4(true);
+        let cases = golden.as_object().unwrap();
+        assert!(cases.len() >= 4);
+        for (name, case) in cases {
+            let msgs: Vec<ChatMessage> = serde_json::from_value(case["messages"].clone()).unwrap();
+            let tools = case["tools"].as_array().map(Vec::as_slice);
+            for effort in ["high", "off", "low"] {
+                let want = case[effort].as_str().unwrap();
+                assert_eq!(eng.render_qwen4(&msgs, tools, true, effort), want, "{name} {effort}");
+            }
+            assert_eq!(eng.render(&msgs, tools, true, false).unwrap(), case["off"].as_str().unwrap());
+        }
+        assert_eq!(qwen4_effort(true, Some("medium")), "high");
+        assert_eq!(qwen4_effort(true, Some("none")), "off");
+        assert_eq!(qwen4_effort(false, Some("xhigh")), "off");
+    }
+
+    #[test]
     fn parses_multimodal_parts_and_renders_segments() {
         let json_msg = r#"{
           "role": "user",
@@ -492,7 +702,12 @@ mod tests {
         let (segs, has_vis) = eng.render_multimodal_segments(&[msg], None, true, false).unwrap();
         assert!(has_vis);
         assert_eq!(segs.len(), 4);
-        assert_eq!(segs[0], PromptSegment::Text("<|im_start|>user\nCount shapes: ".into()));
+        assert_eq!(
+            segs[0],
+            PromptSegment::Text(
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nCount shapes: ".into()
+            )
+        );
         assert!(matches!(segs[1], PromptSegment::Visual(VisualPlaceholder::ImageUrl(_))));
         assert!(matches!(segs[2], PromptSegment::Visual(VisualPlaceholder::VideoFrames { .. })));
         assert_eq!(segs[3], PromptSegment::Text("<|im_end|>\n<|im_start|>assistant\n<think></think>".into()));
