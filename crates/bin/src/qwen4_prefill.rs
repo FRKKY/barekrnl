@@ -103,7 +103,7 @@ pub struct MultimodalPrefillInput {
     pub rope_pos_delta: i32,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct CheckpointSlice {
     pub off: usize,
     pub len: usize,
@@ -163,8 +163,174 @@ impl HybridCheckpoint {
 struct HybridRadixNode {
     tokens: Vec<u32>,
     ckpt: Option<HybridCheckpoint>,
+    /// Copy of this node's checkpoint in the disk tier: file and its size.
+    disk: Option<(std::path::PathBuf, u64)>,
+    /// Addon partition this node belongs to.
+    addon_hash: u64,
     children: HashMap<u32, usize>,
     last_tick: u64,
+}
+
+/// Region layout of a spilled checkpoint payload (and of its MTP buffer, when present).
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SpillLayout {
+    gdn_states: Vec<CheckpointSlice>,
+    conv_hists: Vec<CheckpointSlice>,
+    ple_hist: CheckpointSlice,
+    qsa_k: Vec<CheckpointSlice>,
+    qsa_v: Vec<CheckpointSlice>,
+    qsa_idx_k_raw: Vec<CheckpointSlice>,
+    qsa_idx_k_pool: Vec<CheckpointSlice>,
+    mtp: Option<SpillMtpLayout>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SpillMtpLayout {
+    mtp_pos: usize,
+    h_trunk_last: CheckpointSlice,
+    k: CheckpointSlice,
+    v: CheckpointSlice,
+    idx_k_raw: CheckpointSlice,
+    idx_k_pool: CheckpointSlice,
+}
+
+fn slices_fit<'a>(slices: impl IntoIterator<Item = &'a CheckpointSlice>, bytes: usize) -> bool {
+    slices.into_iter().all(|s| s.off.checked_add(s.len).is_some_and(|end| end <= bytes))
+}
+
+/// Copies a checkpoint to host memory in the disk-tier format.
+fn checkpoint_to_spill(c: &HybridCheckpoint, addon_hash: u64, fingerprint: u64) -> Result<crate::state_spill::SpillState, String> {
+    let (payload, mut layout) = match &c.payload {
+        CheckpointPayload::Gpu {
+            buf,
+            gdn_states,
+            conv_hists,
+            ple_hist,
+            qsa_k,
+            qsa_v,
+            qsa_idx_k_raw,
+            qsa_idx_k_pool,
+        } => {
+            let mut v = vec![0u8; buf.bytes];
+            buf.download(&mut v)?;
+            let layout = SpillLayout {
+                gdn_states: gdn_states.clone(),
+                conv_hists: conv_hists.clone(),
+                ple_hist: ple_hist.clone(),
+                qsa_k: qsa_k.clone(),
+                qsa_v: qsa_v.clone(),
+                qsa_idx_k_raw: qsa_idx_k_raw.clone(),
+                qsa_idx_k_pool: qsa_idx_k_pool.clone(),
+                mtp: None,
+            };
+            (v, layout)
+        }
+        #[cfg(test)]
+        CheckpointPayload::Synthetic { bytes } => (vec![0xA5u8; *bytes], SpillLayout::default()),
+    };
+    let mut mtp = Vec::new();
+    if let Some(m) = &c.mtp {
+        mtp = vec![0u8; m.buf.bytes];
+        m.buf.download(&mut mtp)?;
+        layout.mtp = Some(SpillMtpLayout {
+            mtp_pos: m.mtp_pos,
+            h_trunk_last: m.h_trunk_last.clone(),
+            k: m.k.clone(),
+            v: m.v.clone(),
+            idx_k_raw: m.idx_k_raw.clone(),
+            idx_k_pool: m.idx_k_pool.clone(),
+        });
+    }
+    Ok(crate::state_spill::SpillState {
+        header: crate::state_spill::SpillHeader {
+            fingerprint,
+            addon_hash,
+            kv_len: c.kv_len,
+            rope_pos_delta: c.rope_pos_delta,
+            exact_first_tok: c.exact_first_tok,
+            n_tokens: c.tokens.len(),
+            payload_bytes: payload.len(),
+            mtp_bytes: mtp.len(),
+            layout: serde_json::to_value(&layout).map_err(|e| e.to_string())?,
+        },
+        tokens: c.tokens.clone(),
+        payload,
+        mtp,
+    })
+}
+
+/// Rebuilds a checkpoint from the disk-tier format. The file is outside the process, so every
+/// region is bounds-checked before a GPU copy can use it.
+fn checkpoint_from_spill(api: Option<&Arc<HipApi>>, st: crate::state_spill::SpillState) -> Result<HybridCheckpoint, String> {
+    let layout: SpillLayout = serde_json::from_value(st.header.layout).map_err(|e| e.to_string())?;
+    let regions = layout
+        .gdn_states
+        .iter()
+        .chain(&layout.conv_hists)
+        .chain(std::iter::once(&layout.ple_hist))
+        .chain(&layout.qsa_k)
+        .chain(&layout.qsa_v)
+        .chain(&layout.qsa_idx_k_raw)
+        .chain(&layout.qsa_idx_k_pool);
+    if !slices_fit(regions, st.payload.len()) {
+        return Err("spilled checkpoint region outside payload".into());
+    }
+    if let Some(m) = &layout.mtp
+        && !slices_fit([&m.h_trunk_last, &m.k, &m.v, &m.idx_k_raw, &m.idx_k_pool], st.mtp.len())
+    {
+        return Err("spilled MTP region outside buffer".into());
+    }
+    if st.header.kv_len > st.tokens.len() {
+        return Err("spilled checkpoint kv_len exceeds its tokens".into());
+    }
+    let Some(api) = api else {
+        #[cfg(test)]
+        return Ok(HybridCheckpoint {
+            kv_len: st.header.kv_len,
+            rope_pos_delta: st.header.rope_pos_delta,
+            tokens: st.tokens,
+            exact_first_tok: st.header.exact_first_tok,
+            mtp: None,
+            payload: CheckpointPayload::Synthetic { bytes: st.payload.len() },
+        });
+        #[cfg(not(test))]
+        return Err("no GPU runtime to restore a spilled checkpoint".into());
+    };
+    let buf = HipDevBuf::alloc(api.clone(), st.payload.len())?;
+    buf.upload(&st.payload)?;
+    let mtp = match layout.mtp {
+        Some(m) => {
+            let mbuf = HipDevBuf::alloc(api.clone(), st.mtp.len())?;
+            mbuf.upload(&st.mtp)?;
+            Some(MtpCheckpointGpu {
+                buf: Arc::new(mbuf),
+                mtp_pos: m.mtp_pos,
+                h_trunk_last: m.h_trunk_last,
+                k: m.k,
+                v: m.v,
+                idx_k_raw: m.idx_k_raw,
+                idx_k_pool: m.idx_k_pool,
+            })
+        }
+        None => None,
+    };
+    Ok(HybridCheckpoint {
+        kv_len: st.header.kv_len,
+        rope_pos_delta: st.header.rope_pos_delta,
+        tokens: st.tokens,
+        exact_first_tok: st.header.exact_first_tok,
+        mtp,
+        payload: CheckpointPayload::Gpu {
+            buf: Arc::new(buf),
+            gdn_states: layout.gdn_states,
+            conv_hists: layout.conv_hists,
+            ple_hist: layout.ple_hist,
+            qsa_k: layout.qsa_k,
+            qsa_v: layout.qsa_v,
+            qsa_idx_k_raw: layout.qsa_idx_k_raw,
+            qsa_idx_k_pool: layout.qsa_idx_k_pool,
+        },
+    })
 }
 
 /// Token-prefix radix cache storing self-contained GDN/conv/PLE + QSA KV+indexer checkpoints,
@@ -176,6 +342,8 @@ pub struct HybridRadixCache {
     max_ckpts: usize,
     max_bytes: usize,
     cur_bytes: usize,
+    disk: Option<crate::state_spill::DiskTier>,
+    disk_api: Option<Arc<HipApi>>,
 }
 
 impl Default for HybridRadixCache {
@@ -196,6 +364,8 @@ impl HybridRadixCache {
             nodes: vec![HybridRadixNode {
                 tokens: Vec::new(),
                 ckpt: None,
+                disk: None,
+                addon_hash: 0,
                 children: HashMap::new(),
                 last_tick: 0,
             }],
@@ -204,6 +374,99 @@ impl HybridRadixCache {
             max_ckpts: max_ckpts.max(2),
             max_bytes: max_bytes.max(64 * 1024 * 1024),
             cur_bytes: 0,
+            disk: None,
+            disk_api: None,
+        }
+    }
+
+    /// Adds a disk tier: checkpoints evicted from RAM are written there and read back on a
+    /// prefix hit. `found` are the files a previous process left for this configuration.
+    pub fn attach_disk_tier(
+        &mut self,
+        tier: crate::state_spill::DiskTier,
+        found: Vec<crate::state_spill::SpillEntry>,
+        api: Option<Arc<HipApi>>,
+    ) {
+        for e in found {
+            self.tick += 1;
+            let id = self.node_for_insert(e.addon_hash, &e.tokens);
+            self.nodes[id].disk = Some((e.path, e.bytes));
+        }
+        self.disk = Some(tier);
+        self.disk_api = api;
+    }
+
+    /// Writes an evicted checkpoint to the disk tier, deleting the least recently used disk
+    /// copies when the tier is full.
+    // ponytail: the device-to-host copy runs on the caller (the GPU worker); only the file write
+    // is on the writer thread. Move the copy too if eviction stalls show up in stream latency.
+    fn spill_node(&mut self, id: usize, ckpt: &HybridCheckpoint) {
+        if self.nodes[id].disk.is_some() {
+            return;
+        }
+        let Some(tier) = self.disk.as_mut() else {
+            return;
+        };
+        let need = ckpt.byte_size() as u64;
+        if need > tier.max_bytes() {
+            return;
+        }
+        while tier.used_bytes() + need + (1 << 20) > tier.max_bytes() {
+            let oldest = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.disk.is_some())
+                .min_by_key(|(_, n)| n.last_tick)
+                .map(|(i, _)| i);
+            let Some(i) = oldest else {
+                break;
+            };
+            if let Some((path, bytes)) = self.nodes[i].disk.take() {
+                tier.forget(&path, bytes);
+            }
+        }
+        let st = match checkpoint_to_spill(ckpt, self.nodes[id].addon_hash, tier.fingerprint()) {
+            Ok(st) => st,
+            Err(e) => {
+                eprintln!("[barekrnl] state spill skipped: {e}");
+                return;
+            }
+        };
+        self.nodes[id].disk = tier.spill(st);
+    }
+
+    /// Reads node `id`'s checkpoint back from disk into RAM. A file that cannot be used is deleted.
+    // ponytail: the read blocks the GPU worker (about 1 s per 2 GiB on NVMe); far cheaper than
+    // the re-prefill it replaces, but read on a helper thread if it shows up in stream latency.
+    fn promote_from_disk(&mut self, id: usize) -> Option<HybridCheckpoint> {
+        let (path, bytes) = self.nodes[id].disk.clone()?;
+        let tier = self.disk.as_mut()?;
+        let t0 = std::time::Instant::now();
+        let loaded = tier
+            .load(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|st| checkpoint_from_spill(self.disk_api.as_ref(), st));
+        match loaded {
+            Ok(ckpt) => {
+                eprintln!(
+                    "[barekrnl] state restored from disk: {} tokens, {} MiB, {} ms",
+                    ckpt.kv_len,
+                    bytes >> 20,
+                    t0.elapsed().as_millis()
+                );
+                self.cur_bytes = self.cur_bytes.saturating_add(ckpt.byte_size());
+                self.nodes[id].ckpt = Some(ckpt.clone());
+                self.nodes[id].last_tick = self.tick;
+                self.evict_old_ckpts();
+                Some(ckpt)
+            }
+            Err(e) => {
+                eprintln!("[barekrnl] state restore from {} failed: {e}", path.display());
+                tier.forget(&path, bytes);
+                self.nodes[id].disk = None;
+                None
+            }
         }
     }
 
@@ -219,6 +482,15 @@ impl HybridRadixCache {
         self.roots.insert(0u64, 0usize);
         self.tick = 1;
         self.cur_bytes = 0;
+        // Addon hashes are positional, so after a registry change neither the files on disk nor
+        // anything written from now on may be read by another process: purge, and continue
+        // under a fingerprint only this process knows.
+        if let Some(tier) = self.disk.as_mut() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            tier.purge((nonce ^ (u64::from(std::process::id()) << 32)) | 1);
+        }
     }
 
     fn root_for_insert(&mut self, addon_hash: u64) -> usize {
@@ -229,6 +501,8 @@ impl HybridRadixCache {
         self.nodes.push(HybridRadixNode {
             tokens: Vec::new(),
             ckpt: None,
+            disk: None,
+            addon_hash,
             children: HashMap::new(),
             last_tick: self.tick,
         });
@@ -246,6 +520,19 @@ impl HybridRadixCache {
         }
         let added_bytes = ckpt.byte_size();
         self.tick += 1;
+        let id = self.node_for_insert(addon_hash, prefix_tokens);
+        if let Some(old) = self.nodes[id].ckpt.take() {
+            self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_size());
+        }
+        self.nodes[id].ckpt = Some(ckpt);
+        self.nodes[id].last_tick = self.tick;
+        self.cur_bytes = self.cur_bytes.saturating_add(added_bytes);
+        self.evict_old_ckpts();
+    }
+
+    /// The node whose path from the `addon_hash` root spells `prefix_tokens`, created (splitting
+    /// an edge where needed) if it does not exist yet.
+    fn node_for_insert(&mut self, addon_hash: u64, prefix_tokens: &[u32]) -> usize {
         let mut cur = self.root_for_insert(addon_hash);
         let mut pos = 0usize;
         while pos < prefix_tokens.len() {
@@ -269,11 +556,14 @@ impl HybridRadixCache {
             if common > 0 {
                 let tail_toks = self.nodes[child_id].tokens[common..].to_vec();
                 let tail_ckpt = self.nodes[child_id].ckpt.take();
+                let tail_disk = self.nodes[child_id].disk.take();
                 let tail_children = std::mem::take(&mut self.nodes[child_id].children);
                 let tail_id = self.nodes.len();
                 self.nodes.push(HybridRadixNode {
                     tokens: tail_toks,
                     ckpt: tail_ckpt,
+                    disk: tail_disk,
+                    addon_hash,
                     children: tail_children,
                     last_tick: self.tick,
                 });
@@ -286,26 +576,20 @@ impl HybridRadixCache {
             }
             break;
         }
-
         if pos == prefix_tokens.len() {
-            if let Some(old) = self.nodes[cur].ckpt.take() {
-                self.cur_bytes = self.cur_bytes.saturating_sub(old.byte_size());
-            }
-            self.nodes[cur].ckpt = Some(ckpt);
-            self.nodes[cur].last_tick = self.tick;
-        } else {
-            let new_id = self.nodes.len();
-            let first = prefix_tokens[pos];
-            self.nodes.push(HybridRadixNode {
-                tokens: prefix_tokens[pos..].to_vec(),
-                ckpt: Some(ckpt),
-                children: HashMap::new(),
-                last_tick: self.tick,
-            });
-            self.nodes[cur].children.insert(first, new_id);
+            return cur;
         }
-        self.cur_bytes = self.cur_bytes.saturating_add(added_bytes);
-        self.evict_old_ckpts();
+        let new_id = self.nodes.len();
+        self.nodes.push(HybridRadixNode {
+            tokens: prefix_tokens[pos..].to_vec(),
+            ckpt: None,
+            disk: None,
+            addon_hash,
+            children: HashMap::new(),
+            last_tick: self.tick,
+        });
+        self.nodes[cur].children.insert(prefix_tokens[pos], new_id);
+        new_id
     }
 
     fn evict_old_ckpts(&mut self) {
@@ -323,6 +607,7 @@ impl HybridRadixCache {
             if let Some((_, oldest)) = ckpt_ids.first() {
                 if let Some(removed) = self.nodes[*oldest].ckpt.take() {
                     self.cur_bytes = self.cur_bytes.saturating_sub(removed.byte_size());
+                    self.spill_node(*oldest, &removed);
                 }
             } else {
                 break;
@@ -395,6 +680,8 @@ impl HybridRadixCache {
         let mut cur = root;
         let mut pos = 0usize;
         let mut best: Option<HybridCheckpoint> = None;
+        // Deepest matching node below `best` whose checkpoint lives only on disk.
+        let mut on_disk: Option<usize> = None;
         while pos < limit {
             let tok = prompt[pos];
             let Some(&child_id) = self.nodes[cur].children.get(&tok) else {
@@ -407,11 +694,14 @@ impl HybridRadixCache {
             self.nodes[child_id].last_tick = self.tick;
             if let Some(ref c) = self.nodes[child_id].ckpt {
                 best = Some(c.clone());
+                on_disk = None;
+            } else if self.nodes[child_id].disk.is_some() {
+                on_disk = Some(child_id);
             }
             pos += edge_len;
             cur = child_id;
         }
-        best
+        on_disk.and_then(|id| self.promote_from_disk(id)).or(best)
     }
 
     /// Attach an MTP checkpoint snapshot to an existing full-prompt `HybridCheckpoint`.
@@ -11192,6 +11482,41 @@ impl Qwen4Session {
 #[cfg(test)]
 mod hybrid_radix_tests {
     use super::*;
+
+    #[test]
+    fn evicted_checkpoints_come_back_from_disk() {
+        let mib = 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!("bk-radix-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let open = || crate::state_spill::DiskTier::open(&dir, 5, 512 * mib as u64, 0).unwrap();
+
+        // RAM budget 64 MiB: the second 40 MiB checkpoint pushes the first one out to disk.
+        let mut cache = HybridRadixCache::with_budget(8, 64 * mib);
+        let (tier, found) = open();
+        cache.attach_disk_tier(tier, found, None);
+        cache.insert_checkpoint_for(3, &[1, 2, 3], fake_ckpt(&[1, 2, 3], 40 * mib));
+        cache.insert_checkpoint_for(3, &[9, 9], fake_ckpt(&[9, 9], 40 * mib));
+        let hit = cache.match_prefix_any_for(3, &[1, 2, 3, 4]).expect("restored from disk");
+        assert_eq!((hit.kv_len, hit.tokens.as_slice()), (3, &[1u32, 2, 3][..]));
+        assert!(matches!(hit.payload, CheckpointPayload::Synthetic { bytes } if bytes == 40 * mib));
+        // Other addon partitions never see it.
+        assert!(cache.match_prefix_any_for(4, &[1, 2, 3, 4]).is_none());
+        // Restoring [1,2,3] pushed [9,9] out in turn; both are on disk for the next process.
+        drop(cache);
+
+        let mut cache = HybridRadixCache::with_budget(8, 64 * mib);
+        let (tier, found) = open();
+        assert_eq!(found.len(), 2);
+        cache.attach_disk_tier(tier, found, None);
+        assert_eq!(cache.match_prefix_any_for(3, &[9, 9, 1]).expect("survives restart").kv_len, 2);
+
+        // A registry change purges the tier: nothing is restored afterwards, here or after restart.
+        cache.clear();
+        assert!(cache.match_prefix_any_for(3, &[1, 2, 3, 4]).is_none());
+        drop(cache);
+        assert!(open().1.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn fake_ckpt(tokens: &[u32], payload_bytes: usize) -> HybridCheckpoint {
         HybridCheckpoint {

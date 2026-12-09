@@ -15,6 +15,7 @@ pub mod qwen4_cohort;
 #[cfg(feature = "serve")]
 pub mod scheduler;
 pub mod sd;
+pub mod state_spill;
 #[cfg(feature = "serve")]
 pub mod server;
 
