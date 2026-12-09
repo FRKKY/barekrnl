@@ -228,10 +228,4 @@ mod tests {
             ]
         );
     }
-
-    #[test]
-    fn ring_slot_alternation_index_is_disjoint() {
-        assert_ne!(0usize & 1, 1usize & 1);
-        assert_ne!(2usize & 1, 3usize & 1);
-    }
 }

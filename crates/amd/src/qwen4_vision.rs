@@ -1458,7 +1458,7 @@ pub fn build_mrope_positions(
             continue;
         }
         if tok == image_token_id {
-            while v_idx < visuals.len() && visuals[v_idx].is_video && v_frame_left == 0 {
+            if v_idx < visuals.len() && visuals[v_idx].is_video && v_frame_left == 0 {
                 return Err("image token encountered while expecting video run".into());
             }
             if v_idx >= visuals.len() {

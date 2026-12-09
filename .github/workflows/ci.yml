@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # GPU parity (amd_gpu_test, verify-qwen4) needs gfx1151 and runs on the box, not here.
+      - run: cargo build --locked --bin barekrnl
+      - run: cargo test --locked --lib --workspace
+      # Deny-by-default lints only; style warnings are not gated yet.
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: python3 scripts/check-licenses.py
