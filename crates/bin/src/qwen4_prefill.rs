@@ -1221,6 +1221,7 @@ fn uses_hipblaslt_epilogue(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[track_caller]
 fn launch_exl3_wmma_dense(
     rt: &HipRuntime,
     w: &GpuExl3Weight,
@@ -1236,6 +1237,14 @@ fn launch_exl3_wmma_dense(
     out_is_f16: bool,
     stream: HipStream,
 ) -> Result<(), String> {
+    if w.ggml != 0 {
+        return Err(format!(
+            "EXL3-only batched prefill kernel reached with a GGUF weight ({}x{}, {b_toks} tokens) at {}",
+            w.out_dim,
+            w.in_dim,
+            std::panic::Location::caller()
+        ));
+    }
     if !w.out_dim.is_multiple_of(128) {
         return Err(format!("EXL3 prefill out_dim {} not divisible by 128", w.out_dim));
     }
@@ -1601,6 +1610,7 @@ fn launch_hadamard4_iu4(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[track_caller]
 fn run_dense_exl3_iu4(
     rt: &HipRuntime,
     w: &GpuExl3Weight,
@@ -1614,6 +1624,14 @@ fn run_dense_exl3_iu4(
     hc_opt: Option<Iu4HcInject>,
     stream: HipStream,
 ) -> Result<(), String> {
+    if w.ggml != 0 {
+        return Err(format!(
+            "EXL3-only batched prefill kernel reached with a GGUF weight ({}x{}, {b_toks} tokens) at {}",
+            w.out_dim,
+            w.in_dim,
+            std::panic::Location::caller()
+        ));
+    }
     let g128 = prefill_iu4_true_g128();
     let w_q4_bytes = w.out_dim * (w.in_dim / 2);
     let w_q4_ptr = w_tmp_ptr;
@@ -1751,7 +1769,7 @@ fn launch_exl3_dequant_wht_dense(
         1i32,
         w.in_dim as i32,
         w.out_dim as i32,
-        w.k2 as i32,
+        if w.ggml != 0 { w.ggml as i32 } else { w.k2 as i32 },
         w.cb_id,
         weight_mode(w),
         w.split_k as i32,
@@ -1778,7 +1796,7 @@ fn launch_exl3_dequant_wht_dense(
         &mut row_off as *mut _ as *mut c_void,
     ];
     rt.launch_kernel(
-        "exl3_dequant_wht_experts_f16_k",
+        if w.ggml != 0 { "gguf_dequant_f16_k" } else { "exl3_dequant_wht_experts_f16_k" },
         ((w.out_dim / 128) as u32, (w.in_dim / 128) as u32, 1),
         (256, 1, 1),
         0,
@@ -2505,9 +2523,13 @@ fn run_moe_prefill(
         )?;
         return trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sg_inj"));
     }
-    let use_moe_lt = b_toks >= 512
-        && session.rt.api.has_hipblaslt()
-        && std::env::var_os("BAREKRNL_MOE_LT").is_some();
+    let moe_gguf = moe.experts_gate.ggml != 0;
+    if moe_gguf && (b_toks <= 64 || !session.rt.api.has_hipblaslt()) {
+        return Err("GGUF batched MoE prefill needs hipBLASLt and more than 64 tokens".into());
+    }
+    let use_moe_lt = session.rt.api.has_hipblaslt()
+        && (moe_gguf || (b_toks >= 512 && std::env::var_os("BAREKRNL_MOE_LT").is_some()));
+    let moe_dequant_k = if moe_gguf { "gguf_dequant_f16_k" } else { "exl3_dequant_wht_experts_f16_k" };
     let td_192_iu4_mode = std::env::var("BAREKRNL_MOE_192_TD_IU4").ok();
     let td_192_iu4_ok = match td_192_iu4_mode.as_deref() {
         Some("0") | Some("false") | Some("off") | Some("none") => false,
@@ -3009,19 +3031,19 @@ fn run_moe_prefill(
             moe.experts_down.svh_stride_bytes / 2,
         );
         let (mut gk2, mut gcb, mut gmod, mut gsk) = (
-            moe.experts_gate.k2 as i32,
+            if moe_gguf { moe.experts_gate.ggml as i32 } else { moe.experts_gate.k2 as i32 },
             moe.experts_gate.cb_id,
             if moe.experts_gate.is_front { 1i32 } else { 0i32 },
             1i32,
         );
         let (mut uk2, mut ucb, mut umod, mut usk) = (
-            moe.experts_up.k2 as i32,
+            if moe_gguf { moe.experts_up.ggml as i32 } else { moe.experts_up.k2 as i32 },
             moe.experts_up.cb_id,
             if moe.experts_up.is_front { 1i32 } else { 0i32 },
             1i32,
         );
         let (mut dk2, mut dcb, mut dmod, mut dsk) = (
-            moe.experts_down.k2 as i32,
+            if moe_gguf { moe.experts_down.ggml as i32 } else { moe.experts_down.k2 as i32 },
             moe.experts_down.cb_id,
             if moe.experts_down.is_front { 1i32 } else { 0i32 },
             1i32,
@@ -3083,7 +3105,7 @@ fn run_moe_prefill(
                 &mut r0_off as *mut _ as *mut c_void,
             ];
             session.rt.launch_kernel(
-                "exl3_dequant_wht_experts_f16_k",
+                moe_dequant_k,
                 ((inter / 128) as u32, (d / 128) as u32, b_batch as u32),
                 (256, 1, 1),
                 0,
@@ -3111,7 +3133,7 @@ fn run_moe_prefill(
                 &mut u_off as *mut _ as *mut c_void,
             ];
             session.rt.launch_kernel(
-                "exl3_dequant_wht_experts_f16_k",
+                moe_dequant_k,
                 ((inter / 128) as u32, (d / 128) as u32, b_batch as u32),
                 (256, 1, 1),
                 0,
@@ -3191,7 +3213,7 @@ fn run_moe_prefill(
                 &mut r0_off as *mut _ as *mut c_void,
             ];
             session.rt.launch_kernel(
-                "exl3_dequant_wht_experts_f16_k",
+                moe_dequant_k,
                 ((d / 128) as u32, (inter / 128) as u32, b_batch as u32),
                 (256, 1, 1),
                 0,
@@ -5881,11 +5903,16 @@ impl Qwen4Session {
         if pos0 + b_toks > self.max_seq {
             return Err(format!("prefill {} exceeds max_seq {}", pos0 + b_toks, self.max_seq));
         }
-        // ponytail: GGUF chunk prefill is serial; batched path is G3b. Root gate for every chunk caller.
-        if self.model.is_gguf() {
-            if mm.is_some() {
-                return Err("multimodal prefill is not supported on GGUF weights".into());
-            }
+        // GGUF chunks of more than 64 tokens run batched (dequant to f16 + hipBLASLt); shorter ones are serial.
+        // Root gate for every chunk caller.
+        if self.model.is_gguf() && mm.is_some() {
+            return Err("multimodal prefill is not supported on GGUF weights".into());
+        }
+        if self.model.is_gguf()
+            && (tokens.len() <= 64
+                || !self.rt.api.has_hipblaslt()
+                || std::env::var_os("BAREKRNL_GGUF_SERIAL_PREFILL").is_some())
+        {
             let mut out = (0u32, 0f32);
             for &tok in tokens {
                 out = self.forward_token_fast(tok)?;
@@ -8084,7 +8111,7 @@ impl Qwen4Session {
 
                     let use_sparse = pos0 + b_toks > cfg.indexer_budget;
                     let top_k_blocks = (cfg.indexer_budget / cr).max(1);
-                    let prune_last_qsa = !keep_all_h && l + 1 == n_layers && std::env::var_os("BAREKRNL_NO_PF_PRUNE").is_none();
+                    let prune_last_qsa = !keep_all_h && l + 1 == n_layers && !self.model.is_gguf() && std::env::var_os("BAREKRNL_NO_PF_PRUNE").is_none();
                     if prune_last_qsa && !compute_last_logits {
                         if stage_prof {
                             self.rt.sync_stream_fast()?;
@@ -8762,7 +8789,7 @@ impl Qwen4Session {
                 0
             };
             let t_moe_s = Instant::now();
-            let prune_last_moe = !keep_all_h && l + 1 == n_layers && std::env::var_os("BAREKRNL_NO_PF_PRUNE").is_none();
+            let prune_last_moe = !keep_all_h && l + 1 == n_layers && !self.model.is_gguf() && std::env::var_os("BAREKRNL_NO_PF_PRUNE").is_none();
             if prune_last_moe {
                 if !compute_last_logits {
                     // Nothing downstream consumes non-logit rows on the final layer.
@@ -10739,11 +10766,10 @@ impl Qwen4Session {
                     })
                 })
                 .unwrap_or(false);
-        // ponytail: GGUF prefill is serial (one token per pass); batched tile_gemm_m8 / tile_moe_grouped path is G3b.
         if self.model.is_gguf() && mm.is_some() {
             return Err("multimodal prefill is not supported on GGUF weights".into());
         }
-        if has_shared_lora_small || self.model.is_gguf() {
+        if has_shared_lora_small || (self.model.is_gguf() && rem <= 64) {
             let mut next_tok = 0u32;
             for &tok in &tokens[start..] {
                 next_tok = self.forward_token_fast(tok)?.0;
@@ -11448,45 +11474,6 @@ impl Qwen4Session {
         Ok(worst)
     }
 
-    // DEBUG-CPP begin
-    fn dbg_logits_buf(&mut self) -> Result<Vec<f32>, String> {
-        let mut raw = vec![0u8; self.model.cfg.vocab_size * 4];
-        self.logits_buf.download(&mut raw)?;
-        Ok(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
-    }
-    pub fn debug_cpp_sweep(&mut self, base: &[u32]) -> Result<(), String> {
-        self.model.wait_all_experts_ready()?;
-        let dir = std::env::var("BAREKRNL_CPP_DUMP").map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let lens: [usize; 18] = [16, 24, 28, 32, 33, 48, 60, 61, 64, 65, 80, 90, 96, 120, 128, 129, 192, 256];
-        let toks: Vec<u32> = base.iter().copied().cycle().take(256).collect();
-        let dump = |name: String, v: &[f32]| -> Result<(), String> {
-            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-            std::fs::write(format!("{dir}/{name}.f32"), bytes).map_err(|e| e.to_string())
-        };
-        std::fs::write(format!("{dir}/ids.json"), format!("{toks:?}")).map_err(|e| e.to_string())?;
-        let mut serial: HashMap<usize, Vec<f32>> = HashMap::new();
-        self.reset_state()?;
-        for (idx, &tok) in toks.iter().enumerate() {
-            self.forward_token_fast(tok)?;
-            if lens.contains(&(idx + 1)) {
-                let lg = self.dbg_logits_buf()?;
-                dump(format!("serial_{}", idx + 1), &lg)?;
-                serial.insert(idx + 1, lg);
-            }
-        }
-        let mut line = String::from("CPP_DUMP single-vs-serial KLD");
-        for &l in &lens {
-            self.reset_state()?;
-            self.prefill_chunked(&toks[..l], None)?;
-            let lg = self.dbg_logits_buf()?;
-            dump(format!("single_{l}"), &lg)?;
-            line += &format!(" {l}:{:.1e}", kl_divergence(&serial[&l], &lg));
-        }
-        println!("{line}");
-        self.reset_state()
-    }
-    // DEBUG-CPP end
 
     /// Compare chunked prefill final logits vs token-by-token serial decode (`KLD < 1e-5`).
     pub fn verify_prefill_vs_serial_parity(&mut self, tokens: &[u32]) -> Result<f32, String> {
