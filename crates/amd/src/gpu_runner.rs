@@ -1224,6 +1224,8 @@ impl HipRuntime {
                     "moe_gguf_down_combine_q6_k_f32",
                     "moe_gguf_down_combine_q8_0_f32",
                     "gguf_dequant_f16_k",
+                    "gguf_unwht128_f16_m_k",
+                    "gguf_hc_inject_m_k",
                 ][..],
             ),
             ("verify_sample.hsaco", &["verify_block_greedy_or_stochastic"][..]),
