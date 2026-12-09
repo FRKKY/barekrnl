@@ -1443,9 +1443,16 @@ fn launch_exl3_wmma_dense(
     }
 }
 
+/// 4-bit integer WMMA (IU4) dense kernels for prefill chunks above 64 tokens.
+/// Opt-in because they are lossy: on the gfx1151 box with the EXL3 5.05bpw
+/// checkpoint and natural text, prefill-vs-serial KLD at the last token reaches
+/// 0.99 (len 90) and 0.36 (len 128) with IU4 against 4.5e-2 and 1.9e-2 without,
+/// and a 4-slot cohort of 32-token prompts reaches 1.4 against 2.8e-2. Cold
+/// prefill is 16 to 20 percent faster with IU4 on (16384 tokens: 3699 against
+/// 3111 tok/s).
 #[inline]
 fn prefill_iu4_enabled() -> bool {
-    std::env::var_os("BAREKRNL_NO_PREFILL_IU4").is_none()
+    std::env::var_os("BAREKRNL_PREFILL_IU4").is_some()
 }
 
 /// IU4 / f16 GDN I/O shortcuts for 32..=64-token prefill batches. Opt-in: on the
