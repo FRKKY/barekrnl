@@ -14,6 +14,7 @@ pub mod uma_ple_ring;
 pub mod qwen4_cohort;
 #[cfg(feature = "serve")]
 pub mod scheduler;
+pub mod sd;
 #[cfg(feature = "serve")]
 pub mod server;
 

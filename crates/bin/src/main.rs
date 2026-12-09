@@ -848,9 +848,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let listener = tokio::net::TcpListener::bind(&bind).await?;
             eprintln!("barekrnl listening on http://{bind}");
+            barekrnl::sd::notify("READY=1");
+            if let Some(period) = barekrnl::sd::watchdog_period() {
+                // ponytail: proves the async runtime is alive, not the GPU worker; feed it from
+                // the worker loop if a hung kernel ever needs to trip the watchdog.
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(period);
+                    loop {
+                        tick.tick().await;
+                        barekrnl::sd::notify("WATCHDOG=1");
+                    }
+                });
+            }
             axum::serve(listener, app)
                 .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+                    use tokio::signal::unix::{SignalKind, signal};
+                    match signal(SignalKind::terminate()) {
+                        Ok(mut term) => tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = term.recv() => {}
+                        },
+                        Err(_) => {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
+                    }
+                    barekrnl::sd::notify("STOPPING=1");
                     eprintln!("barekrnl draining active requests...");
                 })
                 .await?;
