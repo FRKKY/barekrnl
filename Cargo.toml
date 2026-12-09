@@ -31,7 +31,8 @@ memmap2 = "0.9"
 minijinja = { version = "2.12", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "std_collections", "serde"] }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# preserve_order: tool schemas must reach the prompt in the order the client sent them.
+serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros", "time"] }
