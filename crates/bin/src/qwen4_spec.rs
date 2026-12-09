@@ -4,6 +4,7 @@ use barekrnl_amd::hip_ffi::{
     HIP_STREAM_NON_BLOCKING,
 };
 use barekrnl_amd::hip_graph::GraphKey;
+use barekrnl_amd::qwen4_addons::LoraTarget;
 use barekrnl_amd::qwen4_model::{GpuExl3Weight, Qwen4AttnWeights, Qwen4Layer};
 use barekrnl_amd::{
     Exl3GemvItem, Exl3LinJob, GpuPptSteerer, HipDevBuf, HipRuntime, MoeBatchJobMeta, SgExpertBases, SgLinJob,
@@ -3660,7 +3661,8 @@ impl Qwen4Session {
             let flags = if self.adaptive.enabled { 4u8 } else { 0u8 }
                 | if with_verify { 8u8 } else { 0u8 }
                 | if overlap_mtp { 16u8 } else { 0u8 }
-                | dflash_flag;
+                | dflash_flag
+                | if self.active_addons.lora_active.is_empty() { 0u8 } else { 1u8 };
             let key = GraphKey {
                 batch_tokens: m_toks,
                 proposal_kind: verify_graph_kind(tree_mode, flags),
@@ -4629,6 +4631,7 @@ impl Qwen4Session {
                     aux_stream,
                 )?;
             }
+            self.apply_lora_on(None, LoraTarget::LmHead, 0, sp.async_head_x_m.ptr, sp.logits_m.ptr, 0, m_toks, aux_stream)?;
             let mut lp = sp.logits_m.ptr;
             let mut pvp = sp.argmax_part_vals_m.ptr;
             let mut pip = sp.argmax_part_ids_m.ptr;
@@ -4853,6 +4856,7 @@ impl Qwen4Session {
                 stream,
             )?;
         }
+        self.apply_lora_on(None, LoraTarget::LmHead, 0, sp.x_m.ptr, sp.logits_m.ptr, 0, m_toks, stream)?;
         prof_mark(&mut gpu_prof, 8)?;
         if let Some(p) = gpu_prof.take() {
             self.rt.sync_stream_fast()?;
@@ -5452,7 +5456,7 @@ impl Qwen4Session {
         accepted_len: usize,
         base_pos: usize,
     ) -> Result<(), String> {
-        if accepted_len == 0 || self.active_addons.has_forward_mods() {
+        if accepted_len == 0 || self.active_addons.has_trunk_mods() {
             return Ok(());
         }
         let (Some(df_model), Some(df_st), Some(sp)) = (
@@ -7927,7 +7931,7 @@ impl Qwen4Session {
             let cfg_d = self.model.cfg.hidden_size;
             let stream = self.rt.stream;
             let mtp_has_weights = self.model.mtp.is_some()
-                && !(self.dflash_model.is_some() && !self.active_addons.has_forward_mods());
+                && !(self.dflash_model.is_some() && !self.active_addons.has_trunk_mods());
             if mtp_has_weights {
                 if p_idx > 0 {
                     self.rt.api.check(
@@ -7962,7 +7966,7 @@ impl Qwen4Session {
             // Commit trunk state (copies untouched sp.h_m[chunk - 1] -> mtp_h_trunk_last) BEFORE MTP runs.
             self.commit_verify_batch(sub, chunk)?;
             self.flush_pending_gdn_commit()?;
-            if self.dflash_model.is_some() && !self.active_addons.has_forward_mods() {
+            if self.dflash_model.is_some() && !self.active_addons.has_trunk_mods() {
                 self.dflash_commit_accepted(chunk, p_idx)?;
             }
             if mtp_has_weights {
@@ -8015,7 +8019,8 @@ impl Qwen4Session {
             let flags_m = (if self.adaptive.enabled { 4u8 } else { 0u8 })
                 | 8u8
                 | if overlap_m { 16u8 } else { 0u8 }
-                | dflash_flag;
+                | dflash_flag
+                | if self.active_addons.lora_active.is_empty() { 0u8 } else { 1u8 };
             let key = GraphKey {
                 batch_tokens: m,
                 proposal_kind: verify_graph_kind(false, flags_m),
@@ -8296,7 +8301,7 @@ impl Qwen4Session {
             }
 
             if self.dflash_model.is_some()
-                && !self.active_addons.has_forward_mods()
+                && !self.active_addons.has_trunk_mods()
                 && self
                     .dflash_state
                     .as_ref()
