@@ -620,7 +620,7 @@ fn build_batch_ring_group(
     let mut part_off = 0usize;
     let mut done_off = 0usize;
     for (j, &(w, x_dev, y_dev, xh_dev)) in specs.iter().enumerate() {
-        if !w.is_front4x8 {
+        if !w.is_front4x8 || w.ggml != 0 {
             return Ok(None);
         }
         let sk = w.split_k.max(1);
@@ -1312,6 +1312,7 @@ impl BatchedVerifyState {
 
         let (mtp_lm_q2_data, mtp_lm_q2_sc) =
             if std::env::var_os("BAREKRNL_MTP_NO_Q2_HEAD").is_none()
+                && model.lm_head.ggml == 0
                 && model.lm_head.in_dim.is_multiple_of(128)
                 && model.lm_head.out_dim.is_multiple_of(128)
             {
@@ -1362,6 +1363,7 @@ impl BatchedVerifyState {
 
         let (dflash_lm_q4_data, dflash_lm_q4_sc) =
             if session.dflash_model.is_some()
+                && model.lm_head.ggml == 0
                 && std::env::var_os("BAREKRNL_NO_DFLASH_Q4_HEAD").is_none()
                 && model.lm_head.in_dim.is_multiple_of(128)
                 && model.lm_head.out_dim.is_multiple_of(128)
@@ -2278,6 +2280,187 @@ fn run_hc_read_m_from(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Raw GGUF dense linear over M rows: f32 `x_m [M][in]` -> f32 `y_m [M][out]`, no Hadamard rotation.
+pub(crate) fn launch_gguf_gemm_m(
+    rt: &HipRuntime,
+    w: &GpuExl3Weight,
+    x_m: u64,
+    y_m: u64,
+    m_toks: usize,
+    stream: HipStream,
+) -> Result<(), String> {
+    let (kname, row_stride) = match w.ggml {
+        8 => ("tile_gemm_m8_q8_0_f32", w.in_dim.div_ceil(32) * 34),
+        14 => ("tile_gemm_m8_q6_k_f32", w.in_dim.div_ceil(256) * 210),
+        30 => ("tile_gemm_m8_bf16_f32", w.in_dim * 2),
+        other => return Err(format!("GGUF batched linear: unsupported ggml type {other}")),
+    };
+    let mut wp = w.trellis.ptr;
+    let mut od = w.out_dim as i32;
+    let mut id = w.in_dim as i32;
+    let mut rsb = row_stride as i32;
+    let mut off = 0usize;
+    while off < m_toks {
+        let chunk = (m_toks - off).min(8);
+        let mut xp = x_m + (off * w.in_dim * 4) as u64;
+        let mut yp = y_m + (off * w.out_dim * 4) as u64;
+        let mut mi = chunk as i32;
+        let mut args = [
+            &mut wp as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut yp as *mut _ as *mut c_void,
+            &mut od as *mut _ as *mut c_void,
+            &mut id as *mut _ as *mut c_void,
+            &mut rsb as *mut _ as *mut c_void,
+            &mut mi as *mut _ as *mut c_void,
+        ];
+        rt.launch_kernel(kname, ((w.out_dim as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, stream, &mut args)?;
+        off += chunk;
+    }
+    Ok(())
+}
+
+/// `h_m[m][s][..] += hc_inj_m[m][s] * y_m[m][..]`: the residual write the EXL3 epilogue fuses.
+pub(crate) fn launch_gguf_hc_inject_m(
+    session: &Qwen4Session,
+    sp: &BatchedVerifyState,
+    y_m: u64,
+    m_toks: usize,
+    stream: HipStream,
+) -> Result<(), String> {
+    let cfg = &session.model.cfg;
+    let (mut yp, mut hp, mut ip) = (y_m, sp.h_m.ptr, sp.hc_inj_m.ptr);
+    let (mut d, mut s, mut m) = (cfg.hidden_size as i32, cfg.hc_count as i32, m_toks as i32);
+    let mut args = [
+        &mut yp as *mut _ as *mut c_void,
+        &mut hp as *mut _ as *mut c_void,
+        &mut ip as *mut _ as *mut c_void,
+        &mut d as *mut _ as *mut c_void,
+        &mut s as *mut _ as *mut c_void,
+        &mut m as *mut _ as *mut c_void,
+    ];
+    session.rt.launch_kernel(
+        "gguf_hc_inject_m_k",
+        ((cfg.hidden_size as u32).div_ceil(256), m_toks as u32, 1),
+        (256, 1, 1),
+        0,
+        stream,
+        &mut args,
+    )
+}
+
+/// GGUF output projection for M rows: `w` on raw f32 `x_m`, then the residual write into `h_m`.
+/// Uses `moe_down_part_m` as scratch (free between MoE layers).
+pub(crate) fn run_gguf_out_m(
+    session: &Qwen4Session,
+    sp: &BatchedVerifyState,
+    w: &GpuExl3Weight,
+    x_m: u64,
+    m_toks: usize,
+    stream: HipStream,
+) -> Result<(), String> {
+    if w.out_dim != session.model.cfg.hidden_size {
+        return Err("GGUF output projection must write hidden_size".into());
+    }
+    launch_gguf_gemm_m(&session.rt, w, x_m, sp.moe_down_part_m.ptr, m_toks, stream)?;
+    launch_gguf_hc_inject_m(session, sp, sp.moe_down_part_m.ptr, m_toks, stream)
+}
+
+/// GGUF MoE for M rows after routing: shared expert through raw gemm, routed experts through the
+/// two fused GGUF kernels with one grid layer per row, then the residual write.
+fn run_moe_gguf_m(
+    session: &Qwen4Session,
+    sp: &BatchedVerifyState,
+    moe: &barekrnl_amd::qwen4_model::Qwen4MoeWeights,
+    m_toks: usize,
+    stream: HipStream,
+) -> Result<(), String> {
+    let cfg = &session.model.cfg;
+    let d = cfg.hidden_size;
+    let si = cfg.shared_expert_intermediate_size;
+    let rt = &session.rt;
+    // Scratch: shared gate/up in moe_up_part_m, routed mid in moe_gate_part_m, shared down and the
+    // combined output in moe_down_part_m.
+    let sh_gate = sp.moe_up_part_m.ptr;
+    let sh_up = sh_gate + (m_toks * si * 4) as u64;
+    let sh_down = sp.moe_down_part_m.ptr;
+    let out = sh_down + (m_toks * d * 4) as u64;
+    launch_gguf_gemm_m(rt, &moe.shared_gate_proj, sp.x_m.ptr, sh_gate, m_toks, stream)?;
+    launch_gguf_gemm_m(rt, &moe.shared_up_proj, sp.x_m.ptr, sh_up, m_toks, stream)?;
+    rt.launch_swiglu_f32(sh_gate, sh_up, sh_gate, (m_toks * si) as i32, stream)?;
+    launch_gguf_gemm_m(rt, &moe.shared_down_proj, sh_gate, sh_down, m_toks, stream)?;
+
+    let (eg, eu, ed) = (&moe.experts_gate, &moe.experts_up, &moe.experts_down);
+    let sfx = match (eg.ggml, eu.ggml, ed.ggml) {
+        (14, 14, 14) => "q6_k",
+        (8, 8, 8) => "q8_0",
+        other => return Err(format!("GGUF MoE: unsupported expert ggml types {other:?}")),
+    };
+    if eg.trellis_stride_bytes != eu.trellis_stride_bytes || eg.out_dim != eu.out_dim || ed.in_dim != eg.out_dim {
+        return Err("GGUF MoE: gate/up/down expert shapes disagree".into());
+    }
+    let mut wg = eg.trellis.ptr;
+    let mut wu = eu.trellis.ptr;
+    let mut wd = ed.trellis.ptr;
+    let mut eid = sp.expert_ids_m.ptr;
+    let mut ewt = sp.expert_weights_m.ptr;
+    let mut swt = sp.shared_weight_m.ptr;
+    let mut xp = sp.x_m.ptr;
+    let mut mid = sp.moe_gate_part_m.ptr;
+    let mut sdo = sh_down;
+    let mut mo = out;
+    let mut inter = eg.out_dim as i32;
+    let mut di = eg.in_dim as i32;
+    let mut tk = cfg.num_experts_per_tok as i32;
+    let mut gu_row = (eg.trellis_stride_bytes / eg.out_dim) as i32;
+    let mut gu_stride = eg.trellis_stride_bytes as u64;
+    let mut dn_row = (ed.trellis_stride_bytes / ed.out_dim) as i32;
+    let mut dn_stride = ed.trellis_stride_bytes as u64;
+    let mut gu_args = [
+        &mut wg as *mut _ as *mut c_void,
+        &mut wu as *mut _ as *mut c_void,
+        &mut eid as *mut _ as *mut c_void,
+        &mut xp as *mut _ as *mut c_void,
+        &mut mid as *mut _ as *mut c_void,
+        &mut inter as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut gu_row as *mut _ as *mut c_void,
+        &mut gu_stride as *mut _ as *mut c_void,
+        &mut tk as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel(
+        &format!("moe_gguf_gate_up_{sfx}_f32"),
+        ((inter as u32).div_ceil(8), tk as u32, m_toks as u32),
+        (256, 1, 1),
+        0,
+        stream,
+        &mut gu_args,
+    )?;
+    let mut dn_args = [
+        &mut wd as *mut _ as *mut c_void,
+        &mut eid as *mut _ as *mut c_void,
+        &mut ewt as *mut _ as *mut c_void,
+        &mut mid as *mut _ as *mut c_void,
+        &mut sdo as *mut _ as *mut c_void,
+        &mut swt as *mut _ as *mut c_void,
+        &mut mo as *mut _ as *mut c_void,
+        &mut di as *mut _ as *mut c_void,
+        &mut inter as *mut _ as *mut c_void,
+        &mut dn_row as *mut _ as *mut c_void,
+        &mut dn_stride as *mut _ as *mut c_void,
+        &mut tk as *mut _ as *mut c_void,
+    ];
+    rt.launch_kernel(
+        &format!("moe_gguf_down_combine_{sfx}_f32"),
+        ((di as u32).div_ceil(8), 1, m_toks as u32),
+        (256, 1, 1),
+        0,
+        stream,
+        &mut dn_args,
+    )?;
+    launch_gguf_hc_inject_m(session, sp, out, m_toks, stream)
+}
+
 pub(crate) fn run_qsa_proj_m(
     session: &Qwen4Session,
     sp: &BatchedVerifyState,
@@ -2291,6 +2474,17 @@ pub(crate) fn run_qsa_proj_m(
 ) -> Result<(), String> {
     let cfg = &session.model.cfg;
     let d = cfg.hidden_size;
+    if q_proj.ggml != 0 {
+        for (w, y) in [
+            (q_proj, sp.q_proj_m.ptr),
+            (k_proj, sp.k_raw_m.ptr),
+            (v_proj, sp.v_raw_m.ptr),
+            (indexer_qk_proj, sp.idx_qk_m.ptr),
+        ] {
+            launch_gguf_gemm_m(&session.rt, w, sp.x_m.ptr, y, m_toks, stream)?;
+        }
+        return Ok(());
+    }
     let slots = [
         (q_proj.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_q_m.ptr),
         (k_proj.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_k_m.ptr),
@@ -2721,6 +2915,9 @@ pub(crate) fn run_qsa_out_m(
 ) -> Result<(), String> {
     let cfg = &session.model.cfg;
     let n_q = cfg.num_attention_heads;
+    if o_proj.ggml != 0 {
+        return run_gguf_out_m(session, sp, o_proj, sp.attn_out_m.ptr, m_toks, stream);
+    }
     let o_slots = [(o_proj.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_out_m.ptr)];
     session.rt.launch_hadamard128_in_m(
         sp.attn_out_m.ptr,
@@ -2822,6 +3019,12 @@ pub(crate) fn run_moe_layer_m(
     let top_k = cfg.num_experts_per_tok;
     let inter = cfg.moe_intermediate_size;
     let moe = &layer.moe;
+    let gguf = moe.experts_gate.ggml != 0;
+    // The GGUF expert kernels always evaluate all top_k slots.
+    let adaptive_enabled = adaptive_enabled && !gguf;
+    if gguf && is_mtp {
+        return Err("GGUF MoE: MTP draft layers are not supported".into());
+    }
 
     run_hc_read_m(session, sp, &layer.moe_hc, sp.x_m.ptr, m_toks, stream)?;
     if let Some(ev) = prof_after_hc_ev {
@@ -2973,6 +3176,10 @@ pub(crate) fn run_moe_layer_m(
         )?;
     }
 
+    if gguf {
+        return run_moe_gguf_m(session, sp, moe, m_toks, stream);
+    }
+
     let max_jobs = (m_toks * top_k + m_toks.div_ceil(4)) as u32;
     session.rt.launch_moe_sg_xh_and_prep_m(
         sp.x_m.ptr,
@@ -3055,8 +3262,7 @@ type LayerTrace<'a> = (&'a mut Vec<(String, Vec<f32>)>, usize);
 
 impl Qwen4Session {
     pub fn ensure_spec_state(&mut self) -> Result<(), String> {
-        // ponytail: GGUF has no batched-verify kernels yet; spec stays None and callers use serial decode.
-        if self.spec.is_none() && !self.model.is_gguf() {
+        if self.spec.is_none() {
             let st = BatchedVerifyState::alloc(self)?;
             self.spec = Some(st);
         }

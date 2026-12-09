@@ -350,6 +350,11 @@ __device__ __forceinline__ void moe_gguf_gate_up_core(
     const int row = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
     const int slot = static_cast<int>(blockIdx.y);
     if (row >= inter || slot >= top_k) return;
+    // blockIdx.z selects the token; the single-token launch uses grid z = 1.
+    const size_t tok = blockIdx.z;
+    expert_ids += tok * top_k;
+    x += tok * in_dim;
+    mid += tok * top_k * inter;
     const size_t off = static_cast<size_t>(expert_ids[slot]) * expert_stride_bytes
         + static_cast<size_t>(row) * row_stride_bytes;
     float ag[1] = {0.0f};
@@ -383,6 +388,13 @@ __device__ __forceinline__ void moe_gguf_down_combine_core(
     const int lane = tid & 31;
     const int row = static_cast<int>(blockIdx.x) * 8 + (tid >> 5);
     if (row >= out_dim) return;
+    const size_t tok = blockIdx.z;
+    expert_ids += tok * top_k;
+    expert_weights += tok * top_k;
+    mid += tok * top_k * inter;
+    shared_down += tok * out_dim;
+    shared_weight += tok;
+    out += tok * out_dim;
     float total = 0.0f;
     for (int slot = 0; slot < top_k; ++slot) {
         const size_t off = static_cast<size_t>(expert_ids[slot]) * expert_stride_bytes
@@ -495,5 +507,36 @@ void gguf_dequant_f16_k(
         for (int i = 0; i < 4; ++i) {
             out[i * 32] = __float2half_rn(v[i]);
         }
+    }
+}
+
+// Undo the 128-wide Walsh-Hadamard rotation of an f16 activation: `xh [M][dim]` f16 -> `y [M][dim]` f32.
+// The rotation is its own inverse under the 1/sqrt(128) scale. Grid `(dim / 128, M)`, block `(128, 1, 1)`.
+extern "C" __global__ __launch_bounds__(128)
+void gguf_unwht128_f16_m_k(const uint16_t* __restrict__ xh, float* __restrict__ y, int dim, int M) {
+    const int j = static_cast<int>(threadIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    const int blk = static_cast<int>(blockIdx.x);
+    if (m >= M || (blk + 1) * 128 > dim) return;
+    const size_t base = static_cast<size_t>(m) * dim + static_cast<size_t>(blk) * 128;
+    float acc = 0.0f;
+    for (int i = 0; i < 128; ++i) {
+        const float v = f16_bits_to_f32(xh[base + i]);
+        acc += (__builtin_popcount(i & j) & 1) ? -v : v;
+    }
+    y[base + j] = acc * 0.088388347648f;
+}
+
+// Residual write into every hyper-connection stream: `h[m][s][i] += inj[m][s] * y[m][i]`.
+// Grid `(ceil(d / 256), M)`, block `(256, 1, 1)`.
+extern "C" __global__ __launch_bounds__(256)
+void gguf_hc_inject_m_k(const float* __restrict__ y, float* __restrict__ h, const float* __restrict__ inj, int d, int s, int M) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int m = static_cast<int>(blockIdx.y);
+    if (i >= d || m >= M) return;
+    const float v = y[static_cast<size_t>(m) * d + i];
+    for (int st = 0; st < s; ++st) {
+        float* dst = h + (static_cast<size_t>(m) * s + st) * d + i;
+        *dst = __builtin_fmaf(inj[m * s + st], v, *dst);
     }
 }

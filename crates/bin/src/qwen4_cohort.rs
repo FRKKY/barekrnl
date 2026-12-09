@@ -6,7 +6,8 @@ use crate::qwen4_runner::{
 };
 use crate::qwen4_spec::{
     DraftCalibration, DraftPlan, GdnCohortSlotDesc, VERIFY_MAX_M, launch_exl3_wmma_m16,
-    run_hc_read_m, run_moe_layer_m, run_qsa_out_m, run_qsa_proj_m, run_qsa_slot_kv_attend_m,
+    launch_gguf_gemm_m, run_gguf_out_m, run_hc_read_m, run_moe_layer_m, run_qsa_out_m, run_qsa_proj_m,
+    run_qsa_slot_kv_attend_m,
 };
 use barekrnl_amd::hip_ffi::{HIP_MEMCPY_DEVICE_TO_DEVICE, HipStream};
 use barekrnl_amd::hip_graph::GraphKey;
@@ -1635,6 +1636,10 @@ impl Qwen4Session {
                         (in_proj_qkv.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_qkv_m.ptr),
                         (in_proj_z.suh.as_ref().map_or(0, |b| b.ptr), sp.xh_z_m.ptr),
                     ];
+                    if in_proj_qkv.ggml != 0 {
+                        launch_gguf_gemm_m(&self.rt, in_proj_qkv, sp.x_m.ptr, sp.qkv_raw_m_layers[gdn_idx].ptr, m_toks, stream)?;
+                        launch_gguf_gemm_m(&self.rt, in_proj_z, sp.x_m.ptr, sp.z_m.ptr, m_toks, stream)?;
+                    } else {
                     self.rt
                         .launch_hadamard128_in_m(sp.x_m.ptr, 0, &slots_in, d as i32, m_toks, stream)?;
                     if sp.layer_ring_in_m[l].is_none()
@@ -1676,6 +1681,7 @@ impl Qwen4Session {
                             rg_in.max_k2,
                             stream,
                         )?;
+                    }
                     }
 
                     let use_cohort_gdn_batch = use_meta
@@ -1892,7 +1898,29 @@ impl Qwen4Session {
                     }
                     }
 
-                    if sp.layer_ring_out_m[l].is_none()
+                    if out_proj.ggml != 0 {
+                        // The fused GDN kernel leaves the gated output Hadamard-rotated in f16; undo it.
+                        let (mut xh, mut ao) = (sp.xh_out_m.ptr, sp.attn_out_m.ptr);
+                        let (mut vd, mut mi) = (out_proj.in_dim as i32, m_toks as i32);
+                        let mut uw_args = [
+                            &mut xh as *mut _ as *mut c_void,
+                            &mut ao as *mut _ as *mut c_void,
+                            &mut vd as *mut _ as *mut c_void,
+                            &mut mi as *mut _ as *mut c_void,
+                        ];
+                        if !out_proj.in_dim.is_multiple_of(128) {
+                            return Err("GGUF GDN out_proj input must be a multiple of 128".into());
+                        }
+                        self.rt.launch_kernel(
+                            "gguf_unwht128_f16_m_k",
+                            ((out_proj.in_dim / 128) as u32, m_toks as u32, 1),
+                            (128, 1, 1),
+                            0,
+                            stream,
+                            &mut uw_args,
+                        )?;
+                        run_gguf_out_m(self, sp, out_proj, sp.attn_out_m.ptr, m_toks, stream)?;
+                    } else if sp.layer_ring_out_m[l].is_none()
                         && out_proj.out_dim.is_multiple_of(128)
                     {
                         launch_exl3_wmma_m16(
@@ -2034,9 +2062,14 @@ impl Qwen4Session {
             self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
             sp.xh_lm_m.ptr,
         )];
+        if self.model.lm_head.ggml != 0 {
+            launch_gguf_gemm_m(&self.rt, &self.model.lm_head, sp.x_m.ptr, sp.logits_m.ptr, m_toks, stream)?;
+        } else {
         self.rt
             .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, m_toks, stream)?;
-        if sp.lm_head_ring_m.is_none()
+        }
+        if self.model.lm_head.ggml != 0 {
+        } else if sp.lm_head_ring_m.is_none()
             && self.model.lm_head.out_dim.is_multiple_of(128)
         {
             launch_exl3_wmma_m16(
@@ -5129,7 +5162,7 @@ impl CohortScheduler {
             // Batched decode applies one lm_head LoRA plan to every row; trunk addons or mixed
             // plans take the per-job path below.
             let common_hash = active[decode_indices[0]].req.addon_plan.addon_hash;
-            if gguf
+            if (gguf && std::env::var_os("BAREKRNL_GGUF_SERIAL_COHORT").is_some())
                 || decode_indices.iter().any(|&i| {
                     let p = &active[i].req.addon_plan;
                     p.has_trunk_mods() || p.addon_hash != common_hash
