@@ -202,7 +202,7 @@ fn auto_size_qwen4_serve(
     q4: &barekrnl_amd::qwen4_model::Qwen4GpuModel,
     streams: usize,
     avail_mib: Option<usize>,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     let n_qsa = q4
         .layers
         .iter()
@@ -232,7 +232,28 @@ fn auto_size_qwen4_serve(
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(default_cache_mib);
-    (max_ctx, prefix_cache_mib)
+    (max_ctx, prefix_cache_mib, bytes_per_tok)
+}
+
+/// Worst-case KV MiB: every long stream at `max_ctx`, every other stream at the 32K base.
+/// Counts the trunk QSA KV and indexer only; MTP and loop-pass KV come on top.
+fn worst_case_kv_mib(bytes_per_tok: usize, max_ctx: usize, streams: usize, long_streams: usize) -> usize {
+    let long = long_streams.min(streams);
+    let toks = long * max_ctx + (streams - long) * max_ctx.min(32_768);
+    toks.saturating_mul(bytes_per_tok) / (1024 * 1024)
+}
+
+/// Refuses to start when worst-case KV plus the prefix cache would eat into
+/// `BAREKRNL_HOST_RESERVE_MIB` (default 0: report only). Better a failed start than an OOM kill
+/// mid-request on a box that shares its RAM with other services.
+fn check_memory_fit(kv_mib: usize, prefix_cache_mib: usize, reserve_mib: usize, avail_mib: Option<usize>) -> Result<(), String> {
+    let need = kv_mib + prefix_cache_mib + reserve_mib;
+    match avail_mib {
+        Some(avail) if reserve_mib > 0 && need > avail => Err(format!(
+            "memory fit: worst-case KV {kv_mib} MiB + prefix cache {prefix_cache_mib} MiB + host reserve {reserve_mib} MiB = {need} MiB exceeds available {avail} MiB; lower BAREKRNL_MAX_CONTEXT, BAREKRNL_LONG_STREAMS or BAREKRNL_PREFIX_CACHE_MIB"
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[tokio::main]
@@ -789,11 +810,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let templates = std::sync::Arc::new(barekrnl_decode::ChatTemplateEngine::from_model_dir(&model)?);
                 let streams = max_num_seqs.clamp(1, 8);
                 let avail_mib = read_available_ram_mib();
-                let (max_ctx, prefix_cache_mib) = auto_size_qwen4_serve(&q4, streams, avail_mib);
+                let (max_ctx, prefix_cache_mib, bytes_per_tok) = auto_size_qwen4_serve(&q4, streams, avail_mib);
+                let long_streams = barekrnl::qwen4_cohort::long_streams_from_env(streams);
+                let kv_mib = worst_case_kv_mib(bytes_per_tok, max_ctx, streams, long_streams);
+                let reserve_mib = std::env::var("BAREKRNL_HOST_RESERVE_MIB")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
                 eprintln!(
-                    "[barekrnl] auto-sized max_ctx={max_ctx} streams={streams} prefix_cache_mib={prefix_cache_mib} (avail_ram_mib={})",
+                    "[barekrnl] auto-sized max_ctx={max_ctx} streams={streams} long_streams={long_streams} worst_case_kv_mib={kv_mib} prefix_cache_mib={prefix_cache_mib} host_reserve_mib={reserve_mib} (avail_ram_mib={})",
                     avail_mib.map_or_else(|| "unknown".into(), |v| v.to_string())
                 );
+                check_memory_fit(kv_mib, prefix_cache_mib, reserve_mib, avail_mib)?;
                 let gpu_arch = rt.isa.gcn_arch_name.clone();
                 let gpu_cus = rt.isa.cu_count;
                 let vision = if !no_vision {
@@ -1001,7 +1029,7 @@ fn load_startup_addons(
 
 #[cfg(test)]
 mod tests {
-    use super::auto_size_ctx_for_budget;
+    use super::{auto_size_ctx_for_budget, check_memory_fit, worst_case_kv_mib};
 
     #[test]
     fn auto_size_ctx_unlocks_512k_on_bosgame_headroom() {
@@ -1014,5 +1042,18 @@ mod tests {
         assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(40_000)), 262_144);
         // Low-memory host -> safely clamps to >= 32K.
         assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(16_000)), 32_768);
+    }
+
+    #[test]
+    fn memory_fit_counts_long_and_short_streams() {
+        // Production shape: 4 x 262144 + 4 x 32768 tokens at 26,880 bytes/tok.
+        assert_eq!(worst_case_kv_mib(26_880, 262_144, 8, 4), 30_240);
+        assert_eq!(worst_case_kv_mib(26_880, 262_144, 8, 8), 53_760);
+        assert_eq!(worst_case_kv_mib(26_880, 262_144, 8, 99), 53_760);
+        assert!(check_memory_fit(30_240, 32_768, 16_384, Some(106_497)).is_ok());
+        assert!(check_memory_fit(53_760, 32_768, 16_384, Some(90_000)).is_err());
+        // No reserve configured, or RAM unreadable: report only.
+        assert!(check_memory_fit(53_760, 32_768, 0, Some(1)).is_ok());
+        assert!(check_memory_fit(53_760, 32_768, 16_384, None).is_ok());
     }
 }
