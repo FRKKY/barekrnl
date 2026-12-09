@@ -2090,7 +2090,7 @@ impl HipRuntime {
         // Capture HIP Graph first so timed GPU run measures zero-gap graph execution
         let key = GraphKey {
             batch_tokens: 1,
-            proposal_kind: fmt as u8,
+            proposal_kind: fmt as u16,
             kv_seq_bucket: rows ^ (cols << 16),
         };
         let exec = {
