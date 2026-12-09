@@ -6,7 +6,7 @@ use crate::qwen4_runner::{
 };
 use crate::qwen4_spec::{
     DraftCalibration, DraftPlan, GdnCohortSlotDesc, VERIFY_MAX_M, launch_exl3_wmma_m16,
-    launch_gguf_gemm_m, run_gguf_out_m, run_hc_read_m, run_moe_layer_m, run_qsa_out_m, run_qsa_proj_m,
+    launch_gguf_gemm_m, run_gguf_out_m, stage_mark, run_hc_read_m, run_moe_layer_m, run_qsa_out_m, run_qsa_proj_m,
     run_qsa_slot_kv_attend_m,
 };
 use barekrnl_amd::hip_ffi::{HIP_MEMCPY_DEVICE_TO_DEVICE, HipStream};
@@ -1584,7 +1584,9 @@ impl Qwen4Session {
                 }
             }
 
+            stage_mark(self, stream, if l == 0 { 0 } else { 11 }, m_toks);
             run_hc_read_m(self, sp, &layer.attn_hc, sp.x_m.ptr, m_toks, stream)?;
+            stage_mark(self, stream, 1, m_toks);
             if self.dflash_model.is_some()
                 && !self.active_addons.has_trunk_mods()
                 && sp.dflash_aux_m.ptr != 0
@@ -1639,6 +1641,7 @@ impl Qwen4Session {
                     if in_proj_qkv.ggml != 0 {
                         launch_gguf_gemm_m(&self.rt, in_proj_qkv, sp.x_m.ptr, sp.qkv_raw_m_layers[gdn_idx].ptr, m_toks, stream)?;
                         launch_gguf_gemm_m(&self.rt, in_proj_z, sp.x_m.ptr, sp.z_m.ptr, m_toks, stream)?;
+                        stage_mark(self, stream, 2, m_toks);
                     } else {
                     self.rt
                         .launch_hadamard128_in_m(sp.x_m.ptr, 0, &slots_in, d as i32, m_toks, stream)?;
@@ -1899,6 +1902,7 @@ impl Qwen4Session {
                     }
 
                     if out_proj.ggml != 0 {
+                        stage_mark(self, stream, 3, m_toks);
                         // The fused GDN kernel leaves the gated output Hadamard-rotated in f16; undo it.
                         let (mut xh, mut ao) = (sp.xh_out_m.ptr, sp.attn_out_m.ptr);
                         let (mut vd, mut mi) = (out_proj.in_dim as i32, m_toks as i32);
@@ -1920,6 +1924,7 @@ impl Qwen4Session {
                             &mut uw_args,
                         )?;
                         run_gguf_out_m(self, sp, out_proj, sp.attn_out_m.ptr, m_toks, stream)?;
+                        stage_mark(self, stream, 4, m_toks);
                     } else if sp.layer_ring_out_m[l].is_none()
                         && out_proj.out_dim.is_multiple_of(128)
                     {
@@ -2006,6 +2011,7 @@ impl Qwen4Session {
                 }
             }
 
+            stage_mark(self, stream, 5, m_toks);
             run_moe_layer_m(
                 self,
                 sp,
@@ -2057,6 +2063,7 @@ impl Qwen4Session {
             }
         }
 
+        stage_mark(self, stream, 11, m_toks);
         run_hc_read_m(self, sp, &self.model.final_hc, sp.x_m.ptr, m_toks, stream)?;
         let lm_slots = [(
             self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
@@ -2064,6 +2071,7 @@ impl Qwen4Session {
         )];
         if self.model.lm_head.ggml != 0 {
             launch_gguf_gemm_m(&self.rt, &self.model.lm_head, sp.x_m.ptr, sp.logits_m.ptr, m_toks, stream)?;
+            stage_mark(self, stream, 12, m_toks);
         } else {
         self.rt
             .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, m_toks, stream)?;

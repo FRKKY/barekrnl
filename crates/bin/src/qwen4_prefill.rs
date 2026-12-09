@@ -5909,7 +5909,7 @@ impl Qwen4Session {
             return Err("multimodal prefill is not supported on GGUF weights".into());
         }
         if self.model.is_gguf()
-            && (tokens.len() <= 64
+            && (tokens.len() <= gguf_serial_prefill_max()
                 || !self.rt.api.has_hipblaslt()
                 || std::env::var_os("BAREKRNL_GGUF_SERIAL_PREFILL").is_some())
         {
@@ -10769,7 +10769,7 @@ impl Qwen4Session {
         if self.model.is_gguf() && mm.is_some() {
             return Err("multimodal prefill is not supported on GGUF weights".into());
         }
-        if has_shared_lora_small || (self.model.is_gguf() && rem <= 64) {
+        if has_shared_lora_small || (self.model.is_gguf() && rem <= gguf_serial_prefill_max()) {
             let mut next_tok = 0u32;
             for &tok in &tokens[start..] {
                 next_tok = self.forward_token_fast(tok)?.0;
@@ -11718,4 +11718,13 @@ mod hybrid_radix_tests {
         assert!(matches!(c1.payload, CheckpointPayload::Synthetic { bytes: 512 }));
         assert!(cache.match_prefix_any_for(0xCAFEBABE, &ext).is_none(), "unseen addon hash must miss");
     }
+}
+
+/// Longest GGUF prompt chunk that is prefilled token by token; longer chunks take the batched f16 path.
+/// `BAREKRNL_GGUF_SERIAL_PREFILL_MAX` overrides it.
+fn gguf_serial_prefill_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("BAREKRNL_GGUF_SERIAL_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(64)
+    })
 }
