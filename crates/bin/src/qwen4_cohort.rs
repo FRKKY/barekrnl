@@ -3936,6 +3936,17 @@ impl CohortScheduler {
     ) {
         let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
+        if session.state_key != 0
+            && let Some((tier, found)) = crate::state_spill::DiskTier::from_env(session.state_key)
+        {
+            eprintln!(
+                "[barekrnl] state spill: {} checkpoints ({} MiB) on disk, budget {} MiB",
+                found.len(),
+                tier.used_bytes() >> 20,
+                tier.max_bytes() >> 20
+            );
+            radix.attach_disk_tier(tier, found, Some(session.rt.api.clone()));
+        }
         let short_ctx = session.kv_init_cap;
         let long_streams = long_streams_from_env(max_sessions);
         let mut pool: Vec<SessionSlot> = Vec::with_capacity(max_sessions.saturating_sub(1));
