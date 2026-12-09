@@ -178,6 +178,12 @@ struct OpenAiChatReq {
     loop_exit_strength: Option<f32>,
 }
 
+/// Completion budget when the request names none: `BAREKRNL_DEFAULT_MAX_TOKENS`, else 16384.
+/// Callers clamp it to the context that remains.
+fn default_max_tokens() -> usize {
+    std::env::var("BAREKRNL_DEFAULT_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(16384)
+}
+
 fn resolve_enable_thinking(
     explicit: Option<bool>,
     kwargs: Option<&serde_json::Value>,
@@ -467,12 +473,7 @@ async fn handle_openai_completions(
     let prompt_tokens = m.tokenizer.encode(&req.prompt, false);
     let gen_req = GenerationRequest {
         prompt_tokens,
-        max_tokens: req.max_tokens.unwrap_or_else(|| {
-            std::env::var("BAREKRNL_DEFAULT_MAX_TOKENS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(16384)
-        }),
+        max_tokens: req.max_tokens.unwrap_or_else(default_max_tokens),
         sampling: SamplingParams {
             temperature: req.temperature.unwrap_or(0.0),
             seed: req.seed.unwrap_or(42),
@@ -1426,7 +1427,7 @@ async fn q4_handle_openai_chat(
     let max_tokens = req
         .max_completion_tokens
         .or(req.max_tokens)
-        .unwrap_or(256)
+        .unwrap_or_else(default_max_tokens)
         .min(st.max_context.saturating_sub(prompt_len).max(1));
     let mut logit_bias = HashMap::new();
     if let Some(lb) = &req.logit_bias {
@@ -1691,11 +1692,7 @@ async fn q4_handle_openai_completions(
     if prompt_tokens.is_empty() || prompt_len >= st.max_context {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid prompt length"}))).into_response();
     }
-    let default_max_tokens = std::env::var("BAREKRNL_DEFAULT_MAX_TOKENS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(16384);
-    let max_tokens = req.max_tokens.unwrap_or(default_max_tokens).min(st.max_context.saturating_sub(prompt_len).max(1));
+    let max_tokens = req.max_tokens.unwrap_or_else(default_max_tokens).min(st.max_context.saturating_sub(prompt_len).max(1));
     let mut c_stream = match st.cohort.submit(CohortRequest {
         prompt_tokens,
         max_tokens,
