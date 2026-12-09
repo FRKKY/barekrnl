@@ -755,6 +755,26 @@ fn verify_stage_prof_enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var_os("BAREKRNL_VERIFY_STAGE_PROF").is_some())
 }
 
+/// Graph-cache kind for a verify batch. The six flag bits (adaptive 4, verify 8, MTP overlap 16,
+/// DFlash taps 32) sit below the base kind so no flag aliases a base-kind bit: with the old
+/// `0xB0 | flags` byte, 16 and 32 were already set in `0xB0`, so a graph captured without the
+/// DFlash tap kernels was replayed for steps that needed them.
+#[inline]
+pub(crate) fn verify_graph_kind(tree_mode: bool, flags: u8) -> u16 {
+    (if tree_mode { 0xD000 } else { 0xB000 }) | u16::from(flags)
+}
+
+#[cfg(test)]
+#[test]
+fn verify_graph_kind_is_injective() {
+    let mut seen = std::collections::HashSet::new();
+    for tree in [false, true] {
+        for flags in 0u8..64 {
+            assert!(seen.insert(verify_graph_kind(tree, flags)));
+        }
+    }
+}
+
 fn dflash_prof_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("BAREKRNL_DFLASH_PROF").is_some())
@@ -3345,7 +3365,7 @@ impl Qwen4Session {
                     let cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
                     cache.get(&GraphKey {
                         batch_tokens: 1,
-                        proposal_kind: 0xC0 | kind_flag,
+                        proposal_kind: 0xC0 | u16::from(kind_flag),
                         kv_seq_bucket: bucket,
                     })
                 };
@@ -3392,10 +3412,10 @@ impl Qwen4Session {
         let bucket = sp.h_m.ptr as usize;
         for m_toks in 1..=VERIFY_MAX_M {
             for flags in 0u8..64 {
-                for base_kind in [0xB0u8, 0xD0u8] {
+                for tree_mode in [false, true] {
                     cache.invalidate(GraphKey {
                         batch_tokens: m_toks,
-                        proposal_kind: base_kind | flags,
+                        proposal_kind: verify_graph_kind(tree_mode, flags),
                         kv_seq_bucket: bucket,
                     });
                 }
@@ -3404,7 +3424,7 @@ impl Qwen4Session {
         for flags in 0u8..16 {
             cache.invalidate(GraphKey {
                 batch_tokens: 1,
-                proposal_kind: 0xC0 | flags,
+                proposal_kind: 0xC0 | u16::from(flags),
                 kv_seq_bucket: bucket,
             });
         }
@@ -3643,7 +3663,7 @@ impl Qwen4Session {
                 | dflash_flag;
             let key = GraphKey {
                 batch_tokens: m_toks,
-                proposal_kind: (if tree_mode { 0xD0 } else { 0xB0 }) | flags,
+                proposal_kind: verify_graph_kind(tree_mode, flags),
                 kv_seq_bucket: sp.h_m.ptr as usize,
             };
             let meta_dev = sp.batch_meta_uma.dev_ptr();
@@ -6263,7 +6283,7 @@ impl Qwen4Session {
             };
             let key = GraphKey {
                 batch_tokens: 1,
-                proposal_kind: 0xC0 | kind_flag,
+                proposal_kind: 0xC0 | u16::from(kind_flag),
                 kv_seq_bucket: sp.h_m.ptr as usize,
             };
             let meta_dev = sp.mtp_meta_uma.dev_ptr();
@@ -7083,7 +7103,7 @@ impl Qwen4Session {
             };
             let key = GraphKey {
                 batch_tokens: 1,
-                proposal_kind: 0xC0 | kind_flag,
+                proposal_kind: 0xC0 | u16::from(kind_flag),
                 kv_seq_bucket: hm_bucket,
             };
             let mut captured = false;
@@ -7998,7 +8018,7 @@ impl Qwen4Session {
                 | dflash_flag;
             let key = GraphKey {
                 batch_tokens: m,
-                proposal_kind: 0xB0 | flags_m,
+                proposal_kind: verify_graph_kind(false, flags_m),
                 kv_seq_bucket: sp.h_m.ptr as usize,
             };
             let mut cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
@@ -8041,7 +8061,7 @@ impl Qwen4Session {
                     };
                     let key = GraphKey {
                         batch_tokens: 1,
-                        proposal_kind: 0xC0 | kind_flag,
+                        proposal_kind: 0xC0 | u16::from(kind_flag),
                         kv_seq_bucket: sp.h_m.ptr as usize,
                     };
                     let mut cache = self.rt.graphs.lock().map_err(|_| "graph mutex poisoned")?;
