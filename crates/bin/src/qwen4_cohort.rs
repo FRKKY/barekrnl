@@ -11,7 +11,7 @@ use crate::qwen4_spec::{
 use barekrnl_amd::hip_ffi::{HIP_MEMCPY_DEVICE_TO_DEVICE, HipStream};
 use barekrnl_amd::hip_graph::GraphKey;
 use barekrnl_amd::HipDevBuf;
-use barekrnl_amd::qwen4_addons::{ActiveAddonPlan, AddonRegistry};
+use barekrnl_amd::qwen4_addons::{ActiveAddonPlan, AddonRegistry, LoraTarget};
 use barekrnl_amd::qwen4_dflash::DFlash2State;
 use barekrnl_amd::qwen4_model::Qwen4AttnWeights;
 use barekrnl_core::traits::UnifiedBuffer;
@@ -1118,7 +1118,7 @@ impl Qwen4Session {
         if b_cnt == 0 || b_cnt != last_tokens.len() || k_steps == 0 {
             return Ok(vec![Vec::new(); b_cnt]);
         }
-        if self.dflash_model.is_none() || self.active_addons.has_forward_mods() {
+        if self.dflash_model.is_none() || self.active_addons.has_trunk_mods() {
             return Ok(vec![Vec::new(); b_cnt]);
         }
         self.model.wait_all_experts_ready()?;
@@ -1585,7 +1585,7 @@ impl Qwen4Session {
 
             run_hc_read_m(self, sp, &layer.attn_hc, sp.x_m.ptr, m_toks, stream)?;
             if self.dflash_model.is_some()
-                && !self.active_addons.has_forward_mods()
+                && !self.active_addons.has_trunk_mods()
                 && sp.dflash_aux_m.ptr != 0
                 && let Some(ref df_model) = self.dflash_model
                 && let Some(tap_idx) = df_model.tap_mode.match_tap(&df_model.cfg.target_layer_ids, l, false)
@@ -1991,7 +1991,7 @@ impl Qwen4Session {
             )?;
 
             if self.dflash_model.is_some()
-                && !self.active_addons.has_forward_mods()
+                && !self.active_addons.has_trunk_mods()
                 && sp.dflash_aux_m.ptr != 0
                 && let Some(ref df_model) = self.dflash_model
                 && let Some(tap_idx) = df_model.tap_mode.match_tap(&df_model.cfg.target_layer_ids, l, true)
@@ -2062,6 +2062,7 @@ impl Qwen4Session {
                 stream,
             )?;
         }
+        self.apply_lora_on(None, LoraTarget::LmHead, 0, sp.x_m.ptr, sp.logits_m.ptr, 0, m_toks, stream)?;
         if greedy_only {
             let mut lp = sp.logits_m.ptr;
             let mut pvp = sp.argmax_part_vals_m.ptr;
@@ -2376,6 +2377,10 @@ impl Qwen4Session {
                 h = h.wrapping_mul(0x100000001b3);
             };
             mix(slots.len() as u64);
+            if !self.active_addons.lora_active.is_empty() {
+                mix(self.active_addons.addon_hash);
+                mix(self.lora_tmp_buf.ptr);
+            }
             mix(sp.qsa_scores_scratch.ptr);
             mix(sp.qsa_split_scratch.ptr);
             for (slot_idx, slot) in slots.iter().enumerate() {
@@ -2674,7 +2679,7 @@ impl Qwen4Session {
                 }
             }
 
-            let all_slots_dflash_warm = !self.active_addons.has_forward_mods()
+            let all_slots_dflash_warm = !self.active_addons.has_trunk_mods()
                 && self.dflash_model.is_some()
                 && slots.iter().all(|slot| match slot.as_deref() {
                     Some(sl) => sl.dflash_state.as_ref().is_some_and(|st| st.ctx_len > 0),
@@ -2684,7 +2689,7 @@ impl Qwen4Session {
                 all_slots_dflash_warm && !mtp_drafted.is_some_and(|f| f.iter().any(|&b| b));
 
             if let Some(df_model) = self.dflash_model.as_ref()
-                && !self.active_addons.has_forward_mods()
+                && !self.active_addons.has_trunk_mods()
             {
                 let dflash_aux_ptr = self.spec.as_ref().unwrap().dflash_aux_m.ptr;
                 let k_taps = df_model.cfg.target_layer_ids.len();
@@ -4144,7 +4149,7 @@ impl CohortScheduler {
                     Ok(sub) => {
                         queued_cnt.fetch_sub(1, Ordering::Relaxed);
                         pending.push_back(sub);
-                        if max_sessions > 1 && std::env::var_os("BAREKRNL_NO_BATCH_PREFILL").is_none() {
+                        if max_sessions > 1 && std::env::var_os("BAREKRNL_BATCH_PREFILL").is_some() {
                             let first_wait_us: u64 = std::env::var("BAREKRNL_COALESCE_US")
                                 .ok()
                                 .and_then(|s| s.parse().ok())
@@ -4308,7 +4313,7 @@ impl CohortScheduler {
                 continue;
             }
 
-            if std::env::var_os("BAREKRNL_NO_BATCH_PREFILL").is_none() && active.len() >= 2 {
+            if std::env::var_os("BAREKRNL_BATCH_PREFILL").is_some() && active.len() >= 2 {
                 let mut batch_idxs: Vec<usize> = Vec::with_capacity(4);
                 let mut total_toks = 0usize;
                 let mut batch_addon_hash: Option<u64> = None;
@@ -4320,8 +4325,7 @@ impl CohortScheduler {
                         || j.prefill_cursor != 0
                         || j.cached_prefix != 0
                         || j.req.mm.is_some()
-                        || j.req.addon_plan.has_forward_mods()
-                        || j.req.addon_plan.loop_active.is_some()
+                        || j.req.addon_plan.has_trunk_mods()
                         || j.req.prompt_tokens.is_empty()
                     {
                         continue;
@@ -4485,7 +4489,7 @@ impl CohortScheduler {
                     ensure_idx_in_session(&mut active, &mut pool, pf_idx, session)?;
                     let job = &mut active[pf_idx];
                     session.set_active_addons(job.req.addon_plan.clone())?;
-                    let has_addon_mods = job.req.addon_plan.has_forward_mods();
+                    let has_addon_mods = job.req.addon_plan.has_trunk_mods();
                     let plen = job.req.prompt_tokens.len();
                     let (is_last, mut next_tok) = if solo_now && job.prefill_cursor == 0 {
                         if std::env::var_os("BAREKRNL_COHORT_TIMING").is_some() {
@@ -4648,7 +4652,7 @@ impl CohortScheduler {
                                         let _ = session.warm_mtp_from_prefill_h_chunk(&job.req.prompt_tokens);
                                         if job.req.prompt_tokens.len() >= RADIX_CKPT_STRIDE
                                             && job.req.mm.is_none()
-                                            && !job.req.addon_plan.has_forward_mods()
+                                            && !job.req.addon_plan.has_trunk_mods()
                                             && let Ok(Some(mtp_ckpt)) = session.capture_mtp_checkpoint()
                                         {
                                             radix.attach_mtp_exact_for(
@@ -4684,13 +4688,19 @@ impl CohortScheduler {
                 && active[0].prefill_done
                 && active[0].finish_reason.is_none()
                 && spec_mode != "none"
-                && !active[0].req.addon_plan.has_forward_mods()
+                && !active[0].req.addon_plan.has_trunk_mods()
                 && !active[0].req.logprobs
                 && active[0].thinking_remaining() != Some(0)
             {
                 if !active[0].slot_in_session
                     && let Err(e) = ensure_idx_in_session(&mut active, &mut pool, 0, session)
                 {
+                    let _ = active[0].tx.blocking_send(CohortEvent::Error(e));
+                    active[0].finish_reason = Some("stop");
+                    continue;
+                }
+                // The verify head applies the request's lm_head LoRA; trunk addons never reach here.
+                if let Err(e) = session.set_active_addons(active[0].req.addon_plan.clone()) {
                     let _ = active[0].tx.blocking_send(CohortEvent::Error(e));
                     active[0].finish_reason = Some("stop");
                     continue;
@@ -5113,7 +5123,13 @@ impl CohortScheduler {
                 continue;
             }
 
-            if decode_indices.iter().any(|&i| active[i].req.addon_plan.has_forward_mods()) {
+            // Batched decode applies one lm_head LoRA plan to every row; trunk addons or mixed
+            // plans take the per-job path below.
+            let common_hash = active[decode_indices[0]].req.addon_plan.addon_hash;
+            if decode_indices.iter().any(|&i| {
+                let p = &active[i].req.addon_plan;
+                p.has_trunk_mods() || p.addon_hash != common_hash
+            }) {
                 for &job_idx in &decode_indices {
                     if let Err(e) = ensure_idx_in_session(&mut active, &mut pool, job_idx, session) {
                         let _ = active[job_idx].tx.blocking_send(CohortEvent::Error(e));
@@ -5163,7 +5179,14 @@ impl CohortScheduler {
                 }
                 continue;
             }
-            let _ = session.set_active_addons(ActiveAddonPlan::default());
+            let common_plan = active[decode_indices[0]].req.addon_plan.clone();
+            if let Err(e) = session.set_active_addons(common_plan) {
+                for &i in &decode_indices {
+                    let _ = active[i].tx.blocking_send(CohortEvent::Error(e.clone()));
+                    active[i].finish_reason = Some("stop");
+                }
+                continue;
+            }
 
             let greedy_only = decode_indices
                 .iter()
