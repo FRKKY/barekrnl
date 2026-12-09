@@ -150,7 +150,7 @@ fn write_big(g: &GgufFile, f: &File, gguf_name: &str, out_dir: &Path, mut idx: B
     };
     for l in 0..layers {
         let gp = format!("blk.{l}");
-        let sp = format!("{LM}.layers.{l}");
+        let sp = layer_prefix(g, layers, l)?;
         if let Some(a) = g.tensors.get(&format!("{gp}.ssm_a")) {
             let heads = a.dims[0];
             // Fused rows = [q | k | v | z]; value and z rows are per value head, q/k rows are not permuted.
@@ -177,6 +177,18 @@ fn write_big(g: &GgufFile, f: &File, gguf_name: &str, out_dir: &Path, mut idx: B
         }
     }
     direct(&mut idx, "lm_head".into(), "output.weight".into())?;
+    let eh = format!("blk.{}.nextn.eh_proj.weight", layers - 1);
+    if g.tensors.contains_key(&eh) {
+        // eh_proj = [fc_embedding | fc_hidden] along the input axis; a Q8_0 row splits on a block boundary.
+        let (raw, rows, cols, rb) = q8_raw(f, g, &eh)?;
+        if !cols.is_multiple_of(64) {
+            return Err(format!("{eh}: {cols} input columns do not split into two Q8_0 halves"));
+        }
+        for (name, half) in [("mtp.fc_embedding", 0), ("mtp.fc_hidden", 1)] {
+            let bytes: Vec<u8> = raw.chunks_exact(rb).flat_map(|r| &r[half * rb / 2..(half + 1) * rb / 2]).copied().collect();
+            permuted(&mut idx, name.into(), &bytes, [rows, cols / 2]);
+        }
+    }
 
     let tmp = out_dir.join(format!("{PERM_NAME}.tmp"));
     let mut w = File::create(&tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
@@ -185,6 +197,16 @@ fn write_big(g: &GgufFile, f: &File, gguf_name: &str, out_dir: &Path, mut idx: B
     std::fs::write(out_dir.join(BIG_INDEX), serde_json::to_vec(&idx).map_err(|e| e.to_string())?)
         .map_err(|e| format!("write {BIG_INDEX}: {e}"))?;
     Ok(idx.len())
+}
+
+/// Blocks after the trunk are the MTP head (`qwen4exp.nextn_predict_layers`, at most one); the
+/// runner loads that block from `mtp.layers.0` rather than as a 41st trunk layer.
+fn layer_prefix(g: &GgufFile, layers: usize, l: usize) -> Result<String, String> {
+    let nextn = g.metadata.get("qwen4exp.nextn_predict_layers").and_then(|v| v.as_usize()).unwrap_or(0);
+    if nextn > 1 {
+        return Err(format!("{nextn} MTP blocks; the runner supports one"));
+    }
+    Ok(if l + nextn >= layers { "mtp.layers.0".into() } else { format!("{LM}.layers.{l}") })
 }
 
 fn md_usize(g: &GgufFile, key: &str) -> Result<usize, String> {
@@ -224,7 +246,7 @@ pub fn write_sidecar(gguf_path: &Path, out_dir: &Path) -> Result<(usize, usize),
 
     for l in 0..layers {
         let gp = format!("blk.{l}");
-        let sp = format!("{LM}.layers.{l}");
+        let sp = layer_prefix(&g, layers, l)?;
         push_hc(&mut b, &f, &g, &format!("{gp}.hc_attn"), &format!("{sp}.attn_hyper_connection"), low_rank, true)?;
         push_hc(&mut b, &f, &g, &format!("{gp}.hc_ffn"), &format!("{sp}.mlp_hyper_connection"), low_rank, true)?;
 
@@ -285,6 +307,15 @@ pub fn write_sidecar(gguf_path: &Path, out_dir: &Path) -> Result<(usize, usize),
                 b.push(format!("{sp}.{sn}.weight"), &[n], &v, Out::Bf16)?;
             }
         }
+    }
+
+    let nx = format!("blk.{}.nextn", layers - 1);
+    if g.tensors.contains_key(&format!("{nx}.eh_proj.weight")) {
+        let (e, en) = read_norm(&f, &g, &format!("{nx}.enorm.weight"))?;
+        b.push("mtp.pre_fc_norm_embedding.weight".into(), &[en], &e, Out::Bf16)?;
+        let (h, hn) = read_norm(&f, &g, &format!("{nx}.hnorm.weight"))?;
+        b.push("mtp.pre_fc_norm_hidden.weight".into(), &[hn], &h, Out::F16)?;
+        push_hc(&mut b, &f, &g, &format!("{nx}.hc_head"), "mtp.hyper_connection_mixer", low_rank, false)?;
     }
 
     let mut hdr = serde_json::to_vec(&b.header).map_err(|e| e.to_string())?;

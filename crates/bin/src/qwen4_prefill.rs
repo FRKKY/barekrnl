@@ -11076,7 +11076,8 @@ impl Qwen4Session {
         let Some(ref mtp) = self.model.mtp else {
             return Ok(0);
         };
-        if tokens.len() < FAST_PREFILL_MIN_B || !self.rt.api.has_hipblaslt() || self.prefill.is_none() {
+        // ponytail: GGUF syncs MTP KV through the batched verify path; port this wide path if prefill sync shows up in TTFT.
+        if self.model.is_gguf() || tokens.len() < FAST_PREFILL_MIN_B || !self.rt.api.has_hipblaslt() || self.prefill.is_none() {
             return Ok(0);
         }
         let cfg = &self.model.cfg;
