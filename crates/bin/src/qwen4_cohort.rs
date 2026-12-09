@@ -454,7 +454,7 @@ impl Qwen4Session {
         for (slot_idx, h_ptr, toks, pos0) in segs {
             let mut off = 0usize;
             while off < toks.len() {
-                let take = (toks.len() - off).min(VERIFY_MAX_M);
+                let take = (toks.len() - off).min(self.verify_max_m());
                 flat_items.push((
                     *slot_idx,
                     *h_ptr + (off * w_dim * 4) as u64,
@@ -542,50 +542,55 @@ impl Qwen4Session {
                 &mut fn_args,
             )?;
 
-            self.rt.launch_hadamard128_in_m(
-                e_norm,
-                0,
-                &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
-                d as i32,
-                chunk_n,
-                stream,
-            )?;
-            self.rt.launch_hadamard128_in_m(
-                h_norm,
-                0,
-                &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
-                d as i32,
-                chunk_n * s,
-                stream,
-            )?;
-            let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
-            let sk = crate::qwen4_spec::front8_split_k();
-            self.rt.launch_exl3_gemm_front8_splitk(
-                mtp.fc_embedding.trellis.ptr,
-                xh_emb,
-                mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
-                f8_part,
-                e_proj,
-                d as i32,
-                d as i32,
-                mtp.fc_embedding.k2 as i32,
-                chunk_n as i32,
-                sk,
-                stream,
-            )?;
-            self.rt.launch_exl3_gemm_front8_splitk(
-                mtp.fc_hidden.trellis.ptr,
-                xh_hid,
-                mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
-                f8_part,
-                h_proj,
-                d as i32,
-                d as i32,
-                mtp.fc_hidden.k2 as i32,
-                (chunk_n * s) as i32,
-                sk,
-                stream,
-            )?;
+            if mtp.fc_embedding.ggml != 0 {
+                launch_gguf_gemm_m(&self.rt, &mtp.fc_embedding, e_norm, e_proj, chunk_n, stream)?;
+                launch_gguf_gemm_m(&self.rt, &mtp.fc_hidden, h_norm, h_proj, chunk_n * s, stream)?;
+            } else {
+                self.rt.launch_hadamard128_in_m(
+                    e_norm,
+                    0,
+                    &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
+                    d as i32,
+                    chunk_n,
+                    stream,
+                )?;
+                self.rt.launch_hadamard128_in_m(
+                    h_norm,
+                    0,
+                    &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
+                    d as i32,
+                    chunk_n * s,
+                    stream,
+                )?;
+                let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
+                let sk = crate::qwen4_spec::front8_split_k();
+                self.rt.launch_exl3_gemm_front8_splitk(
+                    mtp.fc_embedding.trellis.ptr,
+                    xh_emb,
+                    mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
+                    f8_part,
+                    e_proj,
+                    d as i32,
+                    d as i32,
+                    mtp.fc_embedding.k2 as i32,
+                    chunk_n as i32,
+                    sk,
+                    stream,
+                )?;
+                self.rt.launch_exl3_gemm_front8_splitk(
+                    mtp.fc_hidden.trellis.ptr,
+                    xh_hid,
+                    mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
+                    f8_part,
+                    h_proj,
+                    d as i32,
+                    d as i32,
+                    mtp.fc_hidden.k2 as i32,
+                    (chunk_n * s) as i32,
+                    sk,
+                    stream,
+                )?;
+            }
 
             let mut hm = sp.h_m.ptr;
             let mut hp = h_proj;
@@ -665,7 +670,7 @@ impl Qwen4Session {
         let d = cfg.hidden_size;
         let s = cfg.hc_count;
         let w_dim = s * d;
-        let rg_lm = sp.lm_head_ring_m.as_ref().ok_or("missing lm_head_ring_m")?;
+        let rg_lm = sp.lm_head_ring_m.as_ref();
 
         if step == 0 {
             for (slot_idx, slot) in slots.iter().enumerate() {
@@ -744,50 +749,55 @@ impl Qwen4Session {
             &mut fn_args,
         )?;
 
-        self.rt.launch_hadamard128_in_m(
-            e_norm,
-            0,
-            &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
-            d as i32,
-            b_cnt,
-            stream,
-        )?;
-        self.rt.launch_hadamard128_in_m(
-            h_norm,
-            0,
-            &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
-            d as i32,
-            b_cnt * s,
-            stream,
-        )?;
-        let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
-        let sk = crate::qwen4_spec::front8_split_k();
-        self.rt.launch_exl3_gemm_front8_splitk(
-            mtp.fc_embedding.trellis.ptr,
-            xh_emb,
-            mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
-            f8_part,
-            e_proj,
-            d as i32,
-            d as i32,
-            mtp.fc_embedding.k2 as i32,
-            b_cnt as i32,
-            sk,
-            stream,
-        )?;
-        self.rt.launch_exl3_gemm_front8_splitk(
-            mtp.fc_hidden.trellis.ptr,
-            xh_hid,
-            mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
-            f8_part,
-            h_proj,
-            d as i32,
-            d as i32,
-            mtp.fc_hidden.k2 as i32,
-            (b_cnt * s) as i32,
-            sk,
-            stream,
-        )?;
+        if mtp.fc_embedding.ggml != 0 {
+            launch_gguf_gemm_m(&self.rt, &mtp.fc_embedding, e_norm, e_proj, b_cnt, stream)?;
+            launch_gguf_gemm_m(&self.rt, &mtp.fc_hidden, h_norm, h_proj, b_cnt * s, stream)?;
+        } else {
+            self.rt.launch_hadamard128_in_m(
+                e_norm,
+                0,
+                &[(mtp.fc_embedding.suh.as_ref().map_or(0, |b| b.ptr), xh_emb)],
+                d as i32,
+                b_cnt,
+                stream,
+            )?;
+            self.rt.launch_hadamard128_in_m(
+                h_norm,
+                0,
+                &[(mtp.fc_hidden.suh.as_ref().map_or(0, |b| b.ptr), xh_hid)],
+                d as i32,
+                b_cnt * s,
+                stream,
+            )?;
+            let f8_part = sp.mtp_front8_part.as_ref().map_or(0, |b| b.ptr);
+            let sk = crate::qwen4_spec::front8_split_k();
+            self.rt.launch_exl3_gemm_front8_splitk(
+                mtp.fc_embedding.trellis.ptr,
+                xh_emb,
+                mtp.fc_embedding.svh.as_ref().map_or(0, |b| b.ptr),
+                f8_part,
+                e_proj,
+                d as i32,
+                d as i32,
+                mtp.fc_embedding.k2 as i32,
+                b_cnt as i32,
+                sk,
+                stream,
+            )?;
+            self.rt.launch_exl3_gemm_front8_splitk(
+                mtp.fc_hidden.trellis.ptr,
+                xh_hid,
+                mtp.fc_hidden.svh.as_ref().map_or(0, |b| b.ptr),
+                f8_part,
+                h_proj,
+                d as i32,
+                d as i32,
+                mtp.fc_hidden.k2 as i32,
+                (b_cnt * s) as i32,
+                sk,
+                stream,
+            )?;
+        }
 
         let mut hm = sp.h_m.ptr;
         let mut hp = h_proj;
@@ -886,9 +896,13 @@ impl Qwen4Session {
             self.model.lm_head.suh.as_ref().map_or(0, |b| b.ptr),
             sp.xh_lm_m.ptr,
         )];
-        self.rt
-            .launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, b_cnt, stream)?;
-        if use_q2_head {
+        if self.model.lm_head.ggml != 0 {
+            launch_gguf_gemm_m(&self.rt, &self.model.lm_head, sp.x_m.ptr, sp.logits_m.ptr, b_cnt, stream)?;
+        } else {
+            self.rt.launch_hadamard128_in_m(sp.x_m.ptr, 0, &lm_slots, d as i32, b_cnt, stream)?;
+        }
+        if self.model.lm_head.ggml != 0 {
+        } else if use_q2_head {
             let mut q2p = sp.mtp_lm_q2_data.as_ref().unwrap().ptr;
             let mut scp = sp.mtp_lm_q2_sc.as_ref().unwrap().ptr;
             let mut xhp = sp.xh_lm_m.ptr;
@@ -915,12 +929,12 @@ impl Qwen4Session {
             )?;
         } else {
             self.rt.launch_exl3_ring_flow_m_k2(
-                rg_lm.jobs_dev.ptr,
-                rg_lm.items_dev.ptr,
-                rg_lm.n_items,
+                rg_lm.ok_or("missing lm_head_ring_m")?.jobs_dev.ptr,
+                rg_lm.ok_or("missing lm_head_ring_m")?.items_dev.ptr,
+                rg_lm.ok_or("missing lm_head_ring_m")?.n_items,
                 b_cnt as i32,
-                rg_lm.grid_x,
-                rg_lm.max_k2,
+                rg_lm.ok_or("missing lm_head_ring_m")?.grid_x,
+                rg_lm.ok_or("missing lm_head_ring_m")?.max_k2,
                 stream,
             )?;
         }

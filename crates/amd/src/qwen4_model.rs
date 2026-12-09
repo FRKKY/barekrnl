@@ -1703,6 +1703,7 @@ impl Qwen4GpuModel {
             }
         }
         // GGUF sidecar (`barekrnl gguf-sidecar`): large linears stay raw in model.gguf / gguf_perm.bin.
+        let mut gguf_max_big = 0usize;
         if let Ok(raw) = std::fs::read_to_string(dir.join("gguf_big.json")) {
             let big: HashMap<String, barekrnl_core::formats::gguf_sidecar::BigEntry> =
                 serde_json::from_str(&raw).map_err(|e| format!("parse gguf_big.json: {e}"))?;
@@ -1712,6 +1713,7 @@ impl Qwen4GpuModel {
                     shard_paths.push(shard_path.clone());
                 }
                 estimated_total_bytes += b.byte_len;
+                gguf_max_big = gguf_max_big.max(b.byte_len);
                 entries.insert(
                     name.clone(),
                     SafeTensorEntry { name, shard_path, dtype: DType::U8, shape: b.shape, file_offset: b.offset, byte_len: b.byte_len },
@@ -1728,6 +1730,8 @@ impl Qwen4GpuModel {
         } else {
             1024 * 1024 * 1024
         };
+        // A tensor never spans slabs, so each slab can strand up to one largest raw GGUF tensor.
+        let frag_pad = frag_pad + (estimated_total_bytes / DEFAULT_ARENA_SLAB_BYTES + 1) * gguf_max_big;
         let arena_reserve = (estimated_total_bytes + frag_pad).div_ceil(2 * 1024 * 1024) * (2 * 1024 * 1024);
         let warm_paths = warm_shm_arena_path(dir, arena_reserve);
         let shm_path_ref = warm_paths.as_ref().map(|(a, _)| a.as_path());
