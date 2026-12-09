@@ -37,21 +37,29 @@ pub struct PleNgramTable {
     head_bias: Vec<f32>,
     /// Rows are raw BF16 `[head_dim]` (GGUF `per_layer_token_embd.weight`), no trellis, no bias.
     bf16_raw: bool,
+    /// Raw rows are GGUF Q8_0 blocks (f16 scale + 32 x i8) instead of BF16.
+    q8_0: bool,
 }
 
 impl PleNgramTable {
-    /// Open an uncompressed BF16 GGUF engram table; hashing metadata comes from the body GGUF (`qwen4exp.ple.*`).
-    pub fn open_bf16_gguf(engram: &Path, body: &crate::formats::gguf::GgufFile) -> Result<Self, String> {
+    /// Open an uncompressed BF16 or Q8_0 GGUF engram table; hashing metadata comes from the body GGUF (`qwen4exp.ple.*`).
+    pub fn open_gguf(engram: &Path, body: &crate::formats::gguf::GgufFile) -> Result<Self, String> {
         use crate::formats::gguf::{GgmlType, GgufFile, GgufValue};
         let g = GgufFile::open(engram)?;
         let t = g
             .tensors
             .get("per_layer_token_embd.weight")
             .ok_or_else(|| format!("missing per_layer_token_embd.weight in {}", engram.display()))?;
-        if t.ggml_type != GgmlType::BF16 || t.dims.len() != 2 {
-            return Err(format!("engram tensor must be 2-D BF16, got {:?} {:?}", t.ggml_type, t.dims));
+        let q8_0 = t.ggml_type == GgmlType::Q8_0;
+        if !(q8_0 || t.ggml_type == GgmlType::BF16) || t.dims.len() != 2 {
+            return Err(format!("engram tensor must be 2-D BF16 or Q8_0, got {:?} {:?}", t.ggml_type, t.dims));
         }
         let (head_dim, rows) = (t.dims[0], t.dims[1]);
+        if q8_0 && !head_dim.is_multiple_of(32) {
+            return Err(format!("Q8_0 engram row width {head_dim} is not a multiple of 32"));
+        }
+        // Q8_0 block = f16 scale + 32 x i8 = 34 bytes; rows are whole blocks.
+        let row_stride_bytes = if q8_0 { head_dim / 32 * 34 } else { head_dim * 2 };
         let arr = |k: &str| -> Result<Vec<u64>, String> {
             match body.metadata.get(k) {
                 Some(GgufValue::Array(a)) => a
@@ -72,7 +80,7 @@ impl PleNgramTable {
         let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", engram.display()))?;
         let off = t.data_offset as usize;
         let need = rows
-            .checked_mul(head_dim * 2)
+            .checked_mul(row_stride_bytes)
             .and_then(|b| b.checked_add(off))
             .ok_or("engram size overflow")?;
         if mmap.len() < need {
@@ -82,7 +90,7 @@ impl PleNgramTable {
             mmap,
             shards: vec![(off, rows)],
             shard_rows: rows,
-            row_stride_bytes: head_dim * 2,
+            row_stride_bytes,
             rows,
             cols: head_dim,
             k_bits: 0,
@@ -93,12 +101,18 @@ impl PleNgramTable {
             multipliers: [mul[0], mul[1], mul[2]],
             head_bias: Vec::new(),
             bf16_raw: true,
+            q8_0,
         })
     }
 
-    /// Element `d` of a raw BF16 row, rounded to f16 (same output precision as the trellis path).
+    /// Element `d` of a raw BF16 or Q8_0 row, rounded to f16 (same output precision as the trellis path).
     #[inline]
     fn bf16_at(&self, row: usize, d: usize) -> f16 {
+        if self.q8_0 {
+            let base = self.row_byte_offset(row) + d / 32 * 34;
+            let scale = f16::from_bits(u16::from_le_bytes([self.mmap[base], self.mmap[base + 1]])).to_f32();
+            return f16::from_f32(scale * (self.mmap[base + 2 + d % 32] as i8) as f32);
+        }
         f16::from_f32(half::bf16::from_bits(self.read_row_u16(row, d)).to_f32())
     }
 
@@ -236,6 +250,7 @@ impl PleNgramTable {
             multipliers,
             head_bias,
             bf16_raw: false,
+            q8_0: false,
         })
     }
 
@@ -656,7 +671,7 @@ mod tests {
     fn bf16_engram_matches_exl3_trellis() {
         let e = PleNgramTable::open(Path::new(&std::env::var("PLE_EXL3").unwrap())).unwrap();
         let body = crate::formats::gguf::GgufFile::open(Path::new(&std::env::var("PLE_BODY").unwrap())).unwrap();
-        let b = PleNgramTable::open_bf16_gguf(Path::new(&std::env::var("PLE_BF16").unwrap()), &body).unwrap();
+        let b = PleNgramTable::open_gguf(Path::new(&std::env::var("PLE_BF16").unwrap()), &body).unwrap();
         assert_eq!(e.embed_dim(), b.embed_dim());
         assert_eq!((&e.head_offsets, &e.head_vocab_sizes, e.multipliers), (&b.head_offsets, &b.head_vocab_sizes, b.multipliers));
         let n = e.embed_dim();
@@ -678,6 +693,32 @@ mod tests {
         }
         println!("bf16 engram vs exl3 trellis: min_cos={min_cos:.6} over 200 trigrams");
         assert!(min_cos > 0.95, "min_cos {min_cos}");
+    }
+
+    /// `PLE_Q8=<Q8_0 engram.gguf> PLE_BF16=<BF16 engram.gguf> PLE_BODY=<model.gguf> cargo test -p barekrnl-core q8_engram -- --ignored --nocapture`
+    /// unsloth publishes relative RMSE 0.0053 for the Q8_0 table against BF16.
+    #[test]
+    #[ignore]
+    fn q8_engram_matches_bf16() {
+        let body = crate::formats::gguf::GgufFile::open(Path::new(&std::env::var("PLE_BODY").unwrap())).unwrap();
+        let q = PleNgramTable::open_gguf(Path::new(&std::env::var("PLE_Q8").unwrap()), &body).unwrap();
+        let b = PleNgramTable::open_gguf(Path::new(&std::env::var("PLE_BF16").unwrap()), &body).unwrap();
+        assert!(q.q8_0 && !b.q8_0);
+        let n = b.embed_dim();
+        let (mut x, mut y) = (vec![0f32; n], vec![0f32; n]);
+        let (mut err, mut reference) = (0f64, 0f64);
+        for i in 0..2000u32 {
+            let (u0, u1, u2) = (i * 1237 % 248000, i * 7919 % 248000, i * 104729 % 248000);
+            b.gather_token(u0, u1, u2, &mut x).unwrap();
+            q.gather_token(u0, u1, u2, &mut y).unwrap();
+            for (a, c) in x.iter().zip(&y) {
+                err += ((*a - *c) as f64).powi(2);
+                reference += (*a as f64).powi(2);
+            }
+        }
+        let rel_rmse = (err / reference.max(1e-30)).sqrt();
+        println!("q8_0 engram vs bf16: rel_rmse={rel_rmse:.6} over 2000 trigrams");
+        assert!(rel_rmse < 0.01, "rel_rmse {rel_rmse}");
     }
 
     #[test]

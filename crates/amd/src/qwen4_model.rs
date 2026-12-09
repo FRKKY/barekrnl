@@ -2201,7 +2201,7 @@ impl Qwen4GpuModel {
                 Some(Arc::new(PleNgramTable::open(&ngram_path)?))
             } else if dir.join("engram.gguf").exists() {
                 let body = barekrnl_core::formats::gguf::GgufFile::open(&dir.join("model.gguf"))?;
-                Some(Arc::new(PleNgramTable::open_bf16_gguf(&dir.join("engram.gguf"), &body)?))
+                Some(Arc::new(PleNgramTable::open_gguf(&dir.join("engram.gguf"), &body)?))
             } else {
                 None
             });
@@ -2568,7 +2568,7 @@ impl Qwen4GpuModel {
         } else if dir.join("engram.gguf").exists() {
             // GGUF model dir: uncompressed BF16 engram table, hashing metadata from the body GGUF.
             let body = barekrnl_core::formats::gguf::GgufFile::open(&dir.join("model.gguf"))?;
-            Some(Arc::new(PleNgramTable::open_bf16_gguf(&dir.join("engram.gguf"), &body)?))
+            Some(Arc::new(PleNgramTable::open_gguf(&dir.join("engram.gguf"), &body)?))
         } else {
             None
         });
