@@ -434,6 +434,9 @@ pub struct ActiveAddonPlan {
     /// `(loop_idx, passes, exit_strength)` when active (`passes >= 2 && exit_strength > 0`).
     pub loop_active: Option<(usize, usize, f32)>,
     pub max_lora_rank: usize,
+    /// True when an active LoRA carries per-layer (trunk) targets, i.e. changes hidden states.
+    /// An `lm_head`-only LoRA leaves this false: it only shifts the final logits.
+    pub lora_trunk: bool,
     pub ple_epoch: u64,
     pub addon_hash: u64,
 }
@@ -443,6 +446,13 @@ impl ActiveAddonPlan {
         !self.steering_active.is_empty()
             || !self.lora_active.is_empty()
             || self.loop_active.is_some()
+    }
+
+    /// Addons that change hidden states. Speculative drafting, drafter taps and state commits
+    /// stay valid when this is false, as long as every vocabulary head on the path applies
+    /// the `lm_head` LoRA (see `apply_lora_on(None, LoraTarget::LmHead, ..)`).
+    pub fn has_trunk_mods(&self) -> bool {
+        !self.steering_active.is_empty() || self.lora_trunk || self.loop_active.is_some()
     }
 
     pub fn recompute_hash(&mut self) {
@@ -734,6 +744,7 @@ impl AddonRegistry {
             lora_active: Vec::new(),
             loop_active: None,
             max_lora_rank: 0,
+            lora_trunk: false,
             ple_epoch: self.ple_epoch,
             addon_hash: 0,
         };
@@ -764,6 +775,7 @@ impl AddonRegistry {
                 if let Some((idx, lr)) = self.loras.iter().enumerate().find(|(_, l)| &l.name == name) {
                     if lora_scale != 0.0 {
                         plan.max_lora_rank = plan.max_lora_rank.max(lr.rank);
+                        plan.lora_trunk |= lr.layer_targets.iter().any(|v| !v.is_empty());
                         plan.lora_active.push((idx, lora_scale));
                     }
                 } else {
@@ -779,6 +791,7 @@ impl AddonRegistry {
                 };
                 if s != 0.0 {
                     plan.max_lora_rank = plan.max_lora_rank.max(lr.rank);
+                    plan.lora_trunk |= lr.layer_targets.iter().any(|v| !v.is_empty());
                     plan.lora_active.push((idx, s));
                 }
             }

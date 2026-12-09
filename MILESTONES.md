@@ -49,7 +49,7 @@ Target checkpoint: **`Qwen4-35B-A3B` EXL3 5.05bpw** (`context=1048576`, `DFlash2
 | **R7** | Plug-and-play HF addons without regressions | `[x]` | `13/13` Combined Addons H2H >= Base (`+dflash2 +halofx-loop +lpf-peft +warmind`) |
 | **R8** | `Edge0-145B-NVFP4` | `[-]` | Dropped by operator |
 | **R9** | Beat Crucible `v0.42.13` across every H2H row + stretch targets | `[~]` | 4/7 stretch gates cleared (`SOLO_CODE`, `SOLO_THINK`, `CONC_4`, `PF4K`); open: `SOLO_PROSE > 82`, `CONC_2 > 118 / >=60`, `PF16K > 3700` |
-| **R10** | Multi-session parity vs single-session | `[~]` | `CONC_4=156.45`; `CONC_2` best `109.50/55.65`; `run_prefill_cohort_batch` (`plen<=32`) greedy mismatch reverted (`plen<=64`), awaiting M7 fix |
+| **R10** | Multi-session parity vs single-session | `[~]` | `CONC_4=156.45`; `CONC_2` best `109.50/55.65`; `run_prefill_cohort_batch` (`plen<=32`) greedy mismatch reverted (`plen<=64`); batch prefill now opt-in (`BAREKRNL_BATCH_PREFILL=1`), default-off concurrent output is exact vs solo (2026-12-09), awaiting M7.1 fix |
 | **R11** | Full native `Qwen4-35B-A3B` capabilities | `[x]` | `1M` native ctx, `thinking_budget`, `logprobs`/`top_logprobs`, 27L Vision OCR + 4-frame Video M-RoPE, SSRF 400 |
 | **R12** | Fast loading & lossless accuracy | `[x]` | `0B` spill across all HSACOs, `0` warnings, `PF4K parity=True/True`, `PF16K parity=True` |
 | **R13** | Structural gaps before tuning | `[~]` | Phases 1–4 shipped; open M7 structural gaps in [ROADMAP.md](ROADMAP.md) |

@@ -5876,7 +5876,7 @@ impl Qwen4Session {
         self.ensure_loop_workspace(b_toks)?;
         if dflash_from_pos.is_some()
             && let Some(ref df_model) = self.dflash_model
-            && !self.active_addons.has_forward_mods()
+            && !self.active_addons.has_trunk_mods()
             && let Some(ref mut df_st) = self.dflash_state
         {
             df_st.ensure_aux_cap(&self.rt, df_model, b_toks)?;
@@ -6198,7 +6198,7 @@ impl Qwen4Session {
         if let Some((_, l_start, _, _, _)) = loop_geom {
             self.loop_start_cur.set(l_start);
         }
-        let dflash_taps = if dflash_from_pos.is_some() && !self.active_addons.has_forward_mods() {
+        let dflash_taps = if dflash_from_pos.is_some() && !self.active_addons.has_trunk_mods() {
             self.dflash_model
                 .as_ref()
                 .zip(self.dflash_state.as_ref())
@@ -6214,7 +6214,7 @@ impl Qwen4Session {
         };
         let prepack_next = b_toks > 64
             && self.rt.api.has_hipblaslt()
-            && !self.active_addons.has_forward_mods();
+            && !self.active_addons.has_trunk_mods();
         let prepack_opt = if prepack_next { Some((pf.hc_up_logits_f16.ptr, pf.hc_ss.ptr)) } else { None };
         let min_hf16_layer = self.model.ple_weights.as_ref().map_or(1, |pw| pw.target_layer.max(1));
         let fa2_t4_allowed = cfg.head_dim == 256 && std::env::var_os("BAREKRNL_FA2_T8").is_none();
@@ -9047,7 +9047,7 @@ impl Qwen4Session {
         if !defer_dflash_ingest
             && let (Some(tail_pos), Some(df_model), Some(df_st)) =
                 (dflash_from_pos, self.dflash_model.as_ref(), self.dflash_state.as_mut())
-            && !self.active_addons.has_forward_mods()
+            && !self.active_addons.has_trunk_mods()
         {
             let skip = tail_pos.saturating_sub(pos0).min(b_toks);
             let n_ing = b_toks - skip;
@@ -9085,7 +9085,7 @@ impl Qwen4Session {
         {
             return Err("invalid cohort batch prefill arguments".into());
         }
-        if self.active_addons.has_forward_mods() || self.active_addons.loop_active.is_some() {
+        if self.active_addons.has_trunk_mods() {
             return Err("cohort batch prefill does not support active forward mods".into());
         }
         let mut slot_offsets = Vec::with_capacity(n_slots);
@@ -10386,6 +10386,7 @@ impl Qwen4Session {
                     rg_lm.jobs_dev.ptr, rg_lm.items_dev.ptr, rg_lm.n_items, n_slots as i32, rg_lm.grid_x, rg_lm.max_k2, stream,
                 )?;
             }
+            self.apply_lora_on(None, LoraTarget::LmHead, 0, sp.x_m.ptr, sp.logits_m.ptr, 0, n_slots, stream)?;
             let mut lp = sp.logits_m.ptr;
             let mut pvp = sp.argmax_part_vals_m.ptr;
             let mut pip = sp.argmax_part_ids_m.ptr;
@@ -10725,7 +10726,7 @@ impl Qwen4Session {
             return Ok((next_tok, start, t0.elapsed().as_secs_f64() * 1e3));
         }
         let mtp_enabled = start == 0
-            && !self.active_addons.has_forward_mods()
+            && !self.active_addons.has_trunk_mods()
             && self.model.mtp.is_some()
             && self.spec.is_some()
             && std::env::var_os("BAREKRNL_NO_PF_MTP_WARM").is_none();
@@ -10749,7 +10750,7 @@ impl Qwen4Session {
                 + (self.model.cfg.indexer_head_dim * 4) / cr);
         let est_ckpt_bytes = tokens.len() * qsa_bytes_per_tok + 64 * 1024 * 1024;
         let df_swa = self.dflash_model.as_ref().map_or(0, |m| m.cfg.sliding_window);
-        let df_tail_pos = if want_dflash && !self.active_addons.has_forward_mods() && df_swa > 0 {
+        let df_tail_pos = if want_dflash && !self.active_addons.has_trunk_mods() && df_swa > 0 {
             Some(tokens.len().saturating_sub(df_swa))
         } else {
             None
@@ -10969,7 +10970,7 @@ impl Qwen4Session {
     }
 
     pub(crate) fn warm_dflash_from_prefill_aux(&mut self, plen: usize) -> Result<(), String> {
-        if self.active_addons.has_forward_mods() {
+        if self.active_addons.has_trunk_mods() {
             return Ok(());
         }
         let (Some(df_model), Some(df_st)) = (self.dflash_model.as_ref(), self.dflash_state.as_mut()) else {
@@ -11440,7 +11441,7 @@ impl Qwen4Session {
         spec_mode: Option<&str>,
         mut on_tok: impl FnMut(u32) -> bool,
     ) -> Result<(Vec<u32>, usize, f64, f64), String> {
-        if !self.active_addons.has_forward_mods()
+        if !self.active_addons.has_trunk_mods()
             && spec_mode.is_some_and(|m| matches!(m, "mtp" | "auto"))
             && self.model.mtp.is_some()
         {
@@ -11450,7 +11451,7 @@ impl Qwen4Session {
         if max_tokens == 0 {
             return Ok((Vec::new(), cached, ttft_ms, 0.0));
         }
-        if !self.active_addons.has_forward_mods()
+        if !self.active_addons.has_trunk_mods()
             && let Some(mode) = spec_mode
         {
             let (out, dec_tps) =

@@ -448,6 +448,9 @@ pub struct Qwen4Session {
     pub addons: Arc<RwLock<AddonRegistry>>,
     pub active_addons: ActiveAddonPlan,
     pub(crate) lora_tmp_buf: HipDevBuf,
+    /// `addon_hash` of the LoRA plan the captured verify graphs were built for (0 = none).
+    /// Captured graphs bake LoRA pointers and scale, so a different LoRA plan must recapture.
+    pub(crate) spec_lora_hash: u64,
     pub uma_ple_ring_stats: Arc<crate::uma_ple_ring::UmaPleRingStats>,
     pub plug_calib: crate::plug_calib::PlugCalibration,
 }
@@ -979,6 +982,7 @@ impl Qwen4Session {
             addons,
             active_addons: ActiveAddonPlan::default(),
             lora_tmp_buf,
+            spec_lora_hash: 0,
             uma_ple_ring_stats,
             plug_calib,
             rt,
@@ -1012,7 +1016,7 @@ impl Qwen4Session {
 
     #[inline]
     pub fn dflash_ready(&self) -> bool {
-        !self.active_addons.has_forward_mods()
+        !self.active_addons.has_trunk_mods()
             && self.dflash_model.is_some()
             && self.dflash_state.as_ref().is_some_and(|st| st.ctx_len == self.pos)
     }
@@ -1028,6 +1032,16 @@ impl Qwen4Session {
         let need = 512usize.saturating_mul(plan.max_lora_rank.max(1)).saturating_mul(4);
         if need > self.lora_tmp_buf.bytes {
             self.lora_tmp_buf = HipDevBuf::alloc(self.rt.api.clone(), need)?;
+            // Graphs captured with the old buffer pointer are stale.
+            self.spec_lora_hash = 0;
+            self.invalidate_spec_graphs();
+        }
+        if !plan.lora_active.is_empty() && plan.addon_hash != self.spec_lora_hash {
+            // Verify graphs keyed with the LoRA bit were captured for another LoRA plan.
+            if self.spec_lora_hash != 0 {
+                self.invalidate_spec_graphs();
+            }
+            self.spec_lora_hash = plan.addon_hash;
         }
         self.active_addons = plan;
         Ok(())
