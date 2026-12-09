@@ -338,6 +338,8 @@ pub struct Qwen4Session {
     pub adaptive: AdaptiveConfig,
     pub(crate) qsa_kv_f16: bool,
     pub(crate) kv_init_cap: usize,
+    /// Identity of the serving configuration for the disk state tier; 0 keeps the tier off.
+    pub state_key: u64,
     pub max_seq: usize,
     pub pos: usize,
     pub(crate) rope_pos_delta: i32,
@@ -880,6 +882,7 @@ impl Qwen4Session {
             adaptive,
             qsa_kv_f16,
             kv_init_cap,
+            state_key: 0,
             max_seq,
             pos: 0,
             rope_pos_delta: 0,

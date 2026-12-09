@@ -832,6 +832,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let mut sess = barekrnl::qwen4_runner::Qwen4Session::new_with_adaptive(rt, q4.clone(), max_ctx, acfg)?;
                 let _ = load_startup_addons(&addons, addons_dir.as_ref(), draft_model.as_deref(), &model, &mut sess)?;
+                sess.state_key = barekrnl::state_spill::config_fingerprint(
+                    &[Some(model.as_path()), addons_dir.as_deref(), draft_model.as_deref()],
+                    &format!("{addons:?} max_ctx={max_ctx}"),
+                );
                 sess.ensure_spec_state()?;
                 sess.ensure_prefill_workspace(512)?;
                 let plug_calib = Some(sess.plug_calib.clone());
