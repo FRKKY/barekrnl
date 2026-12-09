@@ -3476,6 +3476,20 @@ pub struct CohortScheduler {
     dflash_calls: Arc<AtomicU64>,
     dflash_accepted_tokens: Arc<AtomicU64>,
     ple_ring_stats: Arc<crate::uma_ple_ring::UmaPleRingStats>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// The worker owns every GPU buffer. If the process exits while the worker is still freeing
+/// them, the GPU runtime's exit handlers run under it and the process crashes at stop. So the
+/// scheduler closes the queue and waits for the worker before it goes away.
+impl Drop for CohortScheduler {
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.submit_tx, closed));
+        if let Some(h) = self.worker.lock().ok().and_then(|mut w| w.take()) {
+            let _ = h.join();
+        }
+    }
 }
 
 impl CohortScheduler {
@@ -3542,7 +3556,7 @@ impl CohortScheduler {
         let send_session = SendSession(session);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("qwen4-cohort-gpu".into())
             .spawn(move || {
                 let mut sess = send_session.into_inner();
@@ -3597,6 +3611,7 @@ impl CohortScheduler {
             dflash_calls,
             dflash_accepted_tokens,
             ple_ring_stats,
+            worker: std::sync::Mutex::new(Some(worker)),
         })
     }
 
@@ -3620,7 +3635,7 @@ impl CohortScheduler {
         let dflash_calls = Arc::new(AtomicU64::new(0));
         let dflash_accepted_tokens = Arc::new(AtomicU64::new(0));
 
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("edge0-cohort-gpu".into())
             .spawn(move || {
                 struct Edge0Job {
@@ -3867,6 +3882,7 @@ impl CohortScheduler {
             dflash_calls,
             dflash_accepted_tokens,
             ple_ring_stats,
+            worker: std::sync::Mutex::new(Some(worker)),
         })
     }
 
@@ -3936,6 +3952,17 @@ impl CohortScheduler {
     ) {
         let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
+        if session.state_key != 0
+            && let Some((tier, found)) = crate::state_spill::DiskTier::from_env(session.state_key)
+        {
+            eprintln!(
+                "[barekrnl] state spill: {} checkpoints ({} MiB) on disk, budget {} MiB",
+                found.len(),
+                tier.used_bytes() >> 20,
+                tier.max_bytes() >> 20
+            );
+            radix.attach_disk_tier(tier, found, Some(session.rt.api.clone()));
+        }
         let short_ctx = session.kv_init_cap;
         let long_streams = long_streams_from_env(max_sessions);
         let mut pool: Vec<SessionSlot> = Vec::with_capacity(max_sessions.saturating_sub(1));
