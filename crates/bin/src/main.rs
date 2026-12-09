@@ -118,6 +118,8 @@ enum Cmd {
         #[arg(long)]
         check_prefill_parity: bool,
         #[arg(long)]
+        check_cohort_prefill_parity: bool,
+        #[arg(long)]
         radix_warm: bool,
         #[arg(long)]
         gate_all: bool,
@@ -386,6 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             check_batch_parity,
             prefill_len,
             check_prefill_parity,
+            check_cohort_prefill_parity,
             radix_warm,
             gate_all,
             addons,
@@ -473,6 +476,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let pf_toks = make_tokens(prefill_len.unwrap_or(512));
                 sess.verify_prefill_vs_serial_parity(&pf_toks)?;
                 sess.reset_state()?;
+            }
+            if check_cohort_prefill_parity {
+                // 4 slots must fit the 256-token batch cap: 4*l + 36 <= 256.
+                let l = prefill_len.unwrap_or(48).clamp(24, 55);
+                let same: Vec<Vec<u32>> = (0..4).map(|_| make_tokens(l)).collect();
+                let mixed: Vec<Vec<u32>> = (0..4).map(|i| make_tokens(l + 8 * i).split_off(2 * i)).collect();
+                let mut errs = Vec::new();
+                for (label, set) in [("same", &same[..2]), ("same", &same[..]), ("mixed", &mixed[..2]), ("mixed", &mixed[..])] {
+                    if let Err(e) = sess.verify_cohort_batch_prefill_parity(label, set) {
+                        errs.push(e);
+                    }
+                }
+                if !errs.is_empty() {
+                    return Err(errs.join("; ").into());
+                }
             }
             if gate_all {
                 let (out_short, ttft_short, dec_short) = if speculative {
