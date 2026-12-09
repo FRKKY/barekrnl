@@ -1036,8 +1036,10 @@ mod tests {
         // 10 QSA layers * (2*2*256*2 + 128*4 + 128*4/4) = 26,880 bytes/tok.
         let bytes_per_tok = 26_880;
         let max_pos = 1_048_576;
-        // ~95 GiB free after model load with 8 streams -> 524K safe sparse context unlocked.
-        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(95_000)), 524_288);
+        // ~95 GiB free after model load with 8 streams -> the full 1M sparse context.
+        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(95_000)), 1_048_576);
+        // ~60 GiB free -> 524K.
+        assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(60_000)), 524_288);
         // ~40 GiB free -> at least 262K context.
         assert_eq!(auto_size_ctx_for_budget(bytes_per_tok, 4, max_pos, 8, Some(40_000)), 262_144);
         // Low-memory host -> safely clamps to >= 32K.
