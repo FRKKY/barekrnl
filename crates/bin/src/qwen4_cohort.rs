@@ -2963,6 +2963,33 @@ pub enum CohortEvent {
     Error(String),
 }
 
+/// Context a request can reach: its prompt plus every token it may generate.
+fn request_ctx(req: &CohortRequest) -> usize {
+    req.prompt_tokens.len().saturating_add(req.max_tokens)
+}
+
+/// How many requests may exceed the short context at once (`BAREKRNL_LONG_STREAMS`,
+/// default: every stream). Never below 1, so a long request is always admissible when idle.
+pub fn long_streams_from_env(max_sessions: usize) -> usize {
+    std::env::var("BAREKRNL_LONG_STREAMS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(max_sessions)
+        .clamp(1, max_sessions.max(1))
+}
+
+/// Queue index of the first request that may start now. Short requests always may; a long one
+/// only while fewer than `long_streams` long requests are running. This bounds worst-case KV
+/// memory to `long_streams * max_ctx + (streams - long_streams) * short_ctx` tokens.
+fn next_admissible(
+    mut queued_ctx: impl Iterator<Item = usize>,
+    long_active: usize,
+    long_streams: usize,
+    short_ctx: usize,
+) -> Option<usize> {
+    queued_ctx.position(|ctx| ctx <= short_ctx || long_active < long_streams)
+}
+
 pub struct CohortRequest {
     pub prompt_tokens: Vec<u32>,
     pub max_tokens: usize,
@@ -3909,6 +3936,8 @@ impl CohortScheduler {
     ) {
         let _ = session.ensure_spec_state();
         let mut radix = HybridRadixCache::with_budget(128, prefix_cache_mib.max(64) * 1024 * 1024);
+        let short_ctx = session.kv_init_cap;
+        let long_streams = long_streams_from_env(max_sessions);
         let mut pool: Vec<SessionSlot> = Vec::with_capacity(max_sessions.saturating_sub(1));
         for _ in 0..max_sessions.saturating_sub(1) {
             match SessionSlot::alloc(session) {
@@ -4128,7 +4157,14 @@ impl CohortScheduler {
             // Admit queued requests up to `max_sessions`, using `session` primary state for Slot 0
             // and pre-allocated `SessionSlot`s from `pool` for additional concurrent requests.
             while active.len() < max_sessions {
-                let Some(sub) = pending.pop_front() else {
+                let long_active = active.iter().filter(|j| request_ctx(&j.req) > short_ctx).count();
+                let Some(sub) = next_admissible(
+                    pending.iter().map(|s| request_ctx(&s.req)),
+                    long_active,
+                    long_streams,
+                    short_ctx,
+                )
+                .and_then(|i| pending.remove(i)) else {
                     break;
                 };
                 if sub.cancel.load(Ordering::Acquire) {
@@ -5464,6 +5500,20 @@ mod adaptive_router_tests {
         assert_eq!(cohort_conv_desc_offset(0, 1, 30), 30);
         assert_eq!(cohort_conv_desc_offset(1, 0, 30), 240);
         assert_eq!(cohort_conv_desc_offset(1, 1, 30), 270);
+    }
+
+    #[test]
+    fn long_requests_wait_for_a_long_stream() {
+        let short = 32_768;
+        // Two long streams, both busy: the queued long request waits, the short one behind it runs.
+        assert_eq!(next_admissible([40_000, 1_000].into_iter(), 2, 2, short), Some(1));
+        // A long stream is free: queue order is kept.
+        assert_eq!(next_admissible([40_000, 1_000].into_iter(), 1, 2, short), Some(0));
+        // Only long requests queued and no long stream free: nothing starts.
+        assert_eq!(next_admissible([40_000, 50_000].into_iter(), 2, 2, short), None);
+        // Exactly the short context counts as short.
+        assert_eq!(next_admissible([short].into_iter(), 2, 2, short), Some(0));
+        assert_eq!(next_admissible(std::iter::empty(), 0, 2, short), None);
     }
 
     #[test]
