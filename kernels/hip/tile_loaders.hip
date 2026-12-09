@@ -414,3 +414,86 @@ void DN_NAME(const uint8_t* __restrict__ wd, const int* __restrict__ expert_ids,
 
 DEFINE_MOE_GGUF_KERNELS(moe_gguf_gate_up_q6_k_f32, moe_gguf_down_combine_q6_k_f32, TileWeightFmt::Q6_K)
 DEFINE_MOE_GGUF_KERNELS(moe_gguf_gate_up_q8_0_f32, moe_gguf_down_combine_q8_0_f32, TileWeightFmt::Q8_0)
+
+// Raw GGUF rows -> row-major f16 `[out_dim][in_dim]`. Drop-in for `exl3_dequant_wht_experts_f16_k`:
+// same argument list and grid `(out_dim / 128, in_dim / 128, batch_experts)`, block `(256, 1, 1)`.
+// The k2 slot carries the ggml type (8 = Q8_0, 14 = Q6_K, 30 = BF16); the expert stride is in u32 units.
+extern "C" __global__ __launch_bounds__(256)
+void gguf_dequant_f16_k(
+    const uint8_t* __restrict__ w,
+    const uint16_t* __restrict__,
+    const uint16_t* __restrict__,
+    const int* __restrict__ rank_expert_opt,
+    __half* __restrict__ dst_w_f16,
+    int rank_start_idx,
+    int batch_experts,
+    int in_dim,
+    int out_dim,
+    int ggml_type,
+    int,
+    int,
+    int,
+    size_t stride_u32,
+    size_t,
+    size_t,
+    size_t dst_exp_stride_u16,
+    size_t dst_row_offset_u16
+) {
+    const int b = static_cast<int>(blockIdx.z);
+    const int n0 = static_cast<int>(blockIdx.x) * 128;
+    const int k0 = static_cast<int>(blockIdx.y) * 128;
+    if (b >= batch_experts || n0 >= out_dim || k0 >= in_dim) return;
+    const int wave = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int eid = rank_expert_opt ? rank_expert_opt[rank_start_idx + b] : 0;
+    const size_t row_bytes = ggml_type == 8 ? static_cast<size_t>(in_dim >> 5) * 34
+        : ggml_type == 14 ? static_cast<size_t>(in_dim >> 8) * 210
+        : static_cast<size_t>(in_dim) * 2;
+    const uint8_t* const src = w + static_cast<size_t>(eid) * stride_u32 * 4;
+    __half* const dst = dst_w_f16 + static_cast<size_t>(b) * dst_exp_stride_u16 + dst_row_offset_u16;
+#pragma nounroll
+    for (int p = 0; p < 16; ++p) {
+        const int r = n0 + p * 8 + wave;
+        if (r >= out_dim) return;
+        const uint8_t* const row = src + static_cast<size_t>(r) * row_bytes;
+        float v[4];
+        if (ggml_type == 8) {
+            const BlockQ8_0* const blks = reinterpret_cast<const BlockQ8_0*>(row) + (k0 >> 5);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = static_cast<float>(blks[i].qs[lane]) * f16_bits_to_f32(blks[i].d);
+            }
+        } else if (ggml_type == 14) {
+            const BlockQ6_K& blk = reinterpret_cast<const BlockQ6_K*>(row)[k0 >> 8];
+            const int n128 = (k0 >> 7) & 1;
+            const float d = f16_bits_to_f32(blk.d);
+            const int is = lane >> 4;
+            const uint8_t* const qlp = blk.ql + n128 * 64;
+            const int8_t* const scp = blk.sc + n128 * 8;
+            const uint8_t qlo0 = qlp[lane];
+            const uint8_t qlo1 = qlp[lane + 32];
+            const uint8_t qh = blk.qh[n128 * 32 + lane];
+            const int q[4] = {
+                static_cast<int>((qlo0 & 0x0Fu) | ((qh & 3u) << 4)) - 32,
+                static_cast<int>((qlo1 & 0x0Fu) | (((qh >> 2) & 3u) << 4)) - 32,
+                static_cast<int>((qlo0 >> 4) | (((qh >> 4) & 3u) << 4)) - 32,
+                static_cast<int>((qlo1 >> 4) | (((qh >> 6) & 3u) << 4)) - 32,
+            };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = d * static_cast<float>(scp[is + 2 * i]) * static_cast<float>(q[i]);
+            }
+        } else {
+            const uint16_t* const w16 = reinterpret_cast<const uint16_t*>(row) + k0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[i] = bf16_to_f32(w16[i * 32 + lane]);
+            }
+        }
+        __half* const out = dst + static_cast<size_t>(r) * in_dim + k0 + lane;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            out[i * 32] = __float2half_rn(v[i]);
+        }
+    }
+}

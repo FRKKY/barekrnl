@@ -499,7 +499,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sess.verify_prefill_vs_serial_parity(&pf_toks)?;
                 sess.reset_state()?;
             }
-            if std::env::var_os("BAREKRNL_CPP_SWEEP").is_some() { sess.debug_cpp_sweep(&prompt_ids)?; return Ok(()); } // DEBUG-CPP
             if check_cohort_prefill_parity {
                 // 4 slots must fit the 256-token batch cap: 4*l + 36 <= 256.
                 let l = prefill_len.unwrap_or(48).clamp(24, 55);
