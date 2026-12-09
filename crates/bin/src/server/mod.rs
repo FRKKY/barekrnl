@@ -155,6 +155,8 @@ struct OpenAiChatReq {
     #[serde(default)]
     enable_thinking: Option<bool>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     thinking_budget: Option<usize>,
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
@@ -394,6 +396,23 @@ fn openai_sse_stream(
             }
         }
     })
+}
+
+/// A fresh completion identity. OpenAI clients key a stream on a stable, non-empty `id` and a
+/// `created` timestamp that every chunk of one completion repeats.
+fn completion_identity() -> (String, u64) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (format!("chatcmpl-{created:x}{seq:06x}"), created)
+}
+
+fn stamp(mut v: serde_json::Value, id: &str, created: u64) -> serde_json::Value {
+    v["id"] = id.into();
+    v["created"] = created.into();
+    v
 }
 
 fn delta_to_openai_json(d: &StreamDelta, model: &str) -> Option<serde_json::Value> {
@@ -1299,11 +1318,13 @@ async fn q4_handle_openai_chat(
         Err(resp) => return resp,
     };
     let enable_thinking = resolve_enable_thinking(req.enable_thinking, req.chat_template_kwargs.as_ref(), true);
-    let (segs, has_visuals) = match st.templates.render_multimodal_segments(
+    let effort = barekrnl_decode::template::qwen4_effort(enable_thinking, req.reasoning_effort.as_deref());
+    let enable_thinking = effort != "off";
+    let (segs, has_visuals) = match st.templates.render_multimodal_segments_with_effort(
         &req.messages,
         req.tools.as_deref(),
         true,
-        enable_thinking,
+        effort,
     ) {
         Ok(x) => x,
         Err(e) => return bad_req(e),
@@ -1563,8 +1584,10 @@ async fn q4_handle_openai_chat(
         if want_logprobs {
             choice_obj["logprobs"] = serde_json::json!({"content": lp_content});
         }
+        let (id, created) = completion_identity();
         return Json(serde_json::json!({
-            "id": "chatcmpl-barekrnl-qwen4",
+            "id": id,
+            "created": created,
             "object": "chat.completion",
             "model": model_name,
             "choices": [choice_obj],
@@ -1584,6 +1607,15 @@ async fn q4_handle_openai_chat(
 
     let tok_for_sse = st.tokenizer.clone();
     let sse = async_stream_gen(move |tx| async move {
+        let (id, created) = completion_identity();
+        let role_chunk = serde_json::json!({
+            "object": "chat.completion.chunk",
+            "model": model_name,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]
+        });
+        if tx.send(Ok(Event::default().data(stamp(role_chunk, &id, created).to_string()))).await.is_err() {
+            return;
+        }
         let mut parser = StreamingOutputParser::new(stops, start_in_thinking);
         let mut done_info = (0usize, 0usize, "stop");
         let mut saw_tool_call = false;
@@ -1603,7 +1635,8 @@ async fn q4_handle_openai_chat(
                             })
                             .collect();
                         let chunk = serde_json::json!({
-                            "id": "chatcmpl-barekrnl-qwen4",
+                            "id": id,
+                            "created": created,
                             "object": "chat.completion.chunk",
                             "model": model_name,
                             "choices": [{"index": 0, "delta": {}, "logprobs": {"content": [{"token": s, "logprob": lp.logprob, "bytes": bytes, "top_logprobs": tops}]}}]
@@ -1619,7 +1652,7 @@ async fn q4_handle_openai_chat(
                             saw_tool_call = true;
                         }
                         if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
-                            if tx.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                            if tx.send(Ok(Event::default().data(stamp(chunk, &id, created).to_string()))).await.is_err() {
                                 return;
                             }
                         }
@@ -1631,13 +1664,17 @@ async fn q4_handle_openai_chat(
                             saw_tool_call = true;
                         }
                         if let Some(chunk) = delta_to_openai_json(&d, &model_name) {
-                            let _ = tx.send(Ok(Event::default().data(chunk.to_string()))).await;
+                            let _ = tx.send(Ok(Event::default().data(stamp(chunk, &id, created).to_string()))).await;
                         }
                     }
                     done_info = (completion_tokens, cached_prefix_tokens, finish_reason);
                     break;
                 }
-                CohortEvent::Error(_) => break,
+                CohortEvent::Error(e) => {
+                    // A failed generation must not end like a finished one.
+                    let _ = tx.send(Ok(Event::default().data(serde_json::json!({"error": e}).to_string()))).await;
+                    return;
+                }
             }
         }
         let (comp_len, cached, finish_reason) = done_info;
@@ -1647,7 +1684,8 @@ async fn q4_handle_openai_chat(
             finish_reason
         };
         let done_chunk = serde_json::json!({
-            "id": "chatcmpl-barekrnl-qwen4",
+            "id": id,
+            "created": created,
             "object": "chat.completion.chunk",
             "model": model_name,
             "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish_reason}],

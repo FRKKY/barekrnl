@@ -1,0 +1,205 @@
+{
+ "tools_no_system": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "price of 069500?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_price",
+     "description": "종목 현재가 조회",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ticker": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "ticker"
+      ]
+     }
+    }
+   }
+  ],
+  "high": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice of 069500?<|im_end|>\n<|im_start|>assistant\n<think>",
+  "off": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice of 069500?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "low": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice of 069500?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "tools_with_system": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "price?"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_price",
+     "description": "종목 현재가 조회",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ticker": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "ticker"
+      ]
+     }
+    }
+   }
+  ],
+  "high": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think>",
+  "off": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "low": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "round_trip": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "price?"
+   },
+   {
+    "role": "assistant",
+    "content": " ok ",
+    "reasoning_content": " need tool ",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "get_price",
+       "arguments": "{\"ticker\": \"069500\", \"n\": 2, \"opt\": {\"a\": [1, true]}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "{\"price\": 100}"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_price",
+     "description": "종목 현재가 조회",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ticker": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "ticker"
+      ]
+     }
+    }
+   }
+  ],
+  "high": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think>need tool</think>ok<tool_call>\n<function=get_price>\n<parameter=ticker>\n069500\n</parameter>\n<parameter=n>\n2\n</parameter>\n<parameter=opt>\n{\"a\": [1, true]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"price\": 100}\n<|im_end|>\n<|im_start|>assistant\n<think>",
+  "off": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think>need tool</think>ok<tool_call>\n<function=get_price>\n<parameter=ticker>\n069500\n</parameter>\n<parameter=n>\n2\n</parameter>\n<parameter=opt>\n{\"a\": [1, true]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"price\": 100}\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "low": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\nprice?<|im_end|>\n<|im_start|>assistant\n<think>need tool</think>ok<tool_call>\n<function=get_price>\n<parameter=ticker>\n069500\n</parameter>\n<parameter=n>\n2\n</parameter>\n<parameter=opt>\n{\"a\": [1, true]}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\n{\"price\": 100}\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "no_tools_dev": {
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "hi"
+   },
+   {
+    "role": "assistant",
+    "content": "hello"
+   },
+   {
+    "role": "user",
+    "content": "again"
+   }
+  ],
+  "tools": null,
+  "high": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think>",
+  "off": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "low": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think></think>hello<|im_end|>\n<|im_start|>user\nagain<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ "dict_args": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_price",
+      "arguments": {
+       "ticker": "0019K0",
+       "flag": false,
+       "x": null,
+       "f": 1.5
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "ok"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_price",
+     "description": "종목 현재가 조회",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "ticker": {
+        "type": "string"
+       },
+       "n": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "ticker"
+      ]
+     }
+    }
+   }
+  ],
+  "high": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_price>\n<parameter=ticker>\n0019K0\n</parameter>\n<parameter=flag>\nfalse\n</parameter>\n<parameter=x>\nnull\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think>",
+  "off": "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_price>\n<parameter=ticker>\n0019K0\n</parameter>\n<parameter=flag>\nfalse\n</parameter>\n<parameter=x>\nnull\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+  "low": "<|im_start|>system\nReasoning effort is set to low.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_price\", \"description\": \"종목 현재가 조회\", \"parameters\": {\"type\": \"object\", \"properties\": {\"ticker\": {\"type\": \"string\"}, \"n\": {\"type\": \"integer\"}}, \"required\": [\"ticker\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>user\ngo<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>\n<function=get_price>\n<parameter=ticker>\n0019K0\n</parameter>\n<parameter=flag>\nfalse\n</parameter>\n<parameter=x>\nnull\n</parameter>\n<parameter=f>\n1.5\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nok\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+}
