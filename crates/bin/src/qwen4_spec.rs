@@ -2280,6 +2280,39 @@ fn run_hc_read_m_from(
 }
 
 #[allow(clippy::too_many_arguments)]
+const STAGE_NAMES: [&str; 13] = [
+    "between_steps_embed", "hc_attn", "gdn_in", "gdn_core", "gdn_out", "qsa", "moe_hc_route", "moe_shared",
+    "moe_gate_up", "moe_down", "moe_inject", "layer_tail", "final_hc_lm_head",
+];
+static STAGE_NS: [std::sync::atomic::AtomicU64; 13] = [const { std::sync::atomic::AtomicU64::new(0) }; 13];
+static STAGE_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+static STAGE_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostic: with `BAREKRNL_COHORT_STAGE_PROF` set, drain `stream` and charge the wall time since
+/// the previous mark to `stage`. Needs `BAREKRNL_NO_COHORT_GRAPH`; prints a per-step average every 128 steps.
+pub(crate) fn stage_mark(session: &Qwen4Session, stream: HipStream, stage: usize, m_toks: usize) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("BAREKRNL_COHORT_STAGE_PROF").is_some()) {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe { (session.rt.api.hip_stream_synchronize)(stream) };
+    let now = Instant::now();
+    let mut last = STAGE_LAST.lock().unwrap();
+    if let Some(t) = *last {
+        STAGE_NS[stage].fetch_add((now - t).as_nanos() as u64, Relaxed);
+    }
+    *last = Some(now);
+    if stage == 12 && STAGE_STEPS.fetch_add(1, Relaxed) % 128 == 127 {
+        let line: Vec<String> = STAGE_NAMES
+            .iter()
+            .zip(&STAGE_NS)
+            .map(|(n, v)| format!("{n}={:.2}", v.swap(0, Relaxed) as f64 / 128.0e6))
+            .collect();
+        eprintln!("COHORT_STAGE_MS m={m_toks} {}", line.join(" "));
+    }
+}
+
 /// Raw GGUF dense linear over M rows: f32 `x_m [M][in]` -> f32 `y_m [M][out]`, no Hadamard rotation.
 pub(crate) fn launch_gguf_gemm_m(
     rt: &HipRuntime,
@@ -2289,10 +2322,10 @@ pub(crate) fn launch_gguf_gemm_m(
     m_toks: usize,
     stream: HipStream,
 ) -> Result<(), String> {
-    let (kname, row_stride) = match w.ggml {
-        8 => ("tile_gemm_m8_q8_0_f32", w.in_dim.div_ceil(32) * 34),
-        14 => ("tile_gemm_m8_q6_k_f32", w.in_dim.div_ceil(256) * 210),
-        30 => ("tile_gemm_m8_bf16_f32", w.in_dim * 2),
+    let (fmt, row_stride) = match w.ggml {
+        8 => ("q8_0", w.in_dim.div_ceil(32) * 34),
+        14 => ("q6_k", w.in_dim.div_ceil(256) * 210),
+        30 => ("bf16", w.in_dim * 2),
         other => return Err(format!("GGUF batched linear: unsupported ggml type {other}")),
     };
     let mut wp = w.trellis.ptr;
@@ -2314,7 +2347,9 @@ pub(crate) fn launch_gguf_gemm_m(
             &mut rsb as *mut _ as *mut c_void,
             &mut mi as *mut _ as *mut c_void,
         ];
-        rt.launch_kernel(kname, ((w.out_dim as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, stream, &mut args)?;
+        // Smallest compiled batch width that holds the chunk.
+        let kname = format!("tile_gemm_m{}_{fmt}_f32", chunk.next_power_of_two());
+        rt.launch_kernel(&kname, ((w.out_dim as u32).div_ceil(8), 1, 1), (256, 1, 1), 0, stream, &mut args)?;
         off += chunk;
     }
     Ok(())
@@ -2389,6 +2424,7 @@ fn run_moe_gguf_m(
     launch_gguf_gemm_m(rt, &moe.shared_up_proj, sp.x_m.ptr, sh_up, m_toks, stream)?;
     rt.launch_swiglu_f32(sh_gate, sh_up, sh_gate, (m_toks * si) as i32, stream)?;
     launch_gguf_gemm_m(rt, &moe.shared_down_proj, sh_gate, sh_down, m_toks, stream)?;
+    stage_mark(session, stream, 7, m_toks);
 
     let (eg, eu, ed) = (&moe.experts_gate, &moe.experts_up, &moe.experts_down);
     let sfx = match (eg.ggml, eu.ggml, ed.ggml) {
@@ -2436,6 +2472,7 @@ fn run_moe_gguf_m(
         stream,
         &mut gu_args,
     )?;
+    stage_mark(session, stream, 8, m_toks);
     let mut dn_args = [
         &mut wd as *mut _ as *mut c_void,
         &mut eid as *mut _ as *mut c_void,
@@ -2458,7 +2495,10 @@ fn run_moe_gguf_m(
         stream,
         &mut dn_args,
     )?;
-    launch_gguf_hc_inject_m(session, sp, out, m_toks, stream)
+    stage_mark(session, stream, 9, m_toks);
+    launch_gguf_hc_inject_m(session, sp, out, m_toks, stream)?;
+    stage_mark(session, stream, 10, m_toks);
+    Ok(())
 }
 
 pub(crate) fn run_qsa_proj_m(
@@ -3177,6 +3217,7 @@ pub(crate) fn run_moe_layer_m(
     }
 
     if gguf {
+        stage_mark(session, stream, 6, m_toks);
         return run_moe_gguf_m(session, sp, moe, m_toks, stream);
     }
 

@@ -258,7 +258,9 @@ void NAME( \
     int row_stride_bytes, \
     int M \
 ) { \
-    tile_gemm_m_core<FMT, MAXM>(w_bytes, x_m, y_m, out_dim, in_dim, row_stride_bytes, M); \
+    /* A full batch folds M to a constant, which removes the per-element row guard. */ \
+    if (M == MAXM) tile_gemm_m_core<FMT, MAXM>(w_bytes, x_m, y_m, out_dim, in_dim, row_stride_bytes, MAXM); \
+    else tile_gemm_m_core<FMT, MAXM>(w_bytes, x_m, y_m, out_dim, in_dim, row_stride_bytes, M); \
 }
 
 DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_q8_0_f32, TileWeightFmt::Q8_0, 8)
@@ -268,6 +270,15 @@ DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_f16_f32, TileWeightFmt::F16, 8)
 DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_bf16_f32, TileWeightFmt::BF16, 8)
 DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_fp8_fn_f32, TileWeightFmt::FP8E4M3FN, 8)
 DEFINE_TILE_GEMM_KERNEL(tile_gemm_m8_fp8_fnuz_f32, TileWeightFmt::FP8E4M3FNUZ, 8)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m1_q8_0_f32, TileWeightFmt::Q8_0, 1)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m1_q6_k_f32, TileWeightFmt::Q6_K, 1)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m1_bf16_f32, TileWeightFmt::BF16, 1)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m2_q8_0_f32, TileWeightFmt::Q8_0, 2)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m2_q6_k_f32, TileWeightFmt::Q6_K, 2)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m2_bf16_f32, TileWeightFmt::BF16, 2)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m4_q8_0_f32, TileWeightFmt::Q8_0, 4)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m4_q6_k_f32, TileWeightFmt::Q6_K, 4)
+DEFINE_TILE_GEMM_KERNEL(tile_gemm_m4_bf16_f32, TileWeightFmt::BF16, 4)
 
 template <TileWeightFmt Fmt>
 __device__ __forceinline__ void tile_moe_grouped_core(
