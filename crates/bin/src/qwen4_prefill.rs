@@ -11364,6 +11364,65 @@ impl Qwen4Session {
         Ok(synced)
     }
 
+    /// Cohort batch prefill vs single-request prefill: per-slot last-token logits must agree
+    /// (`KLD < 5e-3`, same top-1). Slot 0 uses the session state, the rest pooled slots, as in serve.
+    pub fn verify_cohort_batch_prefill_parity(&mut self, label: &str, prompts: &[Vec<u32>]) -> Result<f32, String> {
+        let n = prompts.len();
+        let vocab = self.model.cfg.vocab_size;
+        let mut refs: Vec<(u32, Vec<f32>)> = Vec::with_capacity(n);
+        for p in prompts {
+            self.reset_state()?;
+            let (top, _, _) = self.prefill_chunked(p, None)?;
+            let mut raw = vec![0u8; vocab * 4];
+            self.logits_buf.download(&mut raw)?;
+            refs.push((top, raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()));
+        }
+        let mut pool = (1..n)
+            .map(|_| crate::qwen4_cohort::SessionSlot::alloc(self))
+            .collect::<Result<Vec<_>, _>>()?;
+        let prompt_refs: Vec<&[u32]> = prompts.iter().map(|v| v.as_slice()).collect();
+        let has_mtp = self.model.mtp.is_some();
+        let mut worst = 0.0f32;
+        let mut failed = false;
+        for want_mtp in [false, true] {
+            if want_mtp && !has_mtp {
+                continue;
+            }
+            self.reset_state()?;
+            for sl in pool.iter_mut() {
+                sl.reset(self.rt.stream)?;
+            }
+            let mut slots: Vec<Option<&mut crate::qwen4_cohort::SessionSlot>> =
+                std::iter::once(None).chain(pool.iter_mut().map(Some)).collect();
+            let (tops, logits) = self.run_prefill_cohort_batch(
+                &mut slots,
+                &prompt_refs,
+                &vec![want_mtp; n],
+                &vec![false; n],
+                &vec![false; n],
+            )?;
+            for (si, (ref_top, ref_logits)) in refs.iter().enumerate() {
+                let got = logits[si].as_ref().ok_or("cohort batch prefill returned no logits")?;
+                let kld = kl_divergence(ref_logits, got);
+                let max_abs = ref_logits.iter().zip(got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let ok = kld < 5e-3 && tops[si] == *ref_top;
+                println!(
+                    "COHORT_PREFILL_PARITY {label} n={n} mtp={want_mtp} slot={si} len={}: KLD={kld:.6e} max_abs={max_abs:.6e} batch_top={} single_top={ref_top} {}",
+                    prompts[si].len(),
+                    tops[si],
+                    if ok { "OK" } else { "FAIL" }
+                );
+                worst = worst.max(kld);
+                failed |= !ok;
+            }
+        }
+        self.reset_state()?;
+        if failed {
+            return Err(format!("cohort batch prefill parity failed ({label}, n={n}): worst kld={worst:.6e}"));
+        }
+        Ok(worst)
+    }
+
     /// Compare chunked prefill final logits vs token-by-token serial decode (`KLD < 1e-5`).
     pub fn verify_prefill_vs_serial_parity(&mut self, tokens: &[u32]) -> Result<f32, String> {
         let trace = std::env::var_os("BAREKRNL_PREFILL_TRACE").is_some();
