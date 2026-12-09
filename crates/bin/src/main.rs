@@ -876,6 +876,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     eprintln!("barekrnl draining active requests...");
                 })
                 .await?;
+            // Dropping the app released the scheduler's sender, so the GPU worker thread is now
+            // tearing down its HIP session. Returning from main would run the HIP runtime's exit
+            // handlers underneath it (observed: SIGSEGV in `qwen4-cohort-gpu` on every SIGTERM).
+            // ponytail: skip teardown and let the kernel reclaim; join the worker instead once
+            // shutdown has state to persist.
+            use std::io::Write;
+            let _ = std::io::stderr().flush();
+            let _ = std::io::stdout().flush();
+            // Safety: `_exit` is async-signal-safe and takes no pointers.
+            unsafe { libc::_exit(0) };
         }
     }
     Ok(())
