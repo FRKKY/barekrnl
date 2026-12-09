@@ -1079,7 +1079,7 @@ fn launch_hadamard_prefill(
 
 #[inline]
 fn use_dense_192(rt: &HipRuntime, w: &GpuExl3Weight, b_toks: usize) -> bool {
-    b_toks > 64
+    pf_wide(b_toks)
         && w.out_dim >= 2560
         && w.in_dim >= 2560
         && (!rt.api.has_hipblaslt() || std::env::var_os("BAREKRNL_DENSE_192").is_some())
@@ -1214,7 +1214,7 @@ fn uses_hipblaslt_epilogue(
     b_toks: usize,
 ) -> bool {
     !use_dense_192(rt, w, b_toks)
-        && b_toks >= hipblaslt_dense_min_b()
+        && (pf_wide(b_toks) || b_toks >= hipblaslt_dense_min_b())
         && rt.api.has_hipblaslt()
         && w_f16_tmp.is_some_and(|(_, bytes)| w.in_dim * w.out_dim * 2 <= bytes)
         && y_raw_f16_tmp.is_some_and(|(_, bytes)| b_toks * w.out_dim * 2 <= bytes)
@@ -1304,7 +1304,7 @@ fn launch_exl3_wmma_dense(
             &mut d192_args,
         );
     }
-    if b_toks >= hipblaslt_dense_min_b()
+    if (pf_wide(b_toks) || b_toks >= hipblaslt_dense_min_b())
         && let Some((tmp_ptr, tmp_bytes)) = w_f16_tmp
         && w.in_dim * w.out_dim * 2 <= tmp_bytes
     {
@@ -2079,7 +2079,7 @@ fn run_hc_read_prefill_from(
         &mut li as *mut _ as *mut c_void,
         &mut si as *mut _ as *mut c_void,
     ];
-    let use_hc_d256 = b_toks > 64
+    let use_hc_d256 = pf_wide(b_toks)
         && use_lt_down
         && s <= 4
         && l <= 320
@@ -2095,7 +2095,7 @@ fn run_hc_read_prefill_from(
         && std::env::var_os("BAREKRNL_HC_D64_V1").is_none();
     let use_hc_d64_v2 = !use_hc_d256
         && !use_hc_d64_v3
-        && b_toks > 64
+        && pf_wide(b_toks)
         && use_lt_down
         && s <= 4
         && std::env::var_os("BAREKRNL_HC_D64_V1").is_none();
@@ -2149,7 +2149,7 @@ fn run_hc_read_prefill_from(
             &mut bi as *mut _ as *mut c_void,
             &mut h_hi_opt as *mut _ as *mut c_void,
         ];
-        if b_toks > 64 && use_lt_down && s == 4 && std::env::var_os("BAREKRNL_HC_MIX_HI").is_some() && std::env::var_os("BAREKRNL_HC_D256").is_none() {
+        if pf_wide(b_toks) && use_lt_down && s == 4 && std::env::var_os("BAREKRNL_HC_MIX_HI").is_some() && std::env::var_os("BAREKRNL_HC_D256").is_none() {
             return session.rt.launch_kernel(
                 "hc_up_mix_hi_rt2_k",
                 ((d / 16) as u32, b_toks.div_ceil(256) as u32, 1),
@@ -2252,7 +2252,7 @@ fn run_moe_prefill(
     let moe = &layer.moe;
 
     let mut t_moe_anchor = Instant::now();
-    let x_out_opt = if b_toks > 64 && session.rt.api.has_hipblaslt() { 0u64 } else { pf.x_chunk.ptr };
+    let x_out_opt = if pf_wide(b_toks) && session.rt.api.has_hipblaslt() { 0u64 } else { pf.x_chunk.ptr };
     run_hc_read_prefill(session, pf, &layer.moe_hc, x_out_opt, b_toks, hc_prepacked, stream)?;
     pf_stage_sync_mark(&session.rt, &PF_PROF_HC_MOE_NS, &mut t_moe_anchor)?;
     trace_sync(&session.rt, trace, format!("L{layer_idx} moe_hc"))?;
@@ -2414,7 +2414,7 @@ fn run_moe_prefill(
         .and_then(|v| v.parse().ok())
         .unwrap_or(64);
     if (pf_sg_min_b..=pf_sg_max_b).contains(&b_toks)
-        && b_toks <= 64
+        && !pf_wide(b_toks)
         && cfg.num_experts <= 512
         && top_k <= 8
         && !h_f16_active
@@ -2524,7 +2524,7 @@ fn run_moe_prefill(
         return trace_sync(&session.rt, trace, format!("L{layer_idx} moe_sg_inj"));
     }
     let moe_gguf = moe.experts_gate.ggml != 0;
-    if moe_gguf && (b_toks <= 64 || !session.rt.api.has_hipblaslt()) {
+    if moe_gguf && (!pf_wide(b_toks) || !session.rt.api.has_hipblaslt()) {
         return Err("GGUF batched MoE prefill needs hipBLASLt and more than 64 tokens".into());
     }
     let use_moe_lt = session.rt.api.has_hipblaslt()
@@ -2553,7 +2553,7 @@ fn run_moe_prefill(
         && moe.experts_down.cb_id == 0
         && std::env::var_os("BAREKRNL_NO_MOE_192_GEN").is_none();
     let use_packed_moe = b_toks >= FAST_PREFILL_MIN_B
-        && (use_moe_k4_raw || use_moe_k5_td_ok || use_moe_gen_k_ok || b_toks >= HIPBLASLT_DENSE_MIN_B);
+        && (use_moe_k4_raw || use_moe_k5_td_ok || use_moe_gen_k_ok || pf_wide(b_toks) || b_toks >= HIPBLASLT_DENSE_MIN_B);
     let use_hipblaslt_shared = use_packed_moe && session.rt.api.has_hipblaslt();
     let include_shared = if use_hipblaslt_shared { 0i32 } else { 1i32 };
     let use_moe_192_gen = b_toks >= FAST_PREFILL_MIN_B && use_moe_gen_k_ok;
@@ -2608,7 +2608,7 @@ fn run_moe_prefill(
         && std::env::var_os("BAREKRNL_MOE_TD_IU4").is_some()
         && d.is_multiple_of(128)
         && inter.is_multiple_of(128);
-    let use_y_moe_i8 = b_toks > 64
+    let use_y_moe_i8 = pf_wide(b_toks)
         && use_moe_192_td_iu4
         && h_f16_active
         && std::env::var_os("BAREKRNL_YMOE_F16").is_none();
@@ -5908,6 +5908,9 @@ impl Qwen4Session {
         if self.model.is_gguf() && mm.is_some() {
             return Err("multimodal prefill is not supported on GGUF weights".into());
         }
+        if self.model.is_gguf() {
+            PF_WIDE_MIN.store(gguf_serial_prefill_max(), std::sync::atomic::Ordering::Relaxed);
+        }
         if self.model.is_gguf()
             && (tokens.len() <= gguf_serial_prefill_max()
                 || !self.rt.api.has_hipblaslt()
@@ -6255,12 +6258,12 @@ impl Qwen4Session {
             None
         };
         let mut hc_prepacked = false;
-        let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() {
+        let x_chunk_opt = if pf_wide(b_toks) && self.rt.api.has_hipblaslt() {
             0u64
         } else {
             pf.x_chunk.ptr
         };
-        let prepack_next = b_toks > 64
+        let prepack_next = pf_wide(b_toks)
             && self.rt.api.has_hipblaslt()
             && !self.active_addons.has_trunk_mods();
         let prepack_opt = if prepack_next { Some((pf.hc_up_logits_f16.ptr, pf.hc_ss.ptr)) } else { None };
@@ -6612,7 +6615,7 @@ impl Qwen4Session {
                     let allow_small_iu4 = small_iu4_enabled();
                     let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                     let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
-                    let use_wht_gdn = b_toks > 64
+                    let use_wht_gdn = pf_wide(b_toks)
                         && self.rt.api.has_hipblaslt()
                         && in_proj_qkv.in_dim.is_multiple_of(128)
                         && in_proj_qkv.out_dim.is_multiple_of(128)
@@ -6620,7 +6623,7 @@ impl Qwen4Session {
                         && in_proj_z.out_dim.is_multiple_of(128);
                     let mut aux_ab_launched = false;
                     let use_iu4_gdn_proj = use_wht_gdn
-                        && b_toks > 64
+                        && pf_wide(b_toks)
                         && prefill_iu4_layer_enabled(l, self.model.layers.len());
                     if use_iu4_gdn_proj
                         && b_toks > 16
@@ -6774,8 +6777,8 @@ impl Qwen4Session {
                             )?;
                         }
                         let qkv_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_qkv, w_tmp, y_tmp, b_toks);
-                        let z_f16 = b_toks > 64 && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
-                        let fz = b_toks > 64 && z_f16 && !self.has_layer_target(l, LoraTarget::GdnZ);
+                        let z_f16 = pf_wide(b_toks) && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
+                        let fz = pf_wide(b_toks) && z_f16 && !self.has_layer_target(l, LoraTarget::GdnZ);
                         launch_exl3_wmma_dense(&self.rt, in_proj_qkv, pf.xh_a.ptr, pf.qkv_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qkv_f16, stream)?;
                         if fz {
                             let (mut zp_tr, mut wf16, mut z_id, mut z_od, mut zk2, mut zcb, mut zmod, mut zsk) = (
@@ -6926,12 +6929,12 @@ impl Qwen4Session {
                     let wy_wu_bytes = (vh * n_ch * 64 * 128 * 4).next_multiple_of(256);
                     let wy_m_bytes = (vh * n_ch * 64 * 64 * 4).next_multiple_of(256);
                     let wy_gl_bytes = vh * n_ch * 4;
-                    let can_wy = b_toks > 64
+                    let can_wy = pf_wide(b_toks)
                         && std::env::var_os("BAREKRNL_GDN_WY").is_some()
                         && pf.moe_xh_g.bytes >= 2 * wy_wu_bytes
                         && pf.moe_xh_u.bytes >= 2 * wy_wu_bytes
                         && pf.y_moe.bytes >= wy_m_bytes + wy_gl_bytes;
-                    let allow_gdn_f16io = (b_toks > 64 || (allow_small_iu4 && b_toks >= 32))
+                    let allow_gdn_f16io = (pf_wide(b_toks) || (allow_small_iu4 && b_toks >= 32))
                         && !ref_gdn
                         && !can_wy
                         && self.rt.api.has_hipblaslt()
@@ -6939,7 +6942,7 @@ impl Qwen4Session {
                         && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
                     let use_scan_vt = !ref_gdn
                         && !can_wy
-                        && (b_toks > 64 || allow_gdn_f16io)
+                        && (pf_wide(b_toks) || allow_gdn_f16io)
                         && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
                     let gdn_mode = self.adaptive.gdn_mode();
                     let use_gdn_f32_state = gdn_mode == GdnStateMode::F32;
@@ -6957,7 +6960,7 @@ impl Qwen4Session {
                         && pf.moe_xh_u.bytes >= 2 * wy_f16_wu_bytes
                         && pf.y_moe.bytes >= wy_f16_m_bytes + wy_gl_bytes
                         && mid_ckpt_offset.is_none_or(|ck| ck.is_multiple_of(64));
-                    let absorb_out_wht = (b_toks > 64 || use_gdn_f16io)
+                    let absorb_out_wht = (pf_wide(b_toks) || use_gdn_f16io)
                         && self.rt.api.has_hipblaslt()
                         && out_proj.in_dim.is_multiple_of(128)
                         && out_proj.out_dim.is_multiple_of(128)
@@ -7331,7 +7334,7 @@ impl Qwen4Session {
                                 self.rt.launch_kernel(scan_k, (scan_gx, 1, 1), (scan_bx, 1, 1), 0, stream, &mut sa)?;
                             }
                         }
-                        let use_gdn_iu4_direct = b_toks > 64
+                        let use_gdn_iu4_direct = pf_wide(b_toks)
                             && !can_wy
                             && absorb_out_wht
                             && !fuse_z_wht
@@ -7341,7 +7344,7 @@ impl Qwen4Session {
                             && !prefill_iu4_true_g128()
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                             && std::env::var_os("BAREKRNL_GDN_NORM_IU4").is_some();
-                        let gdn_norm_wht_f16 = (b_toks > 64 || use_gdn_f16io) && !need_gdn_out_lora;
+                        let gdn_norm_wht_f16 = (pf_wide(b_toks) || use_gdn_f16io) && !need_gdn_out_lora;
                         if use_gdn_iu4_direct {
                             let (xq_out, sx_out, _) = iu4_x_slot_ptrs(pf.moe_gate_tmp.ptr, v_dim, b_toks);
                             let (mut suhp, mut xqo, mut sxo, mut z_f16_i, mut out_hb_i) = (
@@ -7439,7 +7442,7 @@ impl Qwen4Session {
                             t_stage = *t0;
                         }
                     }
-                    if ref_gdn || (!use_gdn_f16io && b_toks <= 64) || need_gdn_out_lora {
+                    if ref_gdn || (!use_gdn_f16io && !pf_wide(b_toks)) || need_gdn_out_lora {
                         launch_hadamard_prefill(
                             &self.rt,
                             pf.attn_out.ptr,
@@ -7458,7 +7461,7 @@ impl Qwen4Session {
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (out_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
-                        if (b_toks > 64 || (l >= 4 && l + 2 < self.model.layers.len()))
+                        if (pf_wide(b_toks) || (l >= 4 && l + 2 < self.model.layers.len()))
                             && prefill_iu4_layer_enabled(l, self.model.layers.len())
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                         {
@@ -7699,17 +7702,17 @@ impl Qwen4Session {
 
                     let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                     let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
-                    let use_t8_qreg_fa2 = b_toks >= 64
+                    let use_t8_qreg_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                         && q_hd == 256
                         && self.rt.api.has_hipblaslt()
                         && std::env::var_os("BAREKRNL_FA2_T8").is_some()
                         && std::env::var_os("BAREKRNL_FA2_T4").is_none();
-                    let use_t16_fa2 = b_toks >= 64
+                    let use_t16_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                         && q_hd == 256
                         && self.rt.api.has_hipblaslt()
                         && !use_t8_qreg_fa2
                         && std::env::var_os("BAREKRNL_FA2_T4").is_none();
-                    let use_qlds_fa2 = b_toks >= 64
+                    let use_qlds_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                         && q_hd == 256
                         && self.rt.api.has_hipblaslt()
                         && !use_t8_qreg_fa2
@@ -7720,7 +7723,7 @@ impl Qwen4Session {
                         && o_proj.out_dim.is_multiple_of(128)
                         && !self.has_attn_out_mod(l);
                     let allow_small_iu4 = small_iu4_enabled();
-                    let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && b_toks >= 32))
+                    let use_wht_qsa = (pf_wide(b_toks) || (allow_small_iu4 && b_toks >= 32))
                         && self.rt.api.has_hipblaslt()
                         && q_proj.in_dim.is_multiple_of(128)
                         && q_proj.out_dim.is_multiple_of(128)
@@ -7731,7 +7734,7 @@ impl Qwen4Session {
                         && indexer_qk_proj.in_dim.is_multiple_of(128)
                         && indexer_qk_proj.out_dim.is_multiple_of(128);
                     let qsa_q_is_f16 =
-                        if use_wht_qsa && (b_toks > 64 || (allow_small_iu4 && b_toks >= 32)) && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
+                        if use_wht_qsa && (pf_wide(b_toks) || (allow_small_iu4 && b_toks >= 32)) && prefill_iu4_layer_enabled(l, self.model.layers.len()) {
                         if std::env::var_os("BAREKRNL_IU4_ALL_QSA").is_none() {
                             let max_kv_w_bytes = k_proj
                                 .out_dim
@@ -8008,9 +8011,9 @@ impl Qwen4Session {
                             | (if use_wht_qsa { 2i32 } else { 0i32 })
                             | (if use_fast_fa2 { 4i32 } else { 0i32 })
                             | (if self.qsa_kv_f16 { 8i32 } else { 0i32 }),
-                        if b_toks > 64 { pf.moe_xh_g.ptr } else { 0u64 },
-                        if !self.qsa_kv_f16 && pos0 == 0 && b_toks > 64 { pf.k_cache_f16.ptr } else { 0u64 },
-                        if !self.qsa_kv_f16 && pos0 == 0 && b_toks > 64 { pf.v_cache_f16.ptr } else { 0u64 },
+                        if pf_wide(b_toks) { pf.moe_xh_g.ptr } else { 0u64 },
+                        if !self.qsa_kv_f16 && pos0 == 0 && pf_wide(b_toks) { pf.k_cache_f16.ptr } else { 0u64 },
+                        if !self.qsa_kv_f16 && pos0 == 0 && pf_wide(b_toks) { pf.v_cache_f16.ptr } else { 0u64 },
                     );
                     let mut p_args = [
                         &mut qpp as *mut _ as *mut c_void, &mut krp as *mut _ as *mut c_void,
@@ -8030,7 +8033,7 @@ impl Qwen4Session {
                     ];
                     let (mut k16p, mut v16p) = if self.qsa_kv_f16 {
                         (qst.k_cache.ptr, qst.v_cache.ptr)
-                    } else if pos0 == 0 && b_toks > 64 {
+                    } else if pos0 == 0 && pf_wide(b_toks) {
                         (pf.k_cache_f16.ptr, pf.v_cache_f16.ptr)
                     } else {
                         (0u64, 0u64)
@@ -8164,7 +8167,7 @@ impl Qwen4Session {
                         let mut qop_last = pf.q_split.ptr + (last * q_out_dim * 4) as u64;
                         if use_fast_fa2 {
                             let mut gop_last = pf.q_gate.ptr + (last * q_out_dim * 2) as u64;
-                            let mut q16p_last = if b_toks > 64 {
+                            let mut q16p_last = if pf_wide(b_toks) {
                                 pf.moe_xh_g.ptr + (last * q_out_dim * 2) as u64
                             } else {
                                 0u64
@@ -8491,7 +8494,7 @@ impl Qwen4Session {
                                 &mut k16p as *mut _ as *mut c_void,
                                 &mut v16p as *mut _ as *mut c_void,
                             ];
-                            if b_toks > 64 {
+                            if pf_wide(b_toks) {
                                 self.rt.launch_kernel(
                                     "fa2_wmma_qsa_gqa12_t8_f32",
                                     (fa2_gx, b_toks.div_ceil(8) as u32, 1),
@@ -8528,7 +8531,7 @@ impl Qwen4Session {
                             && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                             && pf.y_raw_f16.bytes >= b_toks * s * (o_proj.out_dim / 128) * 4;
                         let mut hc_done_in_gemm = false;
-                        if (b_toks > 64 || (l >= 4 && l + 2 < self.model.layers.len()))
+                        if (pf_wide(b_toks) || (l >= 4 && l + 2 < self.model.layers.len()))
                             && prefill_iu4_layer_enabled(l, self.model.layers.len())
                             && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                         {
@@ -9315,12 +9318,12 @@ impl Qwen4Session {
                     .map(|m| (m.tap_mode, &m.cfg.target_layer_ids, aux_ptr))
             });
             let mut hc_prepacked = false;
-            let x_chunk_opt = if b_toks > 64 && self.rt.api.has_hipblaslt() {
+            let x_chunk_opt = if pf_wide(b_toks) && self.rt.api.has_hipblaslt() {
                 0u64
             } else {
                 pf.x_chunk.ptr
             };
-            let prepack_next = b_toks > 64 && self.rt.api.has_hipblaslt();
+            let prepack_next = pf_wide(b_toks) && self.rt.api.has_hipblaslt();
             let prepack_opt = if prepack_next {
                 Some((pf.hc_up_logits_f16.ptr, pf.hc_ss.ptr))
             } else {
@@ -9541,7 +9544,7 @@ impl Qwen4Session {
                         let allow_small_iu4 = small_iu4_enabled();
                         let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                         let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
-                        let use_wht_gdn = b_toks > 64
+                        let use_wht_gdn = pf_wide(b_toks)
                             && self.rt.api.has_hipblaslt()
                             && in_proj_qkv.in_dim.is_multiple_of(128)
                             && in_proj_qkv.out_dim.is_multiple_of(128)
@@ -9549,7 +9552,7 @@ impl Qwen4Session {
                             && in_proj_z.out_dim.is_multiple_of(128);
                         let mut aux_ab_launched = false;
                         let use_iu4_gdn_proj = use_wht_gdn
-                            && b_toks > 64
+                            && pf_wide(b_toks)
                             && prefill_iu4_layer_enabled(l, n_layers);
                         if use_iu4_gdn_proj
                             && !self.rt.aux_stream.is_null()
@@ -9615,8 +9618,8 @@ impl Qwen4Session {
                                 launch_hadamard_prefill(&self.rt, pf.x_chunk.ptr, 0, in_proj_z.suh.as_ref().map_or(0, |b| b.ptr), pf.xh_b.ptr, d, b_toks, stream)?;
                             }
                             let qkv_f16 = uses_hipblaslt_epilogue(&self.rt, in_proj_qkv, w_tmp, y_tmp, b_toks);
-                            let z_f16 = b_toks > 64 && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
-                            let fz = b_toks > 64 && z_f16;
+                            let z_f16 = pf_wide(b_toks) && uses_hipblaslt_epilogue(&self.rt, in_proj_z, w_tmp, y_tmp, b_toks);
+                            let fz = pf_wide(b_toks) && z_f16;
                             launch_exl3_wmma_dense(&self.rt, in_proj_qkv, pf.xh_a.ptr, pf.qkv_raw.ptr, 0, 0, None, w_tmp, y_tmp, b_toks, 0, qkv_f16, stream)?;
                             if fz {
                                 let (mut zp_tr, mut wf16, mut z_id, mut z_od, mut zk2, mut zcb, mut zmod, mut zsk) = (
@@ -9656,20 +9659,20 @@ impl Qwen4Session {
                             launch_f16_wmma_dense(&self.rt, in_proj_ab_f16.ptr, pf.x_chunk.ptr, pf.ab_chunk.ptr, b_toks, 2 * vh, d, true, stream)?;
                         }
 
-                        let allow_gdn_f16io = (b_toks > 64 || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
+                        let allow_gdn_f16io = (pf_wide(b_toks) || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
                             && self.rt.api.has_hipblaslt()
                             && std::env::var_os("BAREKRNL_NO_GDN_F16IO").is_none()
                             && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
-                        let use_scan_vt = (b_toks > 64 || allow_gdn_f16io)
+                        let use_scan_vt = (pf_wide(b_toks) || allow_gdn_f16io)
                             && pf.moe_xh_g.bytes >= vh * b_toks * 128 * 4;
                         let gdn_mode = self.adaptive.gdn_mode();
                         let use_gdn_f32_state = gdn_mode == GdnStateMode::F32;
                         let use_gdn_f16io = allow_gdn_f16io && use_scan_vt;
-                        let absorb_out_wht = (b_toks > 64 || use_gdn_f16io)
+                        let absorb_out_wht = (pf_wide(b_toks) || use_gdn_f16io)
                             && self.rt.api.has_hipblaslt()
                             && out_proj.in_dim.is_multiple_of(128)
                             && out_proj.out_dim.is_multiple_of(128);
-                        let gdn_norm_wht_f16 = absorb_out_wht && (b_toks > 64 || use_gdn_f16io);
+                        let gdn_norm_wht_f16 = absorb_out_wht && (pf_wide(b_toks) || use_gdn_f16io);
 
                         let raw_elem = if gdn_qkv_is_f16 { 2usize } else { 4usize };
                         let out_elem = if use_gdn_f16io { 2usize } else { 4usize };
@@ -9868,7 +9871,7 @@ impl Qwen4Session {
                                 && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                                 && pf.y_raw_f16.bytes >= b_toks * s * (out_proj.out_dim / 128) * 4;
                             let mut hc_done_in_gemm = false;
-                            if (b_toks > 64 || (l >= 4 && l + 2 < n_layers))
+                            if (pf_wide(b_toks) || (l >= 4 && l + 2 < n_layers))
                                 && prefill_iu4_layer_enabled(l, n_layers)
                                 && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                             {
@@ -9965,17 +9968,17 @@ impl Qwen4Session {
 
                         let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                         let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
-                        let use_t8_qreg_fa2 = b_toks >= 64
+                        let use_t8_qreg_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                             && q_hd == 256
                             && self.rt.api.has_hipblaslt()
                             && std::env::var_os("BAREKRNL_FA2_T8").is_some()
                             && std::env::var_os("BAREKRNL_FA2_T4").is_none();
-                        let use_t16_fa2 = b_toks >= 64
+                        let use_t16_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                             && q_hd == 256
                             && self.rt.api.has_hipblaslt()
                             && !use_t8_qreg_fa2
                             && std::env::var_os("BAREKRNL_FA2_T4").is_none();
-                        let use_qlds_fa2 = b_toks >= 64
+                        let use_qlds_fa2 = (b_toks >= 64 || pf_wide(b_toks))
                             && q_hd == 256
                             && self.rt.api.has_hipblaslt()
                             && !use_t8_qreg_fa2
@@ -9985,7 +9988,7 @@ impl Qwen4Session {
                             && o_proj.in_dim.is_multiple_of(128)
                             && o_proj.out_dim.is_multiple_of(128);
                         let allow_small_iu4 = small_iu4_enabled();
-                        let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
+                        let use_wht_qsa = (pf_wide(b_toks) || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
                             && self.rt.api.has_hipblaslt()
                             && q_proj.in_dim.is_multiple_of(128) && q_proj.out_dim.is_multiple_of(128)
                             && k_proj.in_dim.is_multiple_of(128) && k_proj.out_dim.is_multiple_of(128)
@@ -10122,9 +10125,9 @@ impl Qwen4Session {
                             let mut iqop = pf.idx_q.ptr + (off_i * idx_h * idx_hd * 4) as u64;
                             let (mut kcp, mut vcp, mut ikrp) = (qst.k_cache.ptr, qst.v_cache.ptr, qst.idx_k_raw.ptr);
                             let (mut q16p_prep, mut k16p_prep, mut v16p_prep) = (
-                                if b_toks > 64 { pf.moe_xh_g.ptr + (off_i * q_out_dim * 2) as u64 } else { 0u64 },
-                                if !self.qsa_kv_f16 && b_toks > 64 { pf.k_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
-                                if !self.qsa_kv_f16 && b_toks > 64 { pf.v_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
+                                if pf_wide(b_toks) { pf.moe_xh_g.ptr + (off_i * q_out_dim * 2) as u64 } else { 0u64 },
+                                if !self.qsa_kv_f16 && pf_wide(b_toks) { pf.k_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
+                                if !self.qsa_kv_f16 && pf_wide(b_toks) { pf.v_cache_f16.ptr + (off_i * kv_out_dim * 2) as u64 } else { 0u64 },
                             );
                             let mut p_args = [
                                 &mut qpp as *mut _ as *mut c_void, &mut krp as *mut _ as *mut c_void,
@@ -10168,7 +10171,7 @@ impl Qwen4Session {
                             };
                             let (mut k16p, mut v16p) = if self.qsa_kv_f16 {
                                 (qst.k_cache.ptr, qst.v_cache.ptr)
-                            } else if b_toks > 64 {
+                            } else if pf_wide(b_toks) {
                                 (k16p_prep, v16p_prep)
                             } else {
                                 (0u64, 0u64)
@@ -10252,7 +10255,7 @@ impl Qwen4Session {
                                 && std::env::var_os("BAREKRNL_NO_IU4_FUSED_HC").is_none()
                                 && pf.y_raw_f16.bytes >= b_toks * s * (o_proj.out_dim / 128) * 4;
                             let mut hc_done_in_gemm = false;
-                            if (b_toks > 64 || (l >= 4 && l + 2 < n_layers))
+                            if (pf_wide(b_toks) || (l >= 4 && l + 2 < n_layers))
                                 && prefill_iu4_layer_enabled(l, n_layers)
                                 && std::env::var_os("BAREKRNL_IU4_SKIP_ATTN_OUT").is_none()
                             {
@@ -10768,6 +10771,9 @@ impl Qwen4Session {
                 .unwrap_or(false);
         if self.model.is_gguf() && mm.is_some() {
             return Err("multimodal prefill is not supported on GGUF weights".into());
+        }
+        if self.model.is_gguf() {
+            PF_WIDE_MIN.store(gguf_serial_prefill_max(), std::sync::atomic::Ordering::Relaxed);
         }
         if has_shared_lora_small || (self.model.is_gguf() && rem <= gguf_serial_prefill_max()) {
             let mut next_tok = 0u32;
@@ -11725,6 +11731,16 @@ mod hybrid_radix_tests {
 fn gguf_serial_prefill_max() -> usize {
     static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        std::env::var("BAREKRNL_GGUF_SERIAL_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(64)
+        std::env::var("BAREKRNL_GGUF_SERIAL_PREFILL_MAX").ok().and_then(|s| s.parse().ok()).unwrap_or(64).max(32)
     })
+}
+
+/// Chunks longer than this use the wide prefill mode (plain f16 activations into hipBLASLt gemm).
+/// EXL3 keeps 64; a GGUF model lowers it to its serial threshold because the narrow-mode kernels
+/// read EXL3 trellis weights only.
+static PF_WIDE_MIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64);
+
+#[inline]
+fn pf_wide(b_toks: usize) -> bool {
+    b_toks > PF_WIDE_MIN.load(std::sync::atomic::Ordering::Relaxed)
 }
