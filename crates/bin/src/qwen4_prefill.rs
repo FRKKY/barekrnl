@@ -2239,7 +2239,10 @@ fn run_moe_prefill(
     pf_stage_sync_mark(&session.rt, &PF_PROF_HC_MOE_NS, &mut t_moe_anchor)?;
     trace_sync(&session.rt, trace, format!("L{layer_idx} moe_hc"))?;
 
-    let use_f16_router = b_toks >= FAST_PREFILL_MIN_B && session.rt.api.has_hipblaslt();
+    // Route on f32 logits by default, like serial decode: f16 logits flip near-tie top-k experts
+    // (prefill-vs-reference KL 4.7e-3 vs 3.6e-3 geo-mean over 18 lengths) for ~0.8% prefill speed.
+    let use_f16_router = b_toks >= FAST_PREFILL_MIN_B && session.rt.api.has_hipblaslt()
+        && std::env::var_os("BAREKRNL_PREFILL_ROUTER_F16").is_some();
     let router_n_pad = (cfg.num_experts + 1).next_multiple_of(16);
     if b_toks > 16 && session.rt.api.has_hipblaslt() {
         session.rt.hipblaslt_gemm_f16(
@@ -2354,7 +2357,7 @@ fn run_moe_prefill(
         )?;
     }
     trace_sync(&session.rt, trace, format!("L{layer_idx} moe_route"))?;
-    if layer_idx == 14 && std::env::var_os("BAREKRNL_PF_DIAG").is_some() {
+    if std::env::var_os("BAREKRNL_PF_DIAG").is_some() {
         session.rt.sync_stream_fast()?;
         let mut raw_e = vec![0u8; b_toks * top_k * 4];
         let mut raw_w = vec![0u8; b_toks * top_k * 4];
@@ -2363,7 +2366,7 @@ fn run_moe_prefill(
         let eids: Vec<i32> = raw_e.as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
         let ewts: Vec<f32> = raw_w.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
         let m = b_toks - 1;
-        eprintln!("[pf-diag] L14 PF eids={:?} wts={:?}", &eids[m * top_k..(m + 1) * top_k], &ewts[m * top_k..(m + 1) * top_k]);
+        eprintln!("[pf-diag] L{layer_idx} PF eids={:?} wts={:?}", &eids[m * top_k..(m + 1) * top_k], &ewts[m * top_k..(m + 1) * top_k]);
     }
 
     let mut ak_opt = if session.adaptive.enabled { pf.active_k.ptr } else { 0u64 };
@@ -5877,6 +5880,17 @@ impl Qwen4Session {
         }
         if pos0 + b_toks > self.max_seq {
             return Err(format!("prefill {} exceeds max_seq {}", pos0 + b_toks, self.max_seq));
+        }
+        // ponytail: GGUF chunk prefill is serial; batched path is G3b. Root gate for every chunk caller.
+        if self.model.is_gguf() {
+            if mm.is_some() {
+                return Err("multimodal prefill is not supported on GGUF weights".into());
+            }
+            let mut out = (0u32, 0f32);
+            for &tok in tokens {
+                out = self.forward_token_fast(tok)?;
+            }
+            return Ok(out);
         }
         let needed_blocks = (pos0 + b_toks).div_ceil(self.model.cfg.indexer_compress_ratio.max(1));
         self.ensure_kv_capacity(pos0 + b_toks)?;
@@ -10725,7 +10739,11 @@ impl Qwen4Session {
                     })
                 })
                 .unwrap_or(false);
-        if has_shared_lora_small {
+        // ponytail: GGUF prefill is serial (one token per pass); batched tile_gemm_m8 / tile_moe_grouped path is G3b.
+        if self.model.is_gguf() && mm.is_some() {
+            return Err("multimodal prefill is not supported on GGUF weights".into());
+        }
+        if has_shared_lora_small || self.model.is_gguf() {
             let mut next_tok = 0u32;
             for &tok in &tokens[start..] {
                 next_tok = self.forward_token_fast(tok)?.0;
@@ -11430,6 +11448,46 @@ impl Qwen4Session {
         Ok(worst)
     }
 
+    // DEBUG-CPP begin
+    fn dbg_logits_buf(&mut self) -> Result<Vec<f32>, String> {
+        let mut raw = vec![0u8; self.model.cfg.vocab_size * 4];
+        self.logits_buf.download(&mut raw)?;
+        Ok(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
+    }
+    pub fn debug_cpp_sweep(&mut self, base: &[u32]) -> Result<(), String> {
+        self.model.wait_all_experts_ready()?;
+        let dir = std::env::var("BAREKRNL_CPP_DUMP").map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let lens: [usize; 18] = [16, 24, 28, 32, 33, 48, 60, 61, 64, 65, 80, 90, 96, 120, 128, 129, 192, 256];
+        let toks: Vec<u32> = base.iter().copied().cycle().take(256).collect();
+        let dump = |name: String, v: &[f32]| -> Result<(), String> {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            std::fs::write(format!("{dir}/{name}.f32"), bytes).map_err(|e| e.to_string())
+        };
+        std::fs::write(format!("{dir}/ids.json"), format!("{toks:?}")).map_err(|e| e.to_string())?;
+        let mut serial: HashMap<usize, Vec<f32>> = HashMap::new();
+        self.reset_state()?;
+        for (idx, &tok) in toks.iter().enumerate() {
+            self.forward_token_fast(tok)?;
+            if lens.contains(&(idx + 1)) {
+                let lg = self.dbg_logits_buf()?;
+                dump(format!("serial_{}", idx + 1), &lg)?;
+                serial.insert(idx + 1, lg);
+            }
+        }
+        let mut line = String::from("CPP_DUMP single-vs-serial KLD");
+        for &l in &lens {
+            self.reset_state()?;
+            self.prefill_chunked(&toks[..l], None)?;
+            let lg = self.dbg_logits_buf()?;
+            dump(format!("single_{l}"), &lg)?;
+            line += &format!(" {l}:{:.1e}", kl_divergence(&serial[&l], &lg));
+        }
+        println!("{line}");
+        self.reset_state()
+    }
+    // DEBUG-CPP end
+
     /// Compare chunked prefill final logits vs token-by-token serial decode (`KLD < 1e-5`).
     pub fn verify_prefill_vs_serial_parity(&mut self, tokens: &[u32]) -> Result<f32, String> {
         let trace = std::env::var_os("BAREKRNL_PREFILL_TRACE").is_some();
@@ -11448,8 +11506,13 @@ impl Qwen4Session {
                 let max_pf12 = pv.iter().zip(pv2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 let max_d1 = sv.iter().zip(pv.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
                 let max_d2 = sv.iter().zip(pv2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-                eprintln!("[pf-diag] {st} vs {pt}: nan={nan_cnt} pf12={max_pf12:.6e} d1={max_d1:.6e} d2={max_d2:.6e}");
-                if nan_cnt > 0 || max_d1 > 5e-2 || max_d2 > 5e-2 {
+                let err2: f64 = sv.iter().zip(pv.iter()).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+                let ref2: f64 = sv.iter().map(|a| f64::from(*a).powi(2)).sum();
+                let rel_l2 = (err2 / ref2.max(1e-30)).sqrt();
+                eprintln!(
+                    "[pf-diag] {st} vs {pt}: nan={nan_cnt} pf12={max_pf12:.6e} d1={max_d1:.6e} d2={max_d2:.6e} rel_l2={rel_l2:.6e}"
+                );
+                if nan_cnt > 0 {
                     break;
                 }
             }

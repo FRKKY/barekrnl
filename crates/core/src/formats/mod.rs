@@ -1,5 +1,6 @@
 pub mod exl3;
 pub mod gguf;
+pub mod gguf_sidecar;
 pub mod ple;
 pub mod repack;
 pub mod safetensors;

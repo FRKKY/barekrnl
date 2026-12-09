@@ -1707,7 +1707,106 @@ impl Qwen4Session {
         )
     }
 
+    /// Raw GGUF linear: f32 x -> f32 out straight from the quantized rows (no Hadamard rotation).
+    fn gguf_linear_on(&self, w: &GpuExl3Weight, x_dev: u64, out_dev: u64, stream: HipStream) -> Result<(), String> {
+        let fmt = match w.ggml {
+            8 => barekrnl_core::traits::QuantFormat::Q8_0,
+            14 => barekrnl_core::traits::QuantFormat::Q6_K,
+            30 => barekrnl_core::traits::QuantFormat::BF16,
+            other => return Err(format!("GGUF linear: unsupported ggml type {other}")),
+        };
+        self.rt.launch_gemv_m1(fmt, w.trellis.ptr, x_dev, out_dev, w.out_dim as i32, w.in_dim as i32, stream)
+    }
+
+    /// GGUF MoE: shared expert via raw gemv, routed experts via two fused kernels (gate/up SwiGLU, weighted down + combine).
+    fn run_moe_gguf_on(&self, layer_idx: usize, stream: HipStream) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let moe = &self.model.layers[layer_idx].moe;
+        self.gguf_linear_on(&moe.shared_gate_proj, self.x_buf.ptr, self.shared_gate_out.ptr, stream)?;
+        self.gguf_linear_on(&moe.shared_up_proj, self.x_buf.ptr, self.shared_up_out.ptr, stream)?;
+        self.rt.launch_swiglu_f32(
+            self.shared_gate_out.ptr,
+            self.shared_up_out.ptr,
+            self.shared_gate_out.ptr,
+            cfg.shared_expert_intermediate_size as i32,
+            stream,
+        )?;
+        self.gguf_linear_on(&moe.shared_down_proj, self.shared_gate_out.ptr, self.shared_down_out.ptr, stream)?;
+
+        let (eg, eu, ed) = (&moe.experts_gate, &moe.experts_up, &moe.experts_down);
+        let sfx = match (eg.ggml, eu.ggml, ed.ggml) {
+            (14, 14, 14) => "q6_k",
+            (8, 8, 8) => "q8_0",
+            other => return Err(format!("GGUF MoE: unsupported expert ggml types {other:?}")),
+        };
+        if eg.trellis_stride_bytes != eu.trellis_stride_bytes || eg.out_dim != eu.out_dim || ed.in_dim != eg.out_dim {
+            return Err("GGUF MoE: gate/up/down expert shapes disagree".into());
+        }
+        let mut wg = eg.trellis.ptr;
+        let mut wu = eu.trellis.ptr;
+        let mut wd = ed.trellis.ptr;
+        let mut eid = self.expert_ids.ptr;
+        let mut ewt = self.expert_weights.ptr;
+        let mut swt = self.shared_weight.ptr;
+        let mut xp = self.x_buf.ptr;
+        let mut mid = self.moe_gate_part.ptr;
+        let mut sdo = self.shared_down_out.ptr;
+        let mut mo = self.moe_out.ptr;
+        let mut inter = eg.out_dim as i32;
+        let mut d = eg.in_dim as i32;
+        let mut tk = cfg.num_experts_per_tok as i32;
+        let mut gu_row = (eg.trellis_stride_bytes / eg.out_dim) as i32;
+        let mut gu_stride = eg.trellis_stride_bytes as u64;
+        let mut dn_row = (ed.trellis_stride_bytes / ed.out_dim) as i32;
+        let mut dn_stride = ed.trellis_stride_bytes as u64;
+        let mut gu_args = [
+            &mut wg as *mut _ as *mut c_void,
+            &mut wu as *mut _ as *mut c_void,
+            &mut eid as *mut _ as *mut c_void,
+            &mut xp as *mut _ as *mut c_void,
+            &mut mid as *mut _ as *mut c_void,
+            &mut inter as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut gu_row as *mut _ as *mut c_void,
+            &mut gu_stride as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+        ];
+        self.rt.launch_kernel(
+            &format!("moe_gguf_gate_up_{sfx}_f32"),
+            ((inter as u32).div_ceil(8), tk as u32, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut gu_args,
+        )?;
+        let mut dn_args = [
+            &mut wd as *mut _ as *mut c_void,
+            &mut eid as *mut _ as *mut c_void,
+            &mut ewt as *mut _ as *mut c_void,
+            &mut mid as *mut _ as *mut c_void,
+            &mut sdo as *mut _ as *mut c_void,
+            &mut swt as *mut _ as *mut c_void,
+            &mut mo as *mut _ as *mut c_void,
+            &mut d as *mut _ as *mut c_void,
+            &mut inter as *mut _ as *mut c_void,
+            &mut dn_row as *mut _ as *mut c_void,
+            &mut dn_stride as *mut _ as *mut c_void,
+            &mut tk as *mut _ as *mut c_void,
+        ];
+        self.rt.launch_kernel(
+            &format!("moe_gguf_down_combine_{sfx}_f32"),
+            ((d as u32).div_ceil(8), 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut dn_args,
+        )
+    }
+
     fn exl3_linear_on(&self, w: &GpuExl3Weight, x_dev: u64, out_dev: u64, stream: HipStream) -> Result<(), String> {
+        if w.ggml != 0 {
+            return self.gguf_linear_on(w, x_dev, out_dev, stream);
+        }
         let suh = w.suh.as_ref().map(|b| b.ptr).unwrap_or(0);
         self.run_hadamard_in_batch_on(x_dev, &[(suh, self.exl3_xh_f16.ptr)], w.in_dim, stream)?;
         self.exl3_gemv_and_out_on(w, self.exl3_xh_f16.ptr, self.exl3_partial.ptr, out_dev, true, stream)
@@ -2361,6 +2460,11 @@ impl Qwen4Session {
             self.model.record_expert_hits(layer_idx, &eids_host);
         }
 
+        if moe.experts_gate.ggml != 0 {
+            self.run_moe_gguf_on(layer_idx, stream)?;
+            return Ok(false);
+        }
+
         let mut xp = self.x_buf.ptr;
         let mut g_suhp = moe.experts_gate.suh.ptr;
         let mut u_suhp = moe.experts_up.suh.ptr;
@@ -2778,6 +2882,9 @@ impl Qwen4Session {
         } else if let (Some(rqkv), Some(rz)) = (&self.layer_ring_qkv[l], &self.layer_ring_z[l]) {
             self.rt.launch_exl3_ring_flow(rqkv.jobs_dev.ptr, rqkv.items_dev.ptr, rqkv.n_items, rqkv.xs_words, rqkv.grid_x, stream)?;
             self.rt.launch_exl3_ring_flow(rz.jobs_dev.ptr, rz.items_dev.ptr, rz.n_items, rz.xs_words, rz.grid_x, stream)?;
+        } else if in_proj_qkv.ggml != 0 {
+            self.gguf_linear_on(in_proj_qkv, self.x_buf.ptr, self.qkv_raw_buf.ptr, stream)?;
+            self.gguf_linear_on(in_proj_z, self.x_buf.ptr, self.z_buf.ptr, stream)?;
         } else {
             let xh0 = self.batch4_xh_f16.ptr;
             let xh1 = self.batch4_xh_f16.ptr + (d * 2) as u64;
@@ -3155,6 +3262,11 @@ impl Qwen4Session {
         };
         if let Some(rg) = &self.layer_ring_in[l] {
             self.rt.launch_exl3_ring_flow(rg.jobs_dev.ptr, rg.items_dev.ptr, rg.n_items, rg.xs_words, rg.grid_x, stream)?;
+        } else if q_proj.ggml != 0 {
+            self.gguf_linear_on(q_proj, self.x_buf.ptr, self.q_proj_buf.ptr, stream)?;
+            self.gguf_linear_on(k_proj, self.x_buf.ptr, self.k_raw_buf.ptr, stream)?;
+            self.gguf_linear_on(v_proj, self.x_buf.ptr, self.v_raw_buf.ptr, stream)?;
+            self.gguf_linear_on(indexer_qk_proj, self.x_buf.ptr, self.idx_qk_buf.ptr, stream)?;
         } else {
             let stride = (d * 2) as u64;
             let slots = [
@@ -3760,7 +3872,7 @@ impl Qwen4Session {
                 if !self.run_moe_compute_on(l, stream)? {
                     self.run_hc_write_on(self.moe_out.ptr, stream)?;
                 }
-                if l == 14 && std::env::var_os("BAREKRNL_PF_DIAG").is_some() {
+                if std::env::var_os("BAREKRNL_PF_DIAG").is_some() {
                     self.rt.sync_stream_fast()?;
                     let top_k = self.model.cfg.num_experts_per_tok;
                     let mut raw_e = vec![0u8; top_k * 4];
@@ -3769,7 +3881,7 @@ impl Qwen4Session {
                     self.expert_weights.download(&mut raw_w)?;
                     let eids: Vec<i32> = raw_e.as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
                     let ewts: Vec<f32> = raw_w.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect();
-                    eprintln!("[pf-diag] L14 SER eids={eids:?} wts={ewts:?}");
+                    eprintln!("[pf-diag] L{l} SER eids={eids:?} wts={ewts:?}");
                 }
                 out.push((format!("l{l}_moe"), read_h(&self.h_buf, &self.rt)?));
             }
@@ -3930,6 +4042,48 @@ impl Qwen4Session {
         Ok((res[0], f32::from_bits(res[1])))
     }
 
+    /// Serial step that appends the routed expert ids of every layer to `sink` (BAREKRNL_EXPERT_TRACE).
+    fn expert_trace_step(&mut self, token: u32, sink: &mut Vec<u8>) -> Result<(u32, f32), String> {
+        let stream = self.rt.stream;
+        let pos = self.pos;
+        let mut raw_e = vec![0u8; self.model.cfg.num_experts_per_tok * 4];
+        self.token_history.push(token);
+        self.write_step_meta_and_ple(token, pos);
+        self.run_embed_on(stream)?;
+        for l in 0..self.model.layers.len() {
+            let layer = &self.model.layers[l];
+            let _ = self.run_ple_if_target_on(l, stream)?;
+            self.run_hc_read_body_on(&layer.attn_hc, self.x_buf.ptr, stream)?;
+            match &layer.attn {
+                Qwen4AttnWeights::Gdn { .. } => {
+                    self.run_gdn_dual_queue_on(l, stream)?;
+                }
+                Qwen4AttnWeights::Qsa { o_proj, .. } => {
+                    self.run_qsa_proj_on(l, stream)?;
+                    self.run_qsa_prep_on(l, stream)?;
+                    self.run_qsa_attend_on(l, 0, 1, stream)?;
+                    self.run_attn_out_proj_on(l, o_proj, stream)?;
+                    self.apply_lora_on(Some(l), LoraTarget::QsaO, 0, self.attn_out_buf.ptr, self.y_buf.ptr, 0, 1, stream)?;
+                    self.apply_steering_on(l, SteeringHook::AttnOut, self.y_buf.ptr, 0, 1, 1, 1, stream)?;
+                }
+            }
+            if self.layer_ring_out[l].is_none() || self.has_attn_out_mod(l) || (matches!(layer.attn, Qwen4AttnWeights::Gdn { .. }) && self.has_gdn_pre_mod(l)) {
+                self.run_hc_write_on(self.y_buf.ptr, stream)?;
+            }
+            if !self.run_moe_compute_on(l, stream)? {
+                self.run_hc_write_on(self.moe_out.ptr, stream)?;
+            }
+            self.rt.sync_stream_fast()?;
+            self.expert_ids.download(&mut raw_e)?;
+            sink.extend_from_slice(&raw_e);
+        }
+        self.run_final_head_argmax_on(stream)?;
+        self.rt.sync_stream_fast()?;
+        let res = unsafe { std::slice::from_raw_parts(self.argmax_out_uma.host_ptr() as *const u32, 2) };
+        self.pos += 1;
+        Ok((res[0], f32::from_bits(res[1])))
+    }
+
     pub fn benchmark_greedy(&mut self, prompt_tokens: &[u32], max_tokens: usize) -> Result<(Vec<u32>, f64, f64), String> {
         if prompt_tokens.is_empty() {
             return Err("empty prompt".into());
@@ -3998,10 +4152,16 @@ impl Qwen4Session {
         let t_dec0 = Instant::now();
         let mut next_tok = last.0;
         out_tokens.push(next_tok);
+        let xtrace = std::env::var("BAREKRNL_EXPERT_TRACE").ok();
+        let mut xsink = Vec::new();
         for _ in 1..max_tokens {
-            let (id, _) = self.forward_token_fast(next_tok)?;
+            let (id, _) =
+                if xtrace.is_some() { self.expert_trace_step(next_tok, &mut xsink)? } else { self.forward_token_fast(next_tok)? };
             next_tok = id;
             out_tokens.push(id);
+        }
+        if let Some(path) = xtrace {
+            std::fs::write(&path, &xsink).map_err(|e| format!("write {path}: {e}"))?;
         }
         let dec_s = t_dec0.elapsed().as_secs_f64();
         let decode_tok_s = if dec_s > 0.0 && max_tokens > 1 {

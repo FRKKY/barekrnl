@@ -84,6 +84,15 @@ enum Cmd {
     },
     /// Non-destructive /dev/accel/accel0 (XDNA 2) probe
     ProbeXdna,
+    /// Write the safetensors sidecar of small tensors for a Qwen4 GGUF body; optionally compare it to a reference model dir
+    GgufSidecar {
+        #[arg(long)]
+        gguf: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        verify: Option<PathBuf>,
+    },
     /// Verify & benchmark EXL3 CPU oracle + gfx1151 Wave32 kernel against real EXL3 checkpoint tensors
     VerifyExl3 {
         #[arg(long)]
@@ -262,6 +271,19 @@ fn check_memory_fit(kv_mib: usize, prefix_cache_mib: usize, reserve_mib: usize, 
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::GgufSidecar { gguf, out, verify } => {
+            let (n, n_big) = barekrnl_core::formats::gguf_sidecar::write_sidecar(&gguf, &out)?;
+            println!("wrote {n} tensors to {}", out.join(barekrnl_core::formats::gguf_sidecar::SIDECAR_NAME).display());
+            println!("indexed {n_big} large linears in {}", out.join(barekrnl_core::formats::gguf_sidecar::BIG_INDEX).display());
+            if let Some(r) = verify {
+                for line in barekrnl_core::formats::gguf_sidecar::verify_sidecar(&out, &r)? {
+                    println!("{line}");
+                }
+                for line in barekrnl_core::formats::gguf_sidecar::verify_big(&out, &r)? {
+                    println!("{line}");
+                }
+            }
+        }
         Cmd::ProbeXdna => {
             let report = probe_xdna();
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -477,6 +499,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sess.verify_prefill_vs_serial_parity(&pf_toks)?;
                 sess.reset_state()?;
             }
+            if std::env::var_os("BAREKRNL_CPP_SWEEP").is_some() { sess.debug_cpp_sweep(&prompt_ids)?; return Ok(()); } // DEBUG-CPP
             if check_cohort_prefill_parity {
                 // 4 slots must fit the 256-token batch cap: 4*l + 36 <= 256.
                 let l = prefill_len.unwrap_or(48).clamp(24, 55);

@@ -212,6 +212,8 @@ pub struct GpuExl3Weight {
     pub split_k: usize,
     pub is_front: bool,
     pub is_front4x8: bool,
+    /// GGML tensor type of a raw GGUF weight held in `trellis`; 0 = EXL3.
+    pub ggml: u32,
 }
 
 pub struct GpuPackedExperts {
@@ -228,6 +230,8 @@ pub struct GpuPackedExperts {
     pub trellis_stride_bytes: usize,
     pub suh_stride_bytes: usize,
     pub svh_stride_bytes: usize,
+    /// GGML tensor type of raw GGUF experts held in `trellis`; 0 = EXL3.
+    pub ggml: u32,
 }
 
 pub struct GpuQ8Matrix {
@@ -440,6 +444,11 @@ impl Drop for Qwen4GpuModel {
 }
 
 impl Qwen4GpuModel {
+    /// Weights are raw GGUF blocks (serial decode kernels only; batched EXL3 paths must not run).
+    pub fn is_gguf(&self) -> bool {
+        self.lm_head.ggml != 0
+    }
+
     pub fn ple_table(&self) -> Option<Arc<PleNgramTable>> {
         self.ple_table.read().ok().and_then(|g| g.clone())
     }
@@ -822,6 +831,21 @@ fn push_bf16_alloc(
     push_target_16bit_alloc(api, arena, shard_idx_map, entries, name, DType::BF16, reads, total_bytes)
 }
 
+/// GGML type of a sidecar-indexed raw GGUF tensor, derived from its exact byte layout
+/// (Q8_0 = 34 B / 32 weights, Q6_K = 210 B / 256 weights, BF16 = 2 B / weight).
+fn ggml_of(e: &SafeTensorEntry) -> Result<u32, String> {
+    let n: usize = e.shape.iter().product();
+    if e.byte_len * 32 == n * 34 {
+        Ok(8)
+    } else if e.byte_len * 256 == n * 210 {
+        Ok(14)
+    } else if e.byte_len == n * 2 {
+        Ok(30)
+    } else {
+        Err(format!("unsupported GGUF layout for {}: {} bytes, shape {:?}", e.name, e.byte_len, e.shape))
+    }
+}
+
 fn alloc_exl3_with_mode(
     rt: &HipRuntime,
     arena: &Arc<LazyUmaArena>,
@@ -835,6 +859,27 @@ fn alloc_exl3_with_mode(
     total_bytes: &mut usize,
     max_repacked_bytes: &mut usize,
 ) -> Result<GpuExl3Weight, String> {
+    if let Some(g) = entries.get(prefix) {
+        let ggml = ggml_of(g)?;
+        if g.shape.len() != 2 {
+            return Err(format!("bad GGUF linear shape {prefix}: {:?}", g.shape));
+        }
+        let (out_dim, in_dim) = (g.shape[0], g.shape[1]);
+        let trellis = push_raw_alloc(&rt.api, arena, shard_idx_map, entries, prefix, reads, total_bytes)?;
+        return Ok(GpuExl3Weight {
+            trellis,
+            suh: None,
+            svh: None,
+            in_dim,
+            out_dim,
+            k2: 0,
+            cb_id: 0,
+            split_k: 1,
+            is_front: false,
+            is_front4x8: false,
+            ggml,
+        });
+    }
     let tr_name = format!("{prefix}.trellis");
     let tr_e = entries.get(&tr_name).ok_or_else(|| format!("missing {tr_name}"))?;
     let sh_dims = &tr_e.shape;
@@ -914,6 +959,7 @@ fn alloc_exl3_with_mode(
         split_k,
         is_front,
         is_front4x8: use_front4x8,
+        ggml: 0,
     })
 }
 
@@ -928,6 +974,14 @@ fn alloc_exl3_dense_group(
     total_bytes: &mut usize,
     max_repacked_bytes: &mut usize,
 ) -> Result<Vec<GpuExl3Weight>, String> {
+    if prefixes.iter().all(|p| entries.contains_key(*p)) {
+        return prefixes
+            .iter()
+            .map(|p| {
+                alloc_exl3_with_mode(rt, arena, shard_idx_map, entries, p, None, true, reads, markers, total_bytes, max_repacked_bytes)
+            })
+            .collect();
+    }
     let mut io = Vec::with_capacity(prefixes.len());
     for &p in prefixes {
         let tr = entries.get(&format!("{p}.trellis")).ok_or_else(|| format!("missing {p}.trellis"))?;
@@ -1168,6 +1222,48 @@ fn alloc_packed_experts_deferred_prefix(
     reads: &mut Vec<PlannedRead>,
     total_bytes: &mut usize,
 ) -> Result<GpuPackedExperts, String> {
+    if let Some(g) = entries.get(&format!("{expert_prefix}.{proj}")) {
+        let ggml = ggml_of(g)?;
+        if g.shape.len() != 3 || g.shape[0] != num_experts {
+            return Err(format!("bad GGUF experts shape {expert_prefix}.{proj}: {:?}", g.shape));
+        }
+        let (out_dim, in_dim) = (g.shape[1], g.shape[2]);
+        let stride = g.byte_len / num_experts;
+        let (buf, aoff, _) = HipDevBuf::reserve_deferred_from_arena(rt.api.clone(), arena.clone(), g.byte_len, 256)?;
+        let buf = Arc::new(buf);
+        *total_bytes += buf.bytes;
+        for e in 0..num_experts {
+            reads.push(PlannedRead {
+                shard_idx: shard_idx_map[&g.shard_path],
+                file_offset: g.file_offset + (e * stride) as u64,
+                byte_len: stride,
+                stage_tag: StageTag::Stage2Expert(stage_layer, e),
+                op: UploadOp::Raw {
+                    buf: buf.clone(),
+                    dst_offset: e * stride,
+                    len: stride,
+                    arena_off: Some(aoff + e * stride),
+                },
+            });
+        }
+        // suh/svh are unused by the GGUF kernels; alias the weight buffer so EXL3-shaped call sites stay valid.
+        return Ok(GpuPackedExperts {
+            trellis: buf.clone(),
+            suh: buf.clone(),
+            svh: buf,
+            num_experts,
+            in_dim,
+            out_dim,
+            k2: 0,
+            cb_id: 0,
+            split_k: 1,
+            is_front: false,
+            trellis_stride_bytes: stride,
+            suh_stride_bytes: 0,
+            svh_stride_bytes: 0,
+            ggml,
+        });
+    }
     let p0 = format!("{expert_prefix}.0.{proj}");
     let tr0 = entries.get(&format!("{p0}.trellis")).ok_or_else(|| format!("missing {p0}.trellis"))?;
     let suh0 = entries.get(&format!("{p0}.suh")).ok_or_else(|| format!("missing {p0}.suh"))?;
@@ -1270,6 +1366,7 @@ fn alloc_packed_experts_deferred_prefix(
         trellis_stride_bytes: tr_stride,
         suh_stride_bytes: suh_stride,
         svh_stride_bytes: svh_stride,
+        ggml: 0,
     })
 }
 
@@ -1535,7 +1632,7 @@ impl Qwen4GpuModel {
         let mut shard_names: Vec<String> = idx.weight_map.values().cloned().collect();
         shard_names.sort();
         shard_names.dedup();
-        let shard_paths: Vec<std::path::PathBuf> = shard_names.iter().map(|s| dir.join(s)).collect();
+        let mut shard_paths: Vec<std::path::PathBuf> = shard_names.iter().map(|s| dir.join(s)).collect();
 
         // Pass 1: Parallel JSON header parse across all shards + batched buffered read of dense markers/norms & experts.0 only (NO 25K expert seeks!).
         type ShardPass1 = (
@@ -1603,6 +1700,22 @@ impl Qwen4GpuModel {
             }
             for (k, v) in ln {
                 hc_norms.insert(k, v);
+            }
+        }
+        // GGUF sidecar (`barekrnl gguf-sidecar`): large linears stay raw in model.gguf / gguf_perm.bin.
+        if let Ok(raw) = std::fs::read_to_string(dir.join("gguf_big.json")) {
+            let big: HashMap<String, barekrnl_core::formats::gguf_sidecar::BigEntry> =
+                serde_json::from_str(&raw).map_err(|e| format!("parse gguf_big.json: {e}"))?;
+            for (name, b) in big {
+                let shard_path = dir.join(&b.file);
+                if !shard_paths.contains(&shard_path) {
+                    shard_paths.push(shard_path.clone());
+                }
+                estimated_total_bytes += b.byte_len;
+                entries.insert(
+                    name.clone(),
+                    SafeTensorEntry { name, shard_path, dtype: DType::U8, shape: b.shape, file_offset: b.offset, byte_len: b.byte_len },
+                );
             }
         }
         let t_pass1_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -2086,6 +2199,9 @@ impl Qwen4GpuModel {
             let ngram_path = dir.join("ngram_embedding.safetensors");
             let ple_table = RwLock::new(if ngram_path.exists() {
                 Some(Arc::new(PleNgramTable::open(&ngram_path)?))
+            } else if dir.join("engram.gguf").exists() {
+                let body = barekrnl_core::formats::gguf::GgufFile::open(&dir.join("model.gguf"))?;
+                Some(Arc::new(PleNgramTable::open_bf16_gguf(&dir.join("engram.gguf"), &body)?))
             } else {
                 None
             });
@@ -2449,6 +2565,10 @@ impl Qwen4GpuModel {
         let ngram_path = dir.join("ngram_embedding.safetensors");
         let ple_table = RwLock::new(if ngram_path.exists() {
             Some(Arc::new(PleNgramTable::open(&ngram_path)?))
+        } else if dir.join("engram.gguf").exists() {
+            // GGUF model dir: uncompressed BF16 engram table, hashing metadata from the body GGUF.
+            let body = barekrnl_core::formats::gguf::GgufFile::open(&dir.join("model.gguf"))?;
+            Some(Arc::new(PleNgramTable::open_bf16_gguf(&dir.join("engram.gguf"), &body)?))
         } else {
             None
         });

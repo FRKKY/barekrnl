@@ -3055,7 +3055,8 @@ type LayerTrace<'a> = (&'a mut Vec<(String, Vec<f32>)>, usize);
 
 impl Qwen4Session {
     pub fn ensure_spec_state(&mut self) -> Result<(), String> {
-        if self.spec.is_none() {
+        // ponytail: GGUF has no batched-verify kernels yet; spec stays None and callers use serial decode.
+        if self.spec.is_none() && !self.model.is_gguf() {
             let st = BatchedVerifyState::alloc(self)?;
             self.spec = Some(st);
         }
@@ -3260,6 +3261,9 @@ impl Qwen4Session {
     /// Pre-capture prefill, M=1..=8 verify, MTP, and greedy tree HIP graphs before HTTP bind.
     pub fn warmup_graphs(&mut self) -> Result<(), String> {
         self.model.wait_all_experts_ready()?;
+        if self.model.is_gguf() {
+            return Ok(()); // serial kernels only: no batched/spec graphs to warm
+        }
         self.ensure_spec_state()?;
         for n in [16usize, 24, 32] {
             let warm_toks: Vec<u32> = (1u32..=(n as u32)).collect();
