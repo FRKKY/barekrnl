@@ -1063,7 +1063,7 @@ impl Qwen4Session {
             if use_mtp_graph {
                 let key = GraphKey {
                     batch_tokens: b_cnt,
-                    proposal_kind: 0xD8 | (u8::from(step > 0) << 1) | u8::from(use_q2_head),
+                    proposal_kind: 0xD8 | (u16::from(step > 0) << 1) | u16::from(use_q2_head),
                     kv_seq_bucket: h as usize,
                 };
                 let exec = {
@@ -2401,7 +2401,7 @@ impl Qwen4Session {
             }
             let key = GraphKey {
                 batch_tokens: m_toks,
-                proposal_kind: 0xD0 | u8::from(self.adaptive.enabled),
+                proposal_kind: 0xD0 | u16::from(self.adaptive.enabled),
                 kv_seq_bucket: h as usize,
             };
             let exec = {

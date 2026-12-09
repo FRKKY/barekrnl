@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GraphKey {
     pub batch_tokens: usize,
-    pub proposal_kind: u8,
+    pub proposal_kind: u16,
     pub kv_seq_bucket: usize,
 }
 
