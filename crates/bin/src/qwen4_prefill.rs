@@ -1158,6 +1158,14 @@ fn prefill_iu4_enabled() -> bool {
     std::env::var_os("BAREKRNL_NO_PREFILL_IU4").is_none()
 }
 
+/// IU4 / f16 GDN I/O shortcuts for 32..=64-token prefill batches. Opt-in: on the
+/// gfx1151 box with the EXL3 5.05bpw checkpoint they push len-48 prefill-vs-serial
+/// KLD to 6.8e-3 (gate 5e-3) for about 6 ms; off measures 1.6e-3.
+#[inline]
+fn small_iu4_enabled() -> bool {
+    std::env::var_os("BAREKRNL_SMALL_IU4").is_some()
+}
+
 #[inline]
 fn prefill_iu4_layer_enabled(layer_idx: usize, num_layers: usize) -> bool {
     if !prefill_iu4_enabled() {
@@ -6263,7 +6271,7 @@ impl Qwen4Session {
                     let vh = cfg.linear_num_value_heads;
                     let v_dim = vh * cfg.linear_value_head_dim;
 
-                    let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                    let allow_small_iu4 = small_iu4_enabled();
                     let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                     let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
                     let use_wht_gdn = b_toks > 64
@@ -7373,7 +7381,7 @@ impl Qwen4Session {
                         && o_proj.in_dim.is_multiple_of(128)
                         && o_proj.out_dim.is_multiple_of(128)
                         && !self.has_attn_out_mod(l);
-                    let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                    let allow_small_iu4 = small_iu4_enabled();
                     let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && b_toks >= 32))
                         && self.rt.api.has_hipblaslt()
                         && q_proj.in_dim.is_multiple_of(128)
@@ -9192,7 +9200,7 @@ impl Qwen4Session {
                         let vh = cfg.linear_num_value_heads;
                         let v_dim = vh * cfg.linear_value_head_dim;
                         let qkv_dim = in_proj_qkv.out_dim;
-                        let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                        let allow_small_iu4 = small_iu4_enabled();
                         let w_tmp = Some((pf.w_f16_tmp.ptr, pf.w_f16_tmp.bytes));
                         let y_tmp = Some((pf.y_raw_f16.ptr, pf.y_raw_f16.bytes));
                         let use_wht_gdn = b_toks > 64
@@ -9638,7 +9646,7 @@ impl Qwen4Session {
                         let absorb_o_wht = use_fast_fa2
                             && o_proj.in_dim.is_multiple_of(128)
                             && o_proj.out_dim.is_multiple_of(128);
-                        let allow_small_iu4 = std::env::var_os("BAREKRNL_NO_SMALL_IU4").is_none();
+                        let allow_small_iu4 = small_iu4_enabled();
                         let use_wht_qsa = (b_toks > 64 || (allow_small_iu4 && slot_lens.iter().all(|&len| len >= 32)))
                             && self.rt.api.has_hipblaslt()
                             && q_proj.in_dim.is_multiple_of(128) && q_proj.out_dim.is_multiple_of(128)
