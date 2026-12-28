@@ -32,3 +32,10 @@ jobs:
       # Deny-by-default lints only; style warnings are not gated yet.
       - run: cargo clippy --locked --workspace --all-targets
       - run: python3 scripts/check-licenses.py
+      # The program the gfx1151 host runs: checks and speed tests.
+      - run: cargo build --locked --release -p barekrnl-nemochonk --bin nemochonk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nemochonk-linux-x86_64
+          path: target/release/nemochonk
+          if-no-files-found: error

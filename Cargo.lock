@@ -216,6 +216,7 @@ dependencies = [
  "barekrnl-kernel-build",
  "barekrnl-mem",
  "barekrnl-nemochonk-kernels",
+ "clap",
 ]
 
 [[package]]
