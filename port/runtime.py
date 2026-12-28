@@ -31,4 +31,20 @@ for name, params, _ in calls:
     lines.append(f'extern "C" auto bk_{name}({args}) -> decltype(bk_ret({f})) {{ {body} }}')
 pathlib.Path(sys.argv[1]).write_text("\n".join(lines) + "\n")
 pathlib.Path(sys.argv[2]).write_text("".join(f"bk_{n} {n}\n" for n, _, _ in calls))
+# Every hard-coded number and struct size must be NVIDIA's too.
+HIP = {"HIP_SUCCESS": "hipSuccess", "HIP_ERROR_INVALID_VALUE": "hipErrorInvalidValue",
+       "HIP_ERROR_NOT_MAPPED": "hipErrorNotMapped", "HIP_ERROR_NOT_READY": "hipErrorNotReady",
+       "HIP_CPU_DEVICE_ID": "hipCpuDeviceId",
+       "HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED": "hipDeviceAttributeVirtualMemoryManagementSupported"}
+# Handled by the overrides above.
+skip = {"HIP_MEM_ADVISE_SET_COARSE_GRAIN", "HIP_EVENT_RELEASE_TO_SYSTEM"}
+with open(sys.argv[1], "a") as out:
+    for name, value in re.findall(r"pub const (HIP_\w+): *\w+ *= *([-0-9a-fA-Fx_]+);", text):
+        if name in skip:
+            continue
+        hip = HIP.get(name) or "hip" + "".join(w.capitalize() for w in name[4:].split("_"))
+        out.write(f'static_assert(static_cast<long long>({hip}) == {value.replace("_", "")}, "{name}");\n')
+    for struct in ("MemLocation", "MemAllocationProp", "MemAccessDesc"):
+        size = {"MemLocation": 8, "MemAllocationProp": 32, "MemAccessDesc": 12}[struct]
+        out.write(f'static_assert(sizeof(hip{struct}) == {size}, "hip{struct}");\n')
 print(len(calls), "calls")
