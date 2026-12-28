@@ -17,6 +17,7 @@ This project incorporates and adapts permissive open-source engineering patterns
    EricLBuehler/mistral.rs (MIT), antonellof/frink (Apache-2.0), Xilinx/mlir-aie (Apache-2.0 WITH LLVM-exception).
 
 5. mduka/rusty-gufo (MIT OR Apache-2.0), revision ab5af3f, and through it gufo-org/gufo (MIT)
+   - crates/nemochonk/hip: gufo-org/gufo v0.45.0 (MIT).
    - crates/{formats,gguf,hip,json,kernel-build,mem,nemochonk}: the HIP runtime layer, kernel
      build, GGUF reader, session memory and NemoChonk engine and kernels, renamed and reduced.
      Notices: licenses/rusty-gufo-*.txt; file origins: crates/nemochonk/UPSTREAM.md.

@@ -29,7 +29,7 @@ pub const DRAFT_GATE: f32 = 0.7;
 pub const LOOKUP_DEPTH: usize = MAX_VERIFY_ROWS - 1;
 /// Head rows a draft rescores in Q8 (`kShortlist`): the best of each
 /// [`sizes::SHORTLIST_CHUNK`] by the signs of the head's weights.
-pub const SHORTLIST: usize = 1536;
+pub const SHORTLIST: usize = 2048;
 /// Most candidates [`Engine::draft_top`] returns.
 pub const MAX_DRAFT_TOP: usize = sizes::TOP_ROW;
 
@@ -43,48 +43,65 @@ pub(crate) struct MtpHead {
     pub bytes: usize,
 }
 
-/// The signs of the output head, a bit per weight, and a scale per row:
-/// drafts rank the vocabulary with them (`sign_head_`).
+/// The signs of the output head's strongest columns, a bit per weight, and a
+/// scale per row: drafts rank the vocabulary with them (`sign_head_`).
 struct Signs {
     bits: DeviceTensor<u32>,
     scale: DeviceTensor<f32>,
+    dims: DeviceIndices,
 }
 
-/// The output head in Q4 with an error bound per row, which rules out most
-/// rows of a verification (`screen_head_`).
+/// A two-bit sketch of the output head with error bounds, which rules out
+/// most rows of a verification (`screen_head_`).
 struct Screen {
-    qs: DeviceTensor<u8>,
-    d: DeviceTensor<F16>,
-    bound: DeviceTensor<f32>,
+    sketch: DeviceTensor<u32>,
+    slack: [f32; 4],
+}
+
+/// The [`sizes::SIGN_DIMS`] columns with the most energy, ascending; the
+/// lower column on ties.
+fn strongest(energy: &[f32]) -> Vec<u32> {
+    let mut dims: Vec<u32> = (0..energy.len() as u32).collect();
+    dims.sort_by(|&a, &b| energy[b as usize].total_cmp(&energy[a as usize]));
+    dims.truncate(sizes::SIGN_DIMS);
+    dims.sort_unstable();
+    dims
 }
 
 impl Signs {
     fn of(stream: &Stream, head: Q8<'_>) -> Result<Self> {
-        let mut bits = stream.alloc_persistent::<u32>(head.n * (head.k / 32))?;
+        let (n, k, ldq) = (head.n as u32, head.k as u32, head.ldq as u32);
+        let mut energy = stream.alloc::<f32>(head.k)?;
+        launched(k::column_energy(stream, head.qs, head.d, n, k, ldq, energy.as_mut_slice()))?;
+        let mut host = vec![0.0; head.k];
+        stream.download(energy.as_slice(), &mut host)?;
+        let mut dims = indices(stream, sizes::SIGN_DIMS, head.k)?;
+        stream.upload_indices(&strongest(&host), &mut dims)?;
+        let mut bits = stream.alloc_persistent::<u32>(head.n * (sizes::SIGN_DIMS / 32))?;
         let mut scale = stream.alloc_persistent::<f32>(head.n)?;
         launched(k::build_sign_matrix(
             stream,
             head.qs,
             head.d,
-            head.n as u32,
-            head.k as u32,
-            head.ldq as u32,
+            n,
+            k,
+            ldq,
+            dims.view(),
             bits.as_mut_slice(),
             scale.as_mut_slice(),
         ))?;
-        Ok(Self { bits: bits.freeze(stream)?, scale: scale.freeze(stream)? })
+        Ok(Self { bits: bits.freeze(stream)?, scale: scale.freeze(stream)?, dims })
     }
 
     fn bytes(&self) -> usize {
-        self.bits.len() * size_of::<u32>() + self.scale.len() * size_of::<f32>()
+        (self.bits.len() + self.scale.len() + self.dims.len()) * size_of::<u32>()
     }
 }
 
 impl Screen {
     fn of(stream: &Stream, head: Q8<'_>) -> Result<Self> {
-        let mut qs = stream.alloc_persistent::<u8>(head.n * (head.k / 2))?;
-        let mut d = stream.alloc_persistent::<F16>(head.n * (head.k / 32))?;
-        let mut bound = stream.alloc_persistent::<f32>(head.n)?;
+        let mut sketch = stream.alloc_persistent::<u32>(head.n * sizes::SCREEN_WORDS)?;
+        let mut bounds = stream.alloc::<f32>(4)?;
         launched(k::build_screen(
             stream,
             head.qs,
@@ -92,15 +109,16 @@ impl Screen {
             head.n as u32,
             head.k as u32,
             head.ldq as u32,
-            qs.as_mut_slice(),
-            d.as_mut_slice(),
-            bound.as_mut_slice(),
+            sketch.as_mut_slice(),
+            bounds.as_mut_slice(),
         ))?;
-        Ok(Self { qs: qs.freeze(stream)?, d: d.freeze(stream)?, bound: bound.freeze(stream)? })
+        let mut slack = [0.0; 4];
+        stream.download(bounds.as_slice(), &mut slack)?;
+        Ok(Self { sketch: sketch.freeze(stream)?, slack })
     }
 
     fn bytes(&self) -> usize {
-        self.qs.len() + self.d.len() * size_of::<F16>() + self.bound.len() * size_of::<f32>()
+        self.sketch.len() * size_of::<u32>()
     }
 }
 
@@ -124,6 +142,7 @@ impl MtpHead {
         margin: f32,
     ) -> Result<()> {
         let head = m.trunk.arena.q8(m.trunk.output)?;
+        let [slack0, slack1, slack2, slack3] = self.screen.slack;
         launched(k::screen_head(
             &m.stream,
             head.qs,
@@ -131,9 +150,11 @@ impl MtpHead {
             head.n as u32,
             head.k as u32,
             head.ldq as u32,
-            self.screen.qs.view(),
-            self.screen.d.view(),
-            self.screen.bound.view(),
+            self.screen.sketch.view(),
+            slack0,
+            slack1,
+            slack2,
+            slack3,
             hidden,
             EMBD as u32,
             logits,
@@ -470,6 +491,7 @@ impl MtpHead {
             &m.stream,
             self.signs.bits.view(),
             self.signs.scale.view(),
+            self.signs.dims.view(),
             VOCAB as u32,
             hidden,
             PER_CHUNK as u32,
@@ -488,5 +510,20 @@ impl MtpHead {
             logits.as_mut_slice(),
             VOCAB,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sizes, strongest};
+
+    #[test]
+    fn keeps_the_strongest_columns_in_order() {
+        let mut energy = vec![1.0; 3072];
+        energy[3071] = 2.0;
+        energy[0] = 0.5;
+        let dims = strongest(&energy);
+        assert_eq!(dims.len(), sizes::SIGN_DIMS);
+        assert_eq!((dims[0], dims[1534], dims[1535]), (1, 1535, 3071));
     }
 }

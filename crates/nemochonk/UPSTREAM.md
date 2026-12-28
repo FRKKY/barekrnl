@@ -4,6 +4,12 @@ The crate ports Gufo v0.44.0's `src/models/nemochonk_nano` (`6162ae2b`). Gufo ad
 (`288e8b3e`) and changed it in #2234, #2235, #2236, #2240, #2242, #2243,
 #2244, #2246 and #2248; the port starts from the state after them.
 
+The kernels in `hip/` have since moved to Gufo v0.45.0 (include paths changed,
+nothing else), and `src/engine/step.rs` keeps a verification's rows in a log as
+that version does. The rest of the host code still follows v0.44.0. The serving
+runner, prompt cache, image host code and tool calls are not imported, so rows
+below that name them describe rusty-gufo, not this repository.
+
 ## Device code
 
 - `hip/` (`nemochonk_kernels`, `nemochonk_prefill`, `nemochonk_sparse_gemv`,

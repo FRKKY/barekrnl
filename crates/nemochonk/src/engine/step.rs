@@ -25,10 +25,6 @@ use super::{Engine, Session};
 
 /// Position from which a session's rows select keys without scoring them all.
 const FILTER_FROM: usize = 65_536;
-/// Rows of a verification with a snapshot after them: all but the last.
-const SNAPSHOTS: usize = MAX_VERIFY_ROWS - 1;
-/// Values of one GDP block's snapshots: `[7][state]`, then `[7][conv]`.
-const SNAPSHOT_BLOCK: usize = SNAPSHOTS * (sizes::GDP_STATE_FLOATS + sizes::GDP_HIST_FLOATS);
 
 /// How the rows of a session's verification follow one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,8 +63,6 @@ struct Pending {
     row0: usize,
     rows: usize,
     pos0: usize,
-    /// Its snapshots in [`Steps::snapshots`].
-    lane: usize,
     tree: Tree,
 }
 
@@ -78,10 +72,11 @@ pub(crate) struct Steps {
     pub work: StepWork,
     /// The logits of the last batch's rows `[16][262144]`.
     logits: DeviceBuffer<f32>,
-    /// Per lane, the recurrent state after each row but the last
-    /// `[GDP block][SNAPSHOT_BLOCK]`; made for as many lanes as ever
-    /// verified together.
-    snapshots: Vec<DeviceBuffer<f32>>,
+    /// The rows of the last verification `[GDP block][GDP_LOG_FLOATS]`: a
+    /// session's recurrent state moves past those it keeps ([`settle`]).
+    log: DeviceBuffer<f32>,
+    /// Counters of the recurrence's launches, zero between them.
+    sync: DeviceBuffer<u32>,
     pending: Vec<Pending>,
     /// Only the logits a screen let through hold their values.
     screened: bool,
@@ -94,6 +89,8 @@ impl Steps {
     pub fn new(m: &Model) -> Result<Self> {
         let stream = &m.stream;
         let columns = sizes::col_gemv_scratch(EMBD, sizes::COL_GEMV_ROWS);
+        let mut sync = stream.alloc_persistent(sizes::GDP_SYNC_WORDS)?;
+        stream.fill_bytes(sync.as_mut_slice(), 0)?;
         Ok(Self {
             rows: Rows::resident(stream, Kind::Step, MAX_BATCH_ROWS, m.max_context)?,
             work: StepWork {
@@ -101,7 +98,8 @@ impl Steps {
                 columns: stream.alloc_persistent(columns)?,
             },
             logits: stream.alloc_persistent(MAX_BATCH_ROWS * VOCAB)?,
-            snapshots: Vec::new(),
+            log: stream.alloc_persistent(m.trunk.gdp_blocks * sizes::GDP_LOG_FLOATS)?,
+            sync,
             pending: Vec::new(),
             screened: false,
             picks: stream.alloc_persistent(MAX_BATCH_ROWS)?,
@@ -111,16 +109,6 @@ impl Steps {
 
     pub fn verifying(&self) -> bool {
         !self.pending.is_empty()
-    }
-
-    /// Makes the snapshots of `lanes`: one of a single row takes none.
-    fn reserve_snapshots(&mut self, m: &Model, lanes: &[&[i32]]) -> Result<()> {
-        let lanes = lanes.iter().rposition(|tokens| tokens.len() > 1).map_or(0, |last| last + 1);
-        while self.snapshots.len() < lanes {
-            let len = m.trunk.gdp_blocks * SNAPSHOT_BLOCK;
-            self.snapshots.push(m.stream.alloc_persistent(len)?);
-        }
-        Ok(())
     }
 }
 
@@ -181,12 +169,11 @@ impl Engine {
         if tree != Tree::Chain && (tokens.len() != 1 || tokens[0].len() != 4) {
             return invalid("a branched verification of other than one session's four rows");
         }
-        self.steps.reserve_snapshots(&self.model, tokens)?;
         self.run_lanes(sessions, tokens, Some(screen), tree)?;
         let mut row0 = 0;
-        for (lane, (s, tokens)) in sessions.iter().zip(tokens).enumerate() {
+        for (s, tokens) in sessions.iter().zip(tokens) {
             let (rows, pos0) = (tokens.len(), s.pos);
-            self.steps.pending.push(Pending { session: s.id, row0, rows, pos0, lane, tree });
+            self.steps.pending.push(Pending { session: s.id, row0, rows, pos0, tree });
             row0 += rows;
         }
         Ok(())
@@ -233,7 +220,8 @@ impl Engine {
             lanes,
             rows,
             tree: tree.mode(),
-            snapshots: if verify.is_some() { &mut steps.snapshots } else { &mut [] },
+            log: verify.is_some().then_some(&mut steps.log),
+            sync: &mut steps.sync,
             work: &mut steps.work,
         };
         for il in 0..m.trunk.blocks.len() {
@@ -260,9 +248,7 @@ impl Engine {
     pub fn accept(&mut self, s: &mut Session, keep: usize) -> Result<()> {
         let pending = self.take_pending(s, keep)?;
         let (m, steps) = (&self.model, &mut self.steps);
-        if keep < pending.rows {
-            roll_back(m, s, &steps.snapshots[pending.lane], keep)?;
-        }
+        settle(m, s, &steps.log, pending.row0, keep, 0x7654_3210)?;
         s.pos = pending.pos0 + keep;
         s.history.truncate(s.pos);
         let kept = Kept { row0: pending.row0, pos0: pending.pos0, keep };
@@ -278,11 +264,12 @@ impl Engine {
             Some(Tree::SecondSecondDraft) if row == 3 => 2,
             _ => return self.accept(s, row + 1),
         };
-        // The recurrent state is the fourth row's already: it ran last, from
-        // the snapshot of the row it follows. Its keys, token and hidden
-        // move to where that path has it.
+        // The recurrent state moves past the path's rows. The fourth row's
+        // keys, token and hidden move to where that path has it.
         let pending = self.take_pending(s, row + 1)?;
         let (m, steps) = (&self.model, &mut self.steps);
+        let path = if kept == 1 { 0x30 } else { 0x310 };
+        settle(m, s, &steps.log, pending.row0, kept + 1, path)?;
         let (from, to) = (pending.pos0 + 3, pending.pos0 + kept);
         let (mut sources, mut targets) = (Vec::new(), Vec::new());
         for block in &mut s.blocks {
@@ -326,13 +313,6 @@ impl Engine {
             Some(_) => invalid("rows to keep out of range"),
             None => invalid("no verification of this session to accept"),
         }
-    }
-
-    /// Device bytes the snapshots of `lanes` sessions that verify together
-    /// will still take.
-    pub fn deferred_bytes(&self, lanes: usize) -> usize {
-        let missing = lanes.saturating_sub(self.steps.snapshots.len());
-        missing * self.model.trunk.gdp_blocks * SNAPSHOT_BLOCK * size_of::<f32>()
     }
 
     /// Drops the verifications not accepted yet; their sessions' states are
@@ -461,25 +441,28 @@ fn copy_all(
     Ok(())
 }
 
-/// Takes every GDP block back to the state after row `keep - 1`
-/// (`Rollback`).
-fn roll_back(m: &Model, s: &mut Session, snapshots: &DeviceBuffer<f32>, keep: usize) -> Result<()> {
-    const CONV: usize = SNAPSHOTS * sizes::GDP_STATE_FLOATS;
-    let (mut sources, mut targets) = (Vec::new(), Vec::new());
-    let states = s.blocks.iter_mut().filter_map(|block| match block {
-        BlockState::Gdp(state) => Some(state),
-        BlockState::Mqa(_) => None,
-    });
-    for (ordinal, state) in states.enumerate() {
-        let block = ordinal * SNAPSHOT_BLOCK;
-        let recurrent = block + (keep - 1) * sizes::GDP_STATE_FLOATS;
-        let conv = block + CONV + (keep - 1) * sizes::GDP_HIST_FLOATS;
-        sources.push(snapshots.slice(recurrent..recurrent + sizes::GDP_STATE_FLOATS));
-        targets.push(state.state.as_mut_slice());
-        sources.push(snapshots.slice(conv..conv + sizes::GDP_HIST_FLOATS));
-        targets.push(state.conv.as_mut_slice());
+/// Moves the session's recurrent state past `rows` rows of the last
+/// verification: rows `row0` + nibble i of `path`, in that order
+/// (`KeepRows`).
+fn settle(
+    m: &Model,
+    s: &mut Session,
+    log: &DeviceBuffer<f32>,
+    row0: usize,
+    rows: usize,
+    path: u32,
+) -> Result<()> {
+    let (mut states, mut convs) = (Vec::new(), Vec::new());
+    for block in &mut s.blocks {
+        if let BlockState::Gdp(state) = block {
+            states.push(state.state.as_mut_slice());
+            convs.push(state.conv.as_mut_slice());
+        }
     }
-    copy_all(m, &sources, &mut targets)
+    let count = states.len() as u32;
+    let (stream, log) = (&m.stream, log.as_slice());
+    let (row0, rows) = (row0 as u32, rows as u32);
+    launched(k::gdp_settle(stream, &mut states, &mut convs, count, log, row0, rows, path))
 }
 
 /// The layers of a step, each session's cache work on its own state.
@@ -487,8 +470,9 @@ struct StepLayers<'a, 's> {
     lanes: Vec<Lane<'s>>,
     rows: usize,
     tree: u32,
-    /// Of a verification: per lane, what [`Steps::snapshots`] holds.
-    snapshots: &'a mut [DeviceBuffer<f32>],
+    /// Of a verification: [`Steps::log`].
+    log: Option<&'a mut DeviceBuffer<f32>>,
+    sync: &'a mut DeviceBuffer<u32>,
     work: &'a mut StepWork,
 }
 
@@ -521,91 +505,71 @@ impl PassLayers for StepLayers<'_, '_> {
 }
 
 impl StepLayers<'_, '_> {
-    /// A Gated DeltaProduct block.
+    /// A Gated DeltaProduct block. A verification leaves the sessions'
+    /// states as they are and logs its rows.
     fn recurrence(&mut self, m: &Model, work: &mut Work, il: usize, gdp: &Gdp) -> Result<()> {
         const ROW: usize = sizes::GDP_ROWS;
         let (stream, arena, spans, n) = (&m.stream, &m.trunk.arena, work.mixer, self.rows);
+        let block = gdp.ordinal * sizes::GDP_LOG_FLOATS;
         let xa = (work.xa.as_slice(), LD);
-        let proj = (work.phase.slice_mut(spans.proj.all()), ROW);
-        arena.q8(gdp.proj)?.mm(stream, Kind::Step, xa, proj, n, STORE)?;
-        let conv_w = arena.floats(gdp.conv)?;
-        let block = gdp.ordinal * SNAPSHOT_BLOCK;
-        let convs = block + SNAPSHOTS * sizes::GDP_STATE_FLOATS..block + SNAPSHOT_BLOCK;
-        let states = block..convs.start;
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
+        let proj = match self.log.as_deref_mut() {
+            Some(log) => log.slice_mut(block..block + sizes::GDP_LOG_CONV),
+            None => work.phase.slice_mut(spans.proj.all()),
+        };
+        arena.q8(gdp.proj)?.mm(stream, Kind::Step, xa, (proj, ROW), n, STORE)?;
+        for lane in &mut self.lanes {
             let BlockState::Gdp(state) = &mut lane.s.blocks[il] else {
                 return fail("session state of another model");
             };
-            let snapshots = self.snapshots.get_mut(l).filter(|_| lane.rows > 1);
-            let ([proj], [conv]) = work.phase.views(
-                [spans.proj.from(lane.row0 * ROW)],
-                [spans.conv.from(lane.row0 * sizes::GDP_CHANNELS)],
-            );
-            launched(k::gdp_conv(
+            let (row, rows) = (lane.row0, lane.rows);
+            let beta = spans.beta.from(row * sizes::GDP_BETAS);
+            let o = spans.o.from(row * LD_GDP);
+            let (proj, conv, g, delta, beta, o) = match self.log.as_deref_mut() {
+                Some(log) => {
+                    let part = |at: usize, width: usize| {
+                        block + at + row * width..block + at + (row + rows) * width
+                    };
+                    let ([proj], [conv, delta, g]) = log.views(
+                        [part(0, ROW)],
+                        [
+                            part(sizes::GDP_LOG_CONV, sizes::GDP_CHANNELS),
+                            part(sizes::GDP_LOG_DELTA, sizes::GDP_DELTA),
+                            part(sizes::GDP_LOG_G, sizes::GDP_HEADS),
+                        ],
+                    );
+                    let ([], [beta, o]) = work.phase.views([], [beta, o]);
+                    (proj, conv, g, Some(delta), beta, o)
+                }
+                None => {
+                    let conv = spans.conv.from(row * sizes::GDP_CHANNELS);
+                    let g = spans.g.from(row * sizes::GDP_HEADS);
+                    let ([proj], [conv, g, beta, o]) =
+                        work.phase.views([spans.proj.from(row * ROW)], [conv, g, beta, o]);
+                    (proj, conv, g, None, beta, o)
+                }
+            };
+            launched(k::gdp_decode_fused(
                 stream,
                 proj,
                 ROW as u32,
                 state.conv.as_mut_slice(),
-                conv_w,
+                arena.floats(gdp.conv)?,
                 conv,
-                lane.rows as u32,
-                snapshots.map(|to| to.slice_mut(convs.clone())),
+                rows as u32,
                 self.tree,
-            ))?;
-        }
-        let ([proj], [beta, g]) =
-            work.phase.views([spans.proj.all()], [spans.beta.all(), spans.g.all()]);
-        launched(k::gdp_prep(
-            stream,
-            proj,
-            ROW as u32,
-            sizes::GDP_ALPHA_OFF as u32,
-            sizes::GDP_BETA_OFF as u32,
-            arena.floats(gdp.a)?,
-            arena.floats(gdp.dt_bias)?,
-            beta,
-            g,
-            n as u32,
-        ))?;
-        for (l, lane) in self.lanes.iter_mut().enumerate() {
-            let BlockState::Gdp(state) = &mut lane.s.blocks[il] else {
-                return fail("session state of another model");
-            };
-            let snapshots = self.snapshots.get_mut(l).filter(|_| lane.rows > 1);
-            let row = lane.row0;
-            let ([conv, beta, g], [o]) = work.phase.views(
-                [
-                    spans.conv.from(row * sizes::GDP_CHANNELS),
-                    spans.beta.from(row * sizes::GDP_BETAS),
-                    spans.g.from(row * sizes::GDP_HEADS),
-                ],
-                [spans.o.from(row * LD_GDP)],
-            );
-            launched(k::gdp_recur(
-                stream,
-                state.state.as_mut_slice(),
-                conv,
+                arena.floats(gdp.a)?,
+                arena.floats(gdp.dt_bias)?,
                 beta,
                 g,
+                state.state.as_mut_slice(),
                 o,
-                lane.rows as u32,
-                snapshots.map(|to| to.slice_mut(states.clone())),
                 LD_GDP as u32,
-                self.tree,
+                arena.floats(gdp.norm)?,
+                m.config.rms_eps,
+                self.sync.as_mut_slice(),
+                delta,
             ))?;
         }
-        let ([gate], [o]) =
-            work.phase.views([spans.proj.from(sizes::GDP_GATE_OFF)], [spans.o.all()]);
-        launched(k::gdp_gate_norm(
-            stream,
-            o,
-            gate,
-            ROW as u32,
-            arena.floats(gdp.norm)?,
-            n as u32,
-            m.config.rms_eps,
-            LD_GDP as u32,
-        ))?;
         let o = (work.phase.slice(spans.o.all()), LD_GDP);
         let to = (work.mixed.as_mut_slice(), LD);
         arena.q8(gdp.out)?.mm(stream, Kind::Step, o, to, n, STORE)

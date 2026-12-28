@@ -671,7 +671,7 @@ fn recurrence(
                 captures as u32,
             )
         }
-        None => k::gdp_recur(stream, recurrent, conv, beta, g, o, n, None, LD_GDP as u32, 0),
+        None => k::gdp_recur_prefill(stream, recurrent, conv, beta, g, o, n, LD_GDP as u32),
     })?;
     // `xf` is free until the FFN's read, and only the output projection
     // reads the gated norm, which it takes as F16.

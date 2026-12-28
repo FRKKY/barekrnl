@@ -40,6 +40,17 @@ pub mod sizes {
     pub const GDP_ALPHA_OFF: usize = 18432;
     pub const GDP_BETA_OFF: usize = 18456;
 
+    /// A GDP block's log of a verification's rows (`gdp_settle`): 16 rows of
+    /// projections, then of conv outputs, deltas and decays, from these
+    /// values on; and the counters of `gdp_decode_fused`.
+    pub const GDP_LOG_ROWS: usize = 16;
+    pub const GDP_DELTA: usize = 4608;
+    pub const GDP_LOG_CONV: usize = GDP_LOG_ROWS * GDP_ROWS;
+    pub const GDP_LOG_DELTA: usize = GDP_LOG_CONV + GDP_LOG_ROWS * GDP_CHANNELS;
+    pub const GDP_LOG_G: usize = GDP_LOG_DELTA + GDP_LOG_ROWS * GDP_DELTA;
+    pub const GDP_LOG_FLOATS: usize = GDP_LOG_G + GDP_LOG_ROWS * GDP_HEADS;
+    pub const GDP_SYNC_WORDS: usize = 26;
+
     /// Attention: query heads, their width, and the one K/V head.
     pub const Q_HEADS: usize = 16;
     pub const HEAD_DIM: usize = 256;
@@ -113,9 +124,14 @@ pub mod sizes {
     /// Head rows a shortlist chunk of `sign_scores_chunk_top` covers.
     pub const SHORTLIST_CHUNK: usize = 2048;
 
+    /// Columns of the head a draft's sign copy keeps, and words a row of
+    /// `build_screen`'s sketch takes.
+    pub const SIGN_DIMS: usize = 1536;
+    pub const SCREEN_WORDS: usize = 194;
+
     /// Bytes of `screen_head`'s scratch for `rows` rows of an n-row head.
     pub const fn screen_scratch_bytes(n: usize, rows: usize) -> usize {
-        8320 + n * 32 + n.div_ceil(32) * rows * 8
+        15_584 + n * 32 + n / 256 * rows * 8
     }
 
     /// Floats of `col_gemv_q8`'s scratch.

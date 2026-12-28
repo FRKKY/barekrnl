@@ -299,14 +299,65 @@ bool Add(const float* a, const float* b, float* out, std::size_t n,
   return true;
 }
 
-bool GdpConv(const float* x, std::uint32_t ldx, float* hist, const float* w,
-             float* out, std::uint32_t rows, float* snap,
-             std::uint32_t tree_mode, hipStream_t stream) {
-  if (rows == 0 || !Fit({ldx, rows}) || !TreeFits(tree_mode, rows) ||
-      (tree_mode != 0 && snap == nullptr))
+bool GdpDecodeFused(const float* proj, std::uint32_t ld_proj, float* hist,
+                    const float* w, float* conv, std::uint32_t rows,
+                    std::uint32_t tree_mode, const float* a,
+                    const float* dt_bias, float* beta, float* g, float* state,
+                    float* out, std::uint32_t ldo, const float* norm, float eps,
+                    std::uint32_t* sync, float* delta, hipStream_t stream) {
+  static_assert(hipk::kGdpSyncWords == 26);
+  // The projection row: conv channels, gate, alpha, beta.
+  constexpr int kGate = 16896, kAlpha = 18432, kBeta = 18456;
+  if (rows == 0 || rows > 16 || !Fit({ld_proj, ldo}) ||
+      !TreeFits(tree_mode, rows) || (tree_mode != 0 && delta == nullptr))
     return false;
-  hipk::GdpConv(stream, x, I(ldx), hist, w, out, I(kGdpChannels), I(rows), snap,
-                I(tree_mode));
+  return hipk::GdpDecodeFused(stream, proj, I(ld_proj), hist, w, conv,
+                              I(kGdpChannels), I(rows), I(tree_mode), kAlpha,
+                              kBeta, a, dt_bias, beta, g, state, out, I(ldo),
+                              proj + kGate, I(ld_proj), norm, eps, sync,
+                              hipk::GdpReplay{}, delta);
+}
+
+bool GdpSettle(float* const* state, float* const* hist, std::uint32_t count,
+               const float* log, std::uint32_t row0, std::uint32_t n,
+               std::uint32_t path, hipStream_t stream) {
+  constexpr std::size_t kRows = 16;
+  if (count == 0 || count > hipk::GdpSettleList::kMax || n == 0 || n > 8)
+    return false;
+  for (std::uint32_t i = 0; i < n; ++i)
+    if (std::size_t{row0} + ((path >> (4 * i)) & 15u) >= kRows)
+      return false;
+  // The kernel only reads the log.
+  float* p = const_cast<float*>(log);
+  hipk::GdpSettleList list;
+  list.replay.log.proj = p + row0 * hipk::kGdpLogProj;
+  p += kRows * hipk::kGdpLogProj;
+  list.replay.log.conv = p + row0 * hipk::kGdpLogConv;
+  p += kRows * hipk::kGdpLogConv;
+  list.replay.log.delta = p + row0 * hipk::kGdpLogDelta;
+  p += kRows * hipk::kGdpLogDelta;
+  list.replay.log.g = p + row0 * hipk::kGdpLogG;
+  list.replay.n = I(n);
+  list.replay.path = path;
+  list.log_stride = kRows * (hipk::kGdpLogProj + hipk::kGdpLogConv +
+                             hipk::kGdpLogDelta + hipk::kGdpLogG);
+  static_assert(kRows * (hipk::kGdpLogProj + hipk::kGdpLogConv +
+                         hipk::kGdpLogDelta + hipk::kGdpLogG) ==
+                640896);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    list.state[i] = state[i];
+    list.hist[i] = hist[i];
+  }
+  list.n = I(count);
+  hipk::GdpSettle(stream, list);
+  return true;
+}
+
+bool GdpConv(const float* x, std::uint32_t ldx, float* hist, const float* w,
+             float* out, std::uint32_t rows, hipStream_t stream) {
+  if (rows == 0 || !Fit({ldx, rows}))
+    return false;
+  hipk::GdpConv(stream, x, I(ldx), hist, w, out, I(kGdpChannels), I(rows));
   return true;
 }
 
@@ -333,13 +384,20 @@ bool GdpPrep(const float* proj, std::uint32_t ld_proj, std::uint32_t alpha_off,
 }
 
 bool GdpRecur(float* state, const float* conv_out, const float* beta,
-              const float* g, float* out, std::uint32_t rows, float* snap,
-              std::uint32_t ldo, std::uint32_t tree_mode, hipStream_t stream) {
-  if (rows == 0 || !Fit({ldo, rows}) || !TreeFits(tree_mode, rows) ||
-      (tree_mode != 0 && snap == nullptr))
+              const float* g, float* out, std::uint32_t rows,
+              std::uint32_t ldo, hipStream_t stream) {
+  if (rows == 0 || !Fit({ldo, rows}))
     return false;
-  hipk::GdpRecur(stream, state, conv_out, beta, g, out, I(rows), snap, I(ldo),
-                 nullptr, I(tree_mode));
+  hipk::GdpRecur(stream, state, conv_out, beta, g, out, I(rows), I(ldo));
+  return true;
+}
+
+bool GdpRecurPrefill(float* state, const float* conv_out, const float* beta,
+                     const float* g, float* out, std::uint32_t rows,
+                     std::uint32_t ldo, hipStream_t stream) {
+  if (rows == 0 || !Fit({ldo, rows}))
+    return false;
+  hipk::GdpRecurPrefill(stream, state, conv_out, beta, g, out, I(rows), I(ldo));
   return true;
 }
 
@@ -352,8 +410,8 @@ bool GdpRecurCaptured(float* state, const float* conv_out, const float* beta,
   if (rows == 0 || captures == 0 || !Fit({ldo, rows}) ||
       !CapturesOf(capture_rows, dst, captures, rows, cap))
     return false;
-  hipk::GdpRecur(stream, state, conv_out, beta, g, out, I(rows), nullptr,
-                 I(ldo), &cap);
+  hipk::GdpRecurPrefill(stream, state, conv_out, beta, g, out, I(rows), I(ldo),
+                        &cap);
   return true;
 }
 
