@@ -1389,6 +1389,63 @@ requires = ["m >= 1", "n >= 1"]
 probes = [{ ids = 5, m = 1536, n = 9 }]
 
 [[launcher]]
+name = "sign_scores_chunk_top_lanes"
+cpp = "flat::SignScoresChunkTopLanes"
+returns = "supported"
+doc = "sign_scores_chunk_top of each of `lanes` rows of x, reading the signs once for all of them."
+params = [
+  { name = "bits", kind = "in", elem = "u32", len = "n * 48" },
+  { name = "scale", kind = "in", elem = "f32", len = "n" },
+  { name = "dims", kind = "indices", signed = true, len = "1536", below = "3072" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(lanes - 1) * ldx + 3072" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "per_chunk", kind = "scalar", type = "u32" },
+  { name = "ids", kind = "indices_out", signed = true, len = "lanes * ((n + 2047) / 2048 * per_chunk)", below = "n" },
+]
+requires = ["n >= 2", "n % 2 == 0", "ldx >= 3072", "lanes >= 1", "lanes <= 8", "per_chunk >= 1", "per_chunk <= 2048"]
+probes = [{ n = 262144, ldx = 3072, lanes = 3, per_chunk = 16, dims = 8 }]
+
+[[launcher]]
+name = "gather_gemv_q8_lanes"
+cpp = "flat::GatherGemvQ8Lanes"
+returns = "supported"
+doc = "gather_gemv_q8 of each of `lanes` rows of x with its own m rows of the matrix."
+params = [
+  { name = "qs", kind = "in", elem = "bytes", len = "(n - 1) * ldq + k" },
+  { name = "d", kind = "in", elem = "f16", len = "n * (k / 32)" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ldq", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "indices", signed = true, len = "lanes * m", below = "n" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(lanes - 1) * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "lanes * m" },
+  { name = "n", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "k >= 32", "k % 32 == 0", "ldq >= k", "ldx >= k", "m >= 1", "lanes >= 1", "lanes <= 16"]
+probes = [{ k = 3072, ldq = 3328, rows = 8, m = 2048, ldx = 3072, lanes = 3, n = 9 }]
+
+[[launcher]]
+name = "shortlist_pick_lanes"
+cpp = "flat::ShortlistPickLanes"
+returns = "supported"
+doc = "shortlist_pick of each of `lanes` rows of m logits and ids."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "lanes * m" },
+  { name = "ids", kind = "indices", signed = true, len = "lanes * m", below = "n" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "token", kind = "out", elem = "i32", len = "lanes" },
+  { name = "prob", kind = "out", elem = "f32", len = "lanes" },
+  { name = "n", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["m >= 1", "n >= 1", "lanes >= 1", "lanes <= 16"]
+probes = [{ ids = 5, m = 2048, lanes = 3, n = 9 }]
+
+[[launcher]]
 name = "argmax_rows"
 cpp = "flat::ArgmaxRows"
 returns = "supported"

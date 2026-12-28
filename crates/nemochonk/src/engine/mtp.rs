@@ -5,8 +5,7 @@
 //! draft computes a whole row.
 
 use barekrnl_hip::{
-    DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, PinnedBuffer,
-    Stream,
+    DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, PinnedBuffer, Stream,
 };
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
@@ -17,7 +16,7 @@ use crate::state_layout::MtpState;
 
 use super::block::{InputRows, KeyLane, Model, store_keys};
 use super::ops::{Kind, STORE};
-use super::scratch::{EMBD, LD, LD_HID, MAX_VERIFY_ROWS, Rows, VOCAB, indices};
+use super::scratch::{EMBD, LD, LD_HID, MAX_BATCH, MAX_VERIFY_ROWS, Rows, VOCAB, indices};
 use super::step::{self, StepWork, Steps};
 use super::{Engine, Session};
 
@@ -311,9 +310,13 @@ impl Model {
 
 /// What drafts and screened verifications run on, besides a step's rows.
 pub(crate) struct Drafts {
-    /// The head's hidden row of each draft step `[8][3072]`.
+    /// The head's hidden rows of each draft step `[8][MAX_BATCH][3072]`.
     hidden: DeviceBuffer<f32>,
-    /// The head rows a draft rescores, and their logits.
+    /// The sessions of those rows, step by step.
+    order: Vec<Vec<u64>>,
+    /// The hidden rows a step of several sessions reads.
+    input: DeviceBuffer<f32>,
+    /// The head rows each session's draft rescores, and their logits.
     shortlist: DeviceIndices,
     logits: DeviceBuffer<f32>,
     ids: DeviceBuffer<i32>,
@@ -327,18 +330,21 @@ impl Drafts {
     pub fn new(stream: &Stream) -> Result<Self> {
         let screen = sizes::screen_scratch_bytes(VOCAB, sizes::SCREEN_ROWS);
         Ok(Self {
-            hidden: stream.alloc_persistent(MAX_VERIFY_ROWS * EMBD)?,
-            shortlist: indices(stream, SHORTLIST, VOCAB)?,
-            logits: stream.alloc_persistent(SHORTLIST)?,
-            ids: stream.alloc_persistent(MAX_DRAFT_TOP)?,
-            values: stream.alloc_persistent(MAX_DRAFT_TOP)?,
+            hidden: stream.alloc_persistent(MAX_VERIFY_ROWS * MAX_BATCH * EMBD)?,
+            order: Vec::new(),
+            input: stream.alloc_persistent(MAX_BATCH * EMBD)?,
+            shortlist: indices(stream, MAX_BATCH * SHORTLIST, VOCAB)?,
+            logits: stream.alloc_persistent(MAX_BATCH * SHORTLIST)?,
+            ids: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH))?,
+            values: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH))?,
             screen: stream.alloc_persistent(screen)?,
             rows: PinnedBuffer::zeroed(MAX_VERIFY_ROWS * VOCAB)?,
         })
     }
 
     pub fn bytes(&self) -> usize {
-        let words = self.hidden.len() + 2 * SHORTLIST + 2 * MAX_DRAFT_TOP;
+        let words =
+            self.hidden.len() + self.input.len() + 2 * self.logits.len() + 2 * self.ids.len();
         words * size_of::<f32>() + self.screen.len()
     }
 }
@@ -359,23 +365,36 @@ impl Engine {
     /// runs the row after it from step i - 1's hidden row and `token`, its
     /// draft; the pass that verifies the drafts writes that row again.
     pub fn draft_greedy(&mut self, s: &mut Session, token: i32, step: usize) -> Result<DraftPick> {
-        self.draft(s, token, step)?;
+        Ok(self.draft_greedy_batch(&mut [s], &[token], step)?[0])
+    }
+
+    /// [`Self::draft_greedy`] of several sessions in one pass
+    /// (`MtpDraftGreedyBatch`). A session of step i > 0 was in step i - 1.
+    pub fn draft_greedy_batch(
+        &mut self,
+        sessions: &mut [&mut Session],
+        tokens: &[i32],
+        step: usize,
+    ) -> Result<Vec<DraftPick>> {
+        self.draft(sessions, tokens, step)?;
         let (stream, Some(drafts)) = (&self.model.stream, &mut self.drafts) else {
             return invalid("no MTP head loaded");
         };
-        launched(k::shortlist_pick(
+        let n = sessions.len();
+        launched(k::shortlist_pick_lanes(
             stream,
             drafts.logits.as_slice(),
             drafts.shortlist.view(),
             SHORTLIST as u32,
+            n as u32,
             drafts.ids.as_mut_slice(),
             drafts.values.as_mut_slice(),
             VOCAB,
         ))?;
-        let (mut token, mut prob) = ([0], [0.0]);
-        stream.download(drafts.ids.slice(0..1), &mut token)?;
-        stream.download(drafts.values.slice(0..1), &mut prob)?;
-        Ok(DraftPick { token: token[0], prob: prob[0] })
+        let (mut ids, mut probs) = (vec![0; n], vec![0.0; n]);
+        stream.download(drafts.ids.slice(0..n), &mut ids)?;
+        stream.download(drafts.values.slice(0..n), &mut probs)?;
+        Ok(ids.into_iter().zip(probs).map(|(token, prob)| DraftPick { token, prob }).collect())
     }
 
     /// Draft step `step`'s `count` best tokens and their logits, best first
@@ -390,7 +409,7 @@ impl Engine {
         if !(1..=MAX_DRAFT_TOP).contains(&count) {
             return invalid("draft top count out of range");
         }
-        self.draft(s, token, step)?;
+        self.draft(&mut [s], &[token], step)?;
         let (stream, Some(drafts)) = (&self.model.stream, &mut self.drafts) else {
             return invalid("no MTP head loaded");
         };
@@ -417,88 +436,139 @@ impl Engine {
         Ok((ids, logits))
     }
 
-    /// Runs the MTP row of a draft step and rescores the shortlist of its
-    /// head (`MtpDraft`).
-    fn draft(&mut self, s: &mut Session, token: i32, step: usize) -> Result<()> {
-        self.check_free(s)?;
+    /// Runs each session's MTP row of a draft step and rescores the
+    /// shortlist of its head (`MtpDraft`, `MtpDraftBatch`).
+    fn draft(&mut self, sessions: &mut [&mut Session], tokens: &[i32], step: usize) -> Result<()> {
+        let n = sessions.len();
+        if n == 0 || n > MAX_BATCH || tokens.len() != n {
+            return invalid("draft batch size");
+        }
+        for s in &*sessions {
+            self.check_free(s)?;
+        }
         if self.steps.verifying() {
             return invalid("a draft before the last verification was accepted");
         }
         let (m, Steps { rows: r, work: step_work, .. }) = (&self.model, &mut self.steps);
-        let (Some(head), Some(drafts), Some(state)) = (&m.mtp, &mut self.drafts, &mut s.mtp) else {
+        let (Some(head), Some(drafts)) = (&m.mtp, &mut self.drafts) else {
             return invalid("no MTP head loaded");
         };
-        if step >= MAX_VERIFY_ROWS || s.pos == 0 {
+        if step >= MAX_VERIFY_ROWS || step > drafts.order.len() {
             return invalid("MTP draft step out of range");
         }
-        let pos = s.pos - 1 + step;
-        if pos >= m.max_context {
-            return fail("context full");
-        }
-        if step == 0 && state.rows != s.pos - 1 {
-            return invalid("MTP rows behind the session");
-        }
-        state.regions.back(pos, pos + 1)?;
-        r.upload_tokens(&m.stream, &[token])?;
-        let hidden = match step {
-            0 => state.h_last.as_slice(),
-            _ => drafts.hidden.slice((step - 1) * EMBD..step * EMBD),
+        let row = |step: usize, lane: usize| {
+            let at = step * MAX_BATCH + lane;
+            at * EMBD..(at + 1) * EMBD
         };
-        let hidden = Hidden::Of(hidden);
-        head.enter(m, Kind::Step, r, MtpRows { pos, rows: 1, token: 0, hidden, input: &[] })?;
-        let lane = KeyLane { keys: &mut state.keys, row0: 0, rows: 1, pos0: pos, tree: 0 };
-        let out = drafts.hidden.slice_mut(step * EMBD..(step + 1) * EMBD);
-        head.row(m, r, step_work, lane, out)?;
-        if step == 0 {
-            state.rows = s.pos;
+        // Where each session's input hidden row is.
+        let mut sources = Vec::with_capacity(n);
+        for s in &*sessions {
+            let Some(state) = &s.mtp else {
+                return invalid("no MTP head loaded");
+            };
+            if s.pos == 0 {
+                return invalid("MTP draft step out of range");
+            }
+            if s.pos - 1 + step >= m.max_context {
+                return fail("context full");
+            }
+            if step == 0 {
+                if state.rows != s.pos - 1 {
+                    return invalid("MTP rows behind the session");
+                }
+                sources.push(state.h_last.as_slice());
+                continue;
+            }
+            let Some(lane) = drafts.order[step - 1].iter().position(|&id| id == s.id) else {
+                return invalid("a draft skips a step");
+            };
+            sources.push(drafts.hidden.slice(row(step - 1, lane)));
         }
-        head.shortlist(m, drafts, step)
+        let hidden = if let [only] = sources[..] {
+            only
+        } else {
+            let (mut targets, mut rest) = (Vec::with_capacity(n), drafts.input.as_mut_slice());
+            for _ in 0..n {
+                let (target, after) = rest.split_at(EMBD);
+                targets.push(target);
+                rest = after;
+            }
+            step::copy_all(m, &sources, &mut targets)?;
+            drafts.input.slice(0..n * EMBD)
+        };
+        r.upload_tokens(&m.stream, tokens)?;
+        // Without input rows an entered row does not depend on its position.
+        let entered = MtpRows { pos: 0, rows: n, token: 0, hidden: Hidden::Of(hidden), input: &[] };
+        head.enter(m, Kind::Step, r, entered)?;
+        drafts.order.truncate(step);
+        drafts.order.push(sessions.iter().map(|s| s.id).collect());
+        let mut lanes = Vec::with_capacity(n);
+        for (row0, s) in sessions.iter_mut().enumerate() {
+            let Some(state) = &mut s.mtp else {
+                return invalid("no MTP head loaded");
+            };
+            let pos0 = s.pos - 1 + step;
+            state.regions.back(pos0, pos0 + 1)?;
+            if step == 0 {
+                state.rows = s.pos;
+            }
+            lanes.push(KeyLane { keys: &mut state.keys, row0, rows: 1, pos0, tree: 0 });
+        }
+        let out = drafts.hidden.slice_mut(row(step, 0).start..row(step, n - 1).end);
+        head.row(m, r, step_work, &mut lanes, out)?;
+        head.shortlist(m, drafts, step, n)
     }
 }
 
 impl MtpHead {
-    /// The block of one entered row, and its normed output to `out`
-    /// (`MtpRows` past its input).
+    /// The block of the entered rows, one a lane, and their normed outputs
+    /// `[lanes][3072]` to `out` (`MtpRows` past its input).
     fn row(
         &self,
         m: &Model,
         r: &mut Rows,
         step_work: &mut StepWork,
-        lane: KeyLane<'_>,
+        lanes: &mut [KeyLane<'_>],
         out: DeviceSliceMut<'_, f32>,
     ) -> Result<()> {
         let (stream, arena, work): (_, &Arena, _) = (&m.stream, &self.block.arena, &mut r.work);
-        step::attention(m, arena, work, step_work, &self.block.mqa, &mut [lane], 1)?;
+        let n = lanes.len();
+        step::attention(m, arena, work, step_work, &self.block.mqa, lanes, n)?;
         // The residual is `mixed`: the input `fed` and the mixer's output.
-        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), LD))?;
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), n * LD))?;
         let norm = arena.floats(self.block.ffn_norm)?;
-        rms_norm(m, work.mixed.as_slice(), norm, work.xf.as_mut_slice(), 1)?;
+        rms_norm(m, work.mixed.as_slice(), norm, work.xf.as_mut_slice(), n)?;
         let norm = arena.floats(self.block.moe.pre_exp_norm)?;
-        rms_norm(m, work.fed.as_slice(), norm, work.xs.as_mut_slice(), 1)?;
-        step::experts(m, arena, work, step_work, &self.block.moe, 1)?;
-        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), LD))?;
+        rms_norm(m, work.fed.as_slice(), norm, work.xs.as_mut_slice(), n)?;
+        step::experts(m, arena, work, step_work, &self.block.moe, n)?;
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), n * LD))?;
         let norm = arena.floats(self.block.head_norm)?;
-        rms_norm(m, work.mixed.as_slice(), norm, out, 1)
+        let (ld, dim, eps) = (LD as u32, EMBD as u32, m.config.rms_eps);
+        let x = work.mixed.as_slice();
+        launched(k::rms_norm(stream, x, ld, norm, Some(out), None, dim, dim, n as u32, eps))
     }
 
-    /// The head rows the signs rank best for draft step `step`'s hidden
-    /// row, and their Q8 logits.
-    fn shortlist(&self, m: &Model, drafts: &mut Drafts, step: usize) -> Result<()> {
+    /// The head rows the signs rank best for each of draft step `step`'s
+    /// `lanes` hidden rows, and their Q8 logits.
+    fn shortlist(&self, m: &Model, drafts: &mut Drafts, step: usize, lanes: usize) -> Result<()> {
         const PER_CHUNK: usize = SHORTLIST / (VOCAB / sizes::SHORTLIST_CHUNK);
         let Drafts { hidden, shortlist, logits, .. } = drafts;
-        let hidden = hidden.slice(step * EMBD..(step + 1) * EMBD);
-        launched(k::sign_scores_chunk_top(
+        let (row0, embd, n) = (step * MAX_BATCH, EMBD as u32, lanes as u32);
+        let hidden = hidden.slice(row0 * EMBD..(row0 + lanes) * EMBD);
+        launched(k::sign_scores_chunk_top_lanes(
             &m.stream,
             self.signs.bits.view(),
             self.signs.scale.view(),
             self.signs.dims.view(),
             VOCAB as u32,
             hidden,
+            embd,
+            n,
             PER_CHUNK as u32,
             shortlist.view_mut(),
         ))?;
         let head = m.trunk.arena.q8(m.trunk.output)?;
-        launched(k::gather_gemv_q8(
+        launched(k::gather_gemv_q8_lanes(
             &m.stream,
             head.qs,
             head.d,
@@ -507,6 +577,8 @@ impl MtpHead {
             shortlist.view(),
             SHORTLIST as u32,
             hidden,
+            embd,
+            n,
             logits.as_mut_slice(),
             VOCAB,
         ))

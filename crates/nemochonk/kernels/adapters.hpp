@@ -301,6 +301,20 @@ bool GatherGemvQ8(const void* qs, const void* d, std::uint32_t k,
 bool ShortlistPick(const float* logits, const std::int32_t* ids,
                    std::uint32_t m, std::int32_t* token, float* prob,
                    hipStream_t stream);
+/// The three above for `lanes` rows, x + l ldx of row l; its ids, logits and
+/// picks follow those of the row before.
+bool SignScoresChunkTopLanes(const std::uint32_t* bits, const float* scale,
+                             const std::int32_t* dims, std::uint32_t n,
+                             const float* x, std::uint32_t ldx,
+                             std::uint32_t lanes, std::uint32_t per_chunk,
+                             std::int32_t* ids, hipStream_t stream);
+bool GatherGemvQ8Lanes(const void* qs, const void* d, std::uint32_t k,
+                       std::uint32_t ldq, const std::int32_t* rows,
+                       std::uint32_t m, const float* x, std::uint32_t ldx,
+                       std::uint32_t lanes, float* y, hipStream_t stream);
+bool ShortlistPickLanes(const float* logits, const std::int32_t* ids,
+                        std::uint32_t m, std::uint32_t lanes,
+                        std::int32_t* token, float* prob, hipStream_t stream);
 /// MapIds; an index outside [0, m) (TopRow's 0x7FFFFFFF for a row with fewer
 /// than k non-NaN values) maps as 0.
 bool MapIds(const std::int32_t* table, std::uint32_t m, std::int32_t* idx,

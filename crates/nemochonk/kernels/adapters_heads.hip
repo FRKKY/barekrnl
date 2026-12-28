@@ -10,6 +10,7 @@
 
 #include "crates/nemochonk/hip/nemochonk_draft_head.hpp"
 #include "crates/nemochonk/hip/nemochonk_head_screen.hpp"
+#include "crates/nemochonk/hip/nemochonk_mega_batch.hpp"
 #include "crates/nemochonk/hip/nemochonk_sparse_gemv.hpp"
 #include "crates/nemochonk/kernels/adapters.hpp"
 
@@ -98,6 +99,43 @@ bool ShortlistPick(const float* logits, const std::int32_t* ids,
   if (m == 0 || !Fit({m}))
     return false;
   hipk::ShortlistPick(stream, logits, ids, I(m), token, prob);
+  return true;
+}
+
+bool SignScoresChunkTopLanes(const std::uint32_t* bits, const float* scale,
+                             const std::int32_t* dims, std::uint32_t n,
+                             const float* x, std::uint32_t ldx,
+                             std::uint32_t lanes, std::uint32_t per_chunk,
+                             std::int32_t* ids, hipStream_t stream) {
+  if (n == 0 || n % 2 != 0 || per_chunk == 0 || per_chunk > 2048 ||
+      lanes == 0 || lanes > hipk::kSignMaxLanes ||
+      !Fit({std::size_t{n} + 2047, ldx}))
+    return false;
+  const hipk::SignMatrix w{
+      .bits = bits, .scale = scale, .dims = dims, .n = I(n)};
+  hipk::SignScoresChunkTopLanes(stream, w, x, I(ldx), I(lanes), I(per_chunk),
+                                ids, I((n + 2047) / 2048 * per_chunk));
+  return true;
+}
+
+bool GatherGemvQ8Lanes(const void* qs, const void* d, std::uint32_t k,
+                       std::uint32_t ldq, const std::int32_t* rows,
+                       std::uint32_t m, const float* x, std::uint32_t ldx,
+                       std::uint32_t lanes, float* y, hipStream_t stream) {
+  if (m == 0 || k == 0 || k % 32 != 0 || lanes == 0 || lanes > 16 ||
+      !Fit({k, ldq, ldx, std::size_t{m} * lanes}))
+    return false;
+  hipk::GatherGemvQ8Lanes(stream, Q8(qs, d, 0, k, ldq), rows, I(m), x, I(ldx),
+                          I(lanes), y);
+  return true;
+}
+
+bool ShortlistPickLanes(const float* logits, const std::int32_t* ids,
+                        std::uint32_t m, std::uint32_t lanes,
+                        std::int32_t* token, float* prob, hipStream_t stream) {
+  if (m == 0 || lanes == 0 || lanes > 16 || !Fit({std::size_t{m} * lanes}))
+    return false;
+  hipk::ShortlistPickLanes(stream, logits, ids, I(m), I(lanes), token, prob);
   return true;
 }
 

@@ -428,7 +428,7 @@ pub(crate) fn argmax(
 }
 
 /// Copies each source over its target, in as few launches as hold them.
-fn copy_all(
+pub(crate) fn copy_all(
     m: &Model,
     sources: &[DeviceSlice<'_, f32>],
     targets: &mut [DeviceSliceMut<'_, f32>],
