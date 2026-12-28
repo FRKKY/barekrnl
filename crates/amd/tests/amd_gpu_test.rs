@@ -34,7 +34,7 @@ fn test_hip_kernels_parity_and_roofline_if_gpu_present() {
     } else if Path::new("../../build/hsaco").exists() {
         Path::new("../../build/hsaco")
     } else {
-        panic!("build/hsaco missing — run sync-bosgame.sh build-kernels first");
+        panic!("build/hsaco missing — run scripts/build-kernels.sh first");
     };
     let rt = HipRuntime::init(Some(hsaco_dir)).expect("HipRuntime::init");
     assert!(rt.is_available());
