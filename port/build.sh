@@ -35,7 +35,7 @@ rustup toolchain install stable --profile minimal
 
 port/prefix.sh "$ROCM" "$CUDA" "$DEPS"
 "$ROCM/bin/hipcc" -std=c++20 -O2 port/shim-test.cu -o "$OUT/shim-test" -L"$ROCM/lib" -lcudart -Wl,-rpath,'$ORIGIN/lib'
-"$ROCM/bin/hipcc" -std=c++20 -O2 port/probe/create.cu -o "$OUT/create-probe" -L"$ROCM/lib" -lcudart -lcuda -Wl,-rpath,'$ORIGIN/lib'
+"$ROCM/bin/hipcc" -std=c++20 -O2 port/probe/create.cu -o "$OUT/create-probe" -L"$ROCM/lib" -lcudart -L"$ROCM/stubs" -lcuda -Wl,-rpath,'$ORIGIN/lib'
 rm -rf nvidia && python3 port/translate.py nvidia && cp -r nvidia/crates . && rm -r nvidia
 export ROCM_PATH=$ROCM
 cargo +stable build --locked --release -p barekrnl-nemochonk -p barekrnl-serve -p barekrnl-score
