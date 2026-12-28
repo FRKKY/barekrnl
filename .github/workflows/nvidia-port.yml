@@ -1,0 +1,28 @@
+# Compiles the kernels for NVIDIA, so that they can be tested on Colab GPUs.
+# Runs only from this branch.
+name: nvidia port
+on:
+  push:
+    branches: [bench/nvidia-port]
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p ~/cuda ~/deps && cd ~/deps
+          get() { curl -fsSL -o a.tar.xz "https://developer.download.nvidia.com/compute/cuda/redist/$1"; echo "$2  a.tar.xz" | sha256sum -c -; tar -xJf a.tar.xz --strip-components=1 -C ~/cuda; }
+          get cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.8.93-archive.tar.xz 9961b3484b6b71314063709a4f9529654f96782ad39e72bf1e00f070db8210d3
+          get cuda_cudart/linux-x86_64/cuda_cudart-linux-x86_64-12.8.90-archive.tar.xz 8d566b5fe745c46842dc16945cf36686227536decd2302c372be86da37faca68
+          git init -q hipother && git -C hipother fetch -q --depth 1 https://github.com/ROCm/hipother.git a318b6d73a513139e1d68c48c398ad5edf886499 && git -C hipother checkout -q FETCH_HEAD
+          git clone -q --depth 1 https://github.com/ROCm/HIP.git && git -C HIP rev-parse HEAD
+          printf '#pragma once\n#define HIP_VERSION_MAJOR 7\n#define HIP_VERSION_MINOR 16\n#define HIP_VERSION_PATCH 0\n#define HIP_VERSION 71600000\n' > HIP/include/hip/hip_version.h
+          curl -fsSL -o llvm.sh https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 20 > llvm.log 2>&1 || { tail llvm.log; exit 1; }
+      - run: python3 port/check.py ~/cuda ~/deps
+      - uses: actions/upload-artifact@v4
+        with:
+          name: port-report
+          path: port-report.json
