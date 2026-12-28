@@ -110,7 +110,9 @@ fn percentile(values: &mut [f64], part: f64) -> f64 {
     values[(part * (values.len() - 1) as f64).round() as usize]
 }
 
-fn report(replies: &[Reply]) -> Value {
+/// `asked`: the tokens the plan wants. A model may end a reply sooner, so
+/// times compare only between runs that wrote about as many.
+fn report(replies: &[Reply], asked: u64) -> Value {
     let mut waits: Vec<f64> = replies.iter().map(|r| r.first - r.asked).collect();
     let mut times: Vec<f64> = replies.iter().map(|r| r.last - r.asked).collect();
     let n = replies.len() as f64;
@@ -125,6 +127,7 @@ fn report(replies: &[Reply]) -> Value {
         "end_s": replies.iter().map(|r| r.last).fold(0.0, f64::max),
         "prompt_tokens": replies.iter().map(|r| r.prompt).sum::<u64>(),
         "cached_tokens": cached,
+        "asked_tokens": asked,
         "completion_tokens": replies.iter().map(|r| r.wrote).sum::<u64>(),
     })
 }
@@ -172,7 +175,8 @@ fn main() -> Result<()> {
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })?;
-    println!("{}", report(&replies.into_iter().flatten().collect::<Vec<_>>()));
+    let asked = plan.iter().map(|step| u64::from(step.reply)).sum();
+    println!("{}", report(&replies.into_iter().flatten().collect::<Vec<_>>(), asked));
     Ok(())
 }
 
@@ -212,8 +216,9 @@ mod tests {
             cached: Some(5),
             wrote: 2,
         };
-        let v = report(&[reply(0.0, 1.0, 2.0), reply(1.0, 4.0, 7.0)]);
+        let v = report(&[reply(0.0, 1.0, 2.0), reply(1.0, 4.0, 7.0)], 9);
         assert_eq!((&v["mean_request_s"], &v["end_s"]), (&json!(4.0), &json!(7.0)));
+        assert_eq!((&v["asked_tokens"], &v["completion_tokens"]), (&json!(9), &json!(4)));
         assert_eq!((&v["p95_first_text_s"], &v["cached_tokens"]), (&json!(3.0), &json!(10)));
     }
 }
