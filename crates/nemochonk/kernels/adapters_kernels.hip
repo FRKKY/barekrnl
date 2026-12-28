@@ -7,6 +7,7 @@
 #include <initializer_list>
 
 #include "crates/nemochonk/hip/nemochonk_kernels.hip"
+#include "crates/nemochonk/hip/nemochonk_mega_batch.hpp"
 #include "crates/nemochonk/kernels/adapters.hpp"
 
 namespace gufo::models::nemochonk::flat {
@@ -316,6 +317,60 @@ bool GdpDecodeFused(const float* proj, std::uint32_t ld_proj, float* hist,
                               kBeta, a, dt_bias, beta, g, state, out, I(ldo),
                               proj + kGate, I(ld_proj), norm, eps, sync,
                               hipk::GdpReplay{}, delta);
+}
+
+bool GdpBatchMega(const void* qs, const void* d, std::uint32_t k,
+                  std::uint32_t ldq, const float* x, std::uint32_t ldx,
+                  float* proj, float* const* hist, float* const* state,
+                  const std::uint32_t* lane_rows, std::uint32_t lanes,
+                  std::uint32_t rows, const float* w, float* conv,
+                  const float* a, const float* dt_bias, float* beta, float* g,
+                  float* out, std::uint32_t ldo, const float* norm, float eps,
+                  std::uint32_t* sync, float* delta, hipStream_t stream) {
+  // The projection row: conv channels, gate, alpha, beta.
+  constexpr std::uint32_t kProj = 18528;
+  constexpr int kGate = 16896, kAlpha = 18432, kBeta = 18456;
+  if (lanes == 0 || lanes > hipk::kBatchMaxLanes || rows == 0 || rows > 16 ||
+      !Fit({k, ldq, ldx, ldo}) ||
+      hipk::GdpBatchSyncBytes() != 59 * sizeof(std::uint32_t))
+    return false;
+  hipk::GdpBatchArgs args;
+  std::uint32_t next = 0;
+  for (std::uint32_t l = 0; l < lanes; ++l) {
+    if (lane_rows[l] == 0 || lane_rows[l] > rows - next)
+      return false;
+    args.lane[l].hist = hist[l];
+    args.lane[l].state = state[l];
+    args.lane[l].row0 = I(next);
+    args.lane[l].rows = I(lane_rows[l]);
+    next += lane_rows[l];
+  }
+  if (next != rows)
+    return false;
+  args.rows = I(rows);
+  args.nlanes = I(lanes);
+  args.proj_w = Q8(qs, d, kProj, k, ldq);
+  args.x = x;
+  args.ldx = I(ldx);
+  args.proj = proj;
+  args.ld_proj = I(kProj);
+  args.conv_w = w;
+  args.conv = conv;
+  args.alpha_off = kAlpha;
+  args.beta_off = kBeta;
+  args.a = a;
+  args.dt_bias = dt_bias;
+  args.beta = beta;
+  args.g = g;
+  args.out = out;
+  args.ldo = I(ldo);
+  args.gate = proj + kGate;
+  args.ld_gate = I(kProj);
+  args.norm = norm;
+  args.eps = eps;
+  args.delta = delta;
+  args.sync = sync;
+  return hipk::GdpBatchMega(stream, args);
 }
 
 bool GdpSettle(float* const* state, float* const* hist, std::uint32_t count,

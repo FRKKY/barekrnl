@@ -50,6 +50,8 @@ pub mod sizes {
     pub const GDP_LOG_G: usize = GDP_LOG_DELTA + GDP_LOG_ROWS * GDP_DELTA;
     pub const GDP_LOG_FLOATS: usize = GDP_LOG_G + GDP_LOG_ROWS * GDP_HEADS;
     pub const GDP_SYNC_WORDS: usize = 26;
+    /// The counters of `gdp_batch`.
+    pub const GDP_BATCH_SYNC_WORDS: usize = 59;
 
     /// Attention: query heads, their width, and the one K/V head.
     pub const Q_HEADS: usize = 16;

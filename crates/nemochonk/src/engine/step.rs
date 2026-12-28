@@ -3,7 +3,7 @@
 //! once for all rows, and a session's rows have the bytes of a pass of their
 //! own.
 
-use barekrnl_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, PinnedBuffer};
+use barekrnl_hip::{DeviceBuffer, DeviceSlice, DeviceSliceMut, Launch, PinnedBuffer};
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
 
@@ -89,7 +89,8 @@ impl Steps {
     pub fn new(m: &Model) -> Result<Self> {
         let stream = &m.stream;
         let columns = sizes::col_gemv_scratch(EMBD, sizes::COL_GEMV_ROWS);
-        let mut sync = stream.alloc_persistent(sizes::GDP_SYNC_WORDS)?;
+        let words = sizes::GDP_SYNC_WORDS.max(sizes::GDP_BATCH_SYNC_WORDS);
+        let mut sync = stream.alloc_persistent(words)?;
         stream.fill_bytes(sync.as_mut_slice(), 0)?;
         Ok(Self {
             rows: Rows::resident(stream, Kind::Step, MAX_BATCH_ROWS, m.max_context)?,
@@ -508,6 +509,89 @@ impl StepLayers<'_, '_> {
     /// A Gated DeltaProduct block. A verification leaves the sessions'
     /// states as they are and logs its rows.
     fn recurrence(&mut self, m: &Model, work: &mut Work, il: usize, gdp: &Gdp) -> Result<()> {
+        let several = self.tree == 0 && self.lanes.len() > 1;
+        if !(several && self.recur_batch(m, work, il, gdp)?) {
+            self.recur_lanes(m, work, il, gdp)?;
+        }
+        let o = (work.phase.slice(work.mixer.o.all()), LD_GDP);
+        let to = (work.mixed.as_mut_slice(), LD);
+        m.trunk.arena.q8(gdp.out)?.mm(&m.stream, Kind::Step, o, to, self.rows, STORE)
+    }
+
+    /// The block up to its output product, all sessions in one launch; false
+    /// if the kernel leaves this shape to [`Self::recur_lanes`].
+    fn recur_batch(&mut self, m: &Model, work: &mut Work, il: usize, gdp: &Gdp) -> Result<bool> {
+        let (arena, spans, n) = (&m.trunk.arena, work.mixer, self.rows);
+        let (mut states, mut convs, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+        for lane in &mut self.lanes {
+            let BlockState::Gdp(state) = &mut lane.s.blocks[il] else {
+                return fail("session state of another model");
+            };
+            states.push(state.state.as_mut_slice());
+            convs.push(state.conv.as_mut_slice());
+            rows.push(lane.rows as u32);
+        }
+        let (proj, conv, g, delta, beta, o) = match self.log.as_deref_mut() {
+            Some(log) => {
+                let block = gdp.ordinal * sizes::GDP_LOG_FLOATS;
+                let part = |at: usize, width: usize| block + at..block + at + n * width;
+                let ([], [proj, conv, delta, g]) = log.views(
+                    [],
+                    [
+                        part(0, sizes::GDP_ROWS),
+                        part(sizes::GDP_LOG_CONV, sizes::GDP_CHANNELS),
+                        part(sizes::GDP_LOG_DELTA, sizes::GDP_DELTA),
+                        part(sizes::GDP_LOG_G, sizes::GDP_HEADS),
+                    ],
+                );
+                let ([], [beta, o]) = work.phase.views([], [spans.beta.all(), spans.o.all()]);
+                (proj, conv, g, Some(delta), beta, o)
+            }
+            None => {
+                let all = [
+                    spans.proj.all(),
+                    spans.conv.all(),
+                    spans.g.all(),
+                    spans.beta.all(),
+                    spans.o.all(),
+                ];
+                let ([], [proj, conv, g, beta, o]) = work.phase.views([], all);
+                (proj, conv, g, None, beta, o)
+            }
+        };
+        let w = arena.q8(gdp.proj)?;
+        let launch = k::gdp_batch(
+            &m.stream,
+            w.qs,
+            w.d,
+            w.k as u32,
+            w.ldq as u32,
+            work.xa.as_slice(),
+            LD as u32,
+            proj,
+            &mut convs,
+            &mut states,
+            &rows,
+            rows.len() as u32,
+            n as u32,
+            arena.floats(gdp.conv)?,
+            conv,
+            arena.floats(gdp.a)?,
+            arena.floats(gdp.dt_bias)?,
+            beta,
+            g,
+            o,
+            LD_GDP as u32,
+            arena.floats(gdp.norm)?,
+            m.config.rms_eps,
+            self.sync.as_mut_slice(),
+            delta,
+        )?;
+        Ok(launch == Launch::Launched)
+    }
+
+    /// The same, a launch per session.
+    fn recur_lanes(&mut self, m: &Model, work: &mut Work, il: usize, gdp: &Gdp) -> Result<()> {
         const ROW: usize = sizes::GDP_ROWS;
         let (stream, arena, spans, n) = (&m.stream, &m.trunk.arena, work.mixer, self.rows);
         let block = gdp.ordinal * sizes::GDP_LOG_FLOATS;
@@ -570,9 +654,7 @@ impl StepLayers<'_, '_> {
                 delta,
             ))?;
         }
-        let o = (work.phase.slice(spans.o.all()), LD_GDP);
-        let to = (work.mixed.as_mut_slice(), LD);
-        arena.q8(gdp.out)?.mm(stream, Kind::Step, o, to, n, STORE)
+        Ok(())
     }
 }
 

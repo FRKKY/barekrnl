@@ -93,6 +93,18 @@ bool GdpDecodeFused(const float* proj, std::uint32_t ld_proj, float* hist,
                     const float* dt_bias, float* beta, float* g, float* state,
                     float* out, std::uint32_t ldo, const float* norm, float eps,
                     std::uint32_t* sync, float* delta, hipStream_t stream);
+/// GdpBatchMega: the projection of all rows and GdpDecodeFused of every
+/// session in one launch. Session l has the next lane_rows[l] rows. Chains
+/// only; false for shapes the kernel leaves to separate launches. `sync` is
+/// 59 zeroed words, which the launch leaves zeroed.
+bool GdpBatchMega(const void* qs, const void* d, std::uint32_t k,
+                  std::uint32_t ldq, const float* x, std::uint32_t ldx,
+                  float* proj, float* const* hist, float* const* state,
+                  const std::uint32_t* lane_rows, std::uint32_t lanes,
+                  std::uint32_t rows, const float* w, float* conv,
+                  const float* a, const float* dt_bias, float* beta, float* g,
+                  float* out, std::uint32_t ldo, const float* norm, float eps,
+                  std::uint32_t* sync, float* delta, hipStream_t stream);
 /// Applies n logged rows, row0 + nibble i of `path`, to every block's state
 /// and history. A block's log is 16 rows of proj, of conv, of delta, of g.
 bool GdpSettle(float* const* state, float* const* hist, std::uint32_t count,

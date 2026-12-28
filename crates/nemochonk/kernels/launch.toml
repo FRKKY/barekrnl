@@ -44,6 +44,9 @@ flags = ["-O3", "-Wno-unused-command-line-argument"]
 path = "crates/nemochonk/hip/nemochonk_gdp_settle.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
+path = "crates/nemochonk/hip/nemochonk_mega_batch.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
 path = "crates/nemochonk/hip/nemochonk_mega_misc.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
@@ -618,6 +621,43 @@ requires = ["rows >= 1", "rows <= 16", "ld_proj >= 18528", "ldo >= 1536", "tree_
 probes = [
   { ld_proj = 18528, rows = 1, tree_mode = 0, ldo = 1600, eps = 1e-6, sync = 0 },
   { ld_proj = 18528, rows = 4, tree_mode = 2, ldo = 1600, eps = 1e-6, sync = 0, with = ["delta"] },
+]
+
+[[launcher]]
+name = "gdp_batch"
+cpp = "flat::GdpBatchMega"
+returns = "supported"
+doc = "The GDP projection of all rows and gdp_decode_fused of every session in one launch. Session l has the next lane_rows[l] rows, a chain. `delta` and `sync` as for gdp_decode_fused."
+params = [
+  { name = "qs", kind = "in", elem = "bytes", len = "18527 * ldq + k" },
+  { name = "d", kind = "in", elem = "f16", len = "18528 * (k / 32)" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ldq", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(rows - 1) * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "proj", kind = "out", elem = "f32", len = "rows * 18528" },
+  { name = "hist", kind = "inout", elem = "f32", list = "lanes", len = "50688" },
+  { name = "state", kind = "inout", elem = "f32", list = "lanes", len = "196608" },
+  { name = "lane_rows", kind = "scalar", type = "u32", list = "lanes" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "67584" },
+  { name = "conv", kind = "out", elem = "f32", len = "rows * 16896" },
+  { name = "a", kind = "in", elem = "f32", len = "24" },
+  { name = "dt_bias", kind = "in", elem = "f32", len = "24" },
+  { name = "beta", kind = "out", elem = "f32", len = "rows * 72" },
+  { name = "g", kind = "out", elem = "f32", len = "rows * 24" },
+  { name = "out", kind = "out", elem = "f32", len = "(rows - 1) * ldo + 1536" },
+  { name = "ldo", kind = "scalar", type = "u32" },
+  { name = "norm", kind = "in", elem = "f32", len = "1536" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "sync", kind = "inout", elem = "u32", len = "59" },
+  { name = "delta", kind = "out", elem = "f32", optional = true, len = "rows * 4608" },
+]
+requires = ["rows >= 1", "rows <= 16", "lanes >= 1", "lanes <= 16", "k >= 512", "k % 512 == 0", "ldq >= k", "ldx >= k", "ldo >= 1536"]
+probes = [
+  { k = 3072, ldq = 3328, ldx = 3136, lanes = 2, rows = 2, lane_rows = [1, 1], ldo = 1600, eps = 1e-6, sync = 0 },
+  { k = 3072, ldq = 3328, ldx = 3136, lanes = 2, rows = 5, lane_rows = [3, 2], ldo = 1600, eps = 1e-6, sync = 0, with = ["delta"] },
 ]
 
 [[launcher]]
