@@ -152,7 +152,6 @@ dependencies = [
 name = "barekrnl-decode"
 version = "0.1.0"
 dependencies = [
- "barekrnl-amd",
  "barekrnl-core",
  "half",
  "llguidance",
@@ -239,8 +238,13 @@ dependencies = [
 name = "barekrnl-serve"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "barekrnl-decode",
+ "barekrnl-nemochonk",
+ "clap",
+ "serde_json",
  "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
