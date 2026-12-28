@@ -80,3 +80,15 @@ BK T bk_atomic_load(const T* p, int order) { T v; __atomic_load(const_cast<T*>(p
 #define __hip_atomic_load(p, order, scope) bk_atomic_load(p, order)
 #define __hip_atomic_store(p, v, order, scope) __atomic_store_n(p, v, order)
 #define __hip_atomic_fetch_add(p, v, order, scope) __atomic_fetch_add(p, v, order)
+// The exchanges without a mask are gone since sm_70.
+template <class T> BK T bk_shfl(T v, int l) { return __shfl_sync(__activemask(), v, l); }
+template <class T> BK T bk_shfl_xor(T v, int n) { return __shfl_xor_sync(__activemask(), v, n); }
+template <class T> BK T bk_shfl_up(T v, int n) { return __shfl_up_sync(__activemask(), v, n); }
+template <class T> BK T bk_shfl_down(T v, int n) { return __shfl_down_sync(__activemask(), v, n); }
+#define __shfl bk_shfl
+#define __shfl_xor bk_shfl_xor
+#define __shfl_up bk_shfl_up
+#define __shfl_down bk_shfl_down
+#define __ballot(p) __ballot_sync(__activemask(), p)
+#define __any(p) __any_sync(__activemask(), p)
+#define __all(p) __all_sync(__activemask(), p)

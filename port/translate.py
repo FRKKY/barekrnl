@@ -5,7 +5,6 @@ code with the same result; one that has changed since is an error.
 """
 import pathlib
 import re
-import shutil
 import sys
 
 # File, start of the statement, its end, the replacement.
@@ -49,7 +48,7 @@ const auto dot = [&](int r, const float* k) {
 ]
 
 out = pathlib.Path(sys.argv[1])
-for d in ("crates/nemochonk/hip", "crates/nemochonk/kernels"):
+for d in ("crates/nemochonk/hip", "crates/nemochonk/kernels", "crates/nemochonk/vision"):
     for f in sorted(pathlib.Path(d).iterdir()):
         if f.suffix not in (".hip", ".hpp"):
             continue
