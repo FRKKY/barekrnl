@@ -361,12 +361,13 @@ impl Answer {
 async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let prepared = ask(&body).and_then(|ask| {
         let rendered = render_chat(&ask.messages, &ask.tools, &ask.options)?;
-        Ok((tokenize(&app.tokenizer, &rendered, &[])?.ids, ask))
+        Ok((tokenize(&app.tokenizer, &rendered, &[])?, ask))
     });
     let (prompt, ask) = match prepared {
         Ok(prepared) => prepared,
         Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
+    let (prompt, shared) = (prompt.ids, prompt.shared_prefix_tokens);
     if prompt.len() >= app.context {
         let why = format!("the prompt has {} tokens, the context {}", prompt.len(), app.context);
         return error(StatusCode::BAD_REQUEST, &why);
@@ -374,7 +375,11 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
     let mut answer = Answer::new(Arc::clone(&app), prompt.len());
     let (events, mut reply) = unbounded_channel();
     let max_tokens = ask.max_tokens.unwrap_or(app.context);
-    if app.requests.send(Request { prompt, max_tokens, sampling: ask.sampling, events }).is_err() {
+    if app
+        .requests
+        .send(Request { prompt, shared, max_tokens, sampling: ask.sampling, events })
+        .is_err()
+    {
         return error(StatusCode::SERVICE_UNAVAILABLE, "the model stopped");
     }
     if !ask.stream {

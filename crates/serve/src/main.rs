@@ -31,6 +31,9 @@ struct Args {
     /// Requests served at once.
     #[arg(long, default_value_t = MAX_BATCH, value_parser = sessions)]
     sessions: usize,
+    /// Host memory for the states of earlier prompts; 0 keeps none.
+    #[arg(long, default_value_t = 8192)]
+    cache_mib: usize,
 }
 
 fn sessions(text: &str) -> Result<usize, String> {
@@ -50,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::load(&trunk, Some(&mtp), Some(args.context))?;
     let context = engine.max_context();
     let model = NemoChonk::new(engine, Arc::clone(&tokenizer))?;
-    let mut scheduler = Scheduler::new(model, args.sessions)?;
+    let mut scheduler = Scheduler::new(model, args.sessions, args.cache_mib << 20)?;
     let (requests, queue) = channel();
     let worker = std::thread::spawn(move || scheduler.run(&queue));
     let app = router(App { name: args.name, context, tokenizer, requests });

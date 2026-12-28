@@ -8,21 +8,29 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use barekrnl_decode::SamplingParams;
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::cache::Cache;
+
 /// Prompt tokens of one pass, and of one slice of it beside writers.
 const PASS: usize = 2048;
 const SLICE: usize = 512;
 
 pub type Result<T> = std::result::Result<T, String>;
 
-/// What the scheduler needs of a model. Sessions only move forward: one can
-/// be continued or reset, not taken back.
+/// What the scheduler needs of a model. A session can be continued, reset or
+/// put where a saved one stood.
 pub trait Model {
     type Session;
+    type Saved;
     fn context(&self) -> usize;
     fn is_stop(&self, token: u32) -> bool;
     fn new_session(&mut self) -> Result<Self::Session>;
     /// Takes a session in any state back to its start.
     fn reset(&mut self, s: &mut Self::Session) -> Result<()>;
+    /// The state of a session that is not paused.
+    fn save(&mut self, s: &Self::Session) -> Result<Self::Saved>;
+    /// Puts a session in any state where the saved one stood.
+    fn load(&mut self, s: &mut Self::Session, saved: &Self::Saved) -> Result<()>;
+    fn saved_bytes(saved: &Self::Saved) -> usize;
     /// Runs prompt tokens, pausing between `slices` parts; true: all ran.
     /// `last`: they end the prompt.
     fn read(
@@ -52,6 +60,8 @@ pub struct Lane<'a, S> {
 
 pub struct Request {
     pub prompt: Vec<u32>,
+    /// Its first tokens that other conversations are likely to share.
+    pub shared: usize,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     /// Closing the other end cancels the request.
@@ -96,17 +106,25 @@ pub struct Scheduler<M: Model> {
     model: M,
     slots: Vec<Slot<M::Session>>,
     queue: VecDeque<Request>,
+    cache: Cache<M::Saved>,
     clock: u64,
 }
 
 impl<M: Model> Scheduler<M> {
-    pub fn new(mut model: M, slots: usize) -> Result<Self> {
+    /// Keeps up to `cache_bytes` of saved states in host memory.
+    pub fn new(mut model: M, slots: usize, cache_bytes: usize) -> Result<Self> {
         let mut made = Vec::new();
         for _ in 0..slots {
             let session = model.new_session()?;
             made.push(Slot { session, tokens: Vec::new(), job: None, used: 0 });
         }
-        Ok(Self { model, slots: made, queue: VecDeque::new(), clock: 0 })
+        Ok(Self {
+            model,
+            slots: made,
+            queue: VecDeque::new(),
+            cache: Cache::new(cache_bytes),
+            clock: 0,
+        })
     }
 
     /// Serves until every sender is gone and every request has ended.
@@ -167,21 +185,25 @@ impl<M: Model> Scheduler<M> {
                 if usable { ran } else { 0 }
             };
             let free = (0..self.slots.len()).filter(|&at| self.slots[at].job.is_none());
-            let best = free.max_by_key(|&at| {
-                let slot = &self.slots[at];
-                (cached(slot), std::cmp::Reverse(slot.used))
-            });
-            let Some(at) = best else { return };
-            let cached = cached(&self.slots[at]);
+            let Some(best) = free.clone().max_by_key(|&at| cached(&self.slots[at])) else { return };
+            let (ran, kept) = (cached(&self.slots[best]), self.cache.longest(&request.prompt));
+            // A session that does not help is the one unused for longest.
+            let oldest = free.min_by_key(|&at| self.slots[at].used).unwrap_or(best);
+            let at = if ran > 0 && ran >= kept { best } else { oldest };
             let Some(request) = self.queue.pop_front() else { return };
             self.clock += 1;
             self.slots[at].used = self.clock;
-            if cached == 0
-                && let Err(why) = self.clear(at)
-            {
+            let ready = match (ran, kept) {
+                (0, 0) => self.clear(at),
+                _ if kept > ran => self.load(at, &request.prompt),
+                _ => Ok(()),
+            };
+            if let Err(why) = ready {
+                self.abandon(at);
                 let _ = request.events.send(Event::Failed(why));
                 continue;
             }
+            let cached = ran.max(kept);
             let _ = request.events.send(Event::Started { cached });
             self.slots[at].job = Some(Job { request, paused: false, next: None, wrote: 0 });
         }
@@ -191,6 +213,15 @@ impl<M: Model> Scheduler<M> {
         let slot = &mut self.slots[at];
         slot.tokens.clear();
         self.model.reset(&mut slot.session)
+    }
+
+    fn load(&mut self, at: usize, prompt: &[u32]) -> Result<()> {
+        let slot = &mut self.slots[at];
+        slot.tokens.clear();
+        let (tokens, saved) = self.cache.get(prompt).ok_or("the saved state is gone")?;
+        self.model.load(&mut slot.session, saved)?;
+        slot.tokens.extend_from_slice(tokens);
+        Ok(())
     }
 
     /// Drops the slot's request with whatever its session was doing.
@@ -228,7 +259,12 @@ impl<M: Model> Scheduler<M> {
         let done = if job.paused {
             self.model.resume(session)?
         } else {
-            let end = prompt.len().min(tokens.len() + PASS);
+            let mut end = prompt.len().min(tokens.len() + PASS);
+            // Stop where the state is to be saved.
+            let shared = job.request.shared;
+            if (tokens.len() + 1..end).contains(&shared) && self.cache.wants(&prompt[..shared]) {
+                end = shared;
+            }
             let pass = &prompt[tokens.len()..end];
             let slices = if writers { pass.len().div_ceil(SLICE) } else { 1 };
             let done = self.model.read(session, pass, end == prompt.len(), slices)?;
@@ -236,6 +272,17 @@ impl<M: Model> Scheduler<M> {
             done
         };
         job.paused = !done;
+        let shared = tokens.len() == job.request.shared;
+        if done && (shared || tokens.len() == prompt.len()) && self.cache.wants(tokens) {
+            match self.model.save(session) {
+                Ok(saved) => {
+                    let bytes = M::saved_bytes(&saved);
+                    self.cache.insert(tokens.clone(), saved, bytes, shared);
+                }
+                // The reply does not need it.
+                Err(why) => eprintln!("state not saved: {why}"),
+            }
+        }
         if done && tokens.len() == prompt.len() {
             let first = self.model.first(session, &job.request.sampling)?;
             self.publish(at, &[first]);
@@ -326,6 +373,19 @@ mod tests {
 
     impl Model for Counter {
         type Session = Tape;
+        type Saved = Vec<u32>;
+        fn save(&mut self, s: &Tape) -> Result<Vec<u32>> {
+            assert_ne!(self.paused, Some(s.id));
+            Ok(s.ran.clone())
+        }
+        fn load(&mut self, s: &mut Tape, saved: &Vec<u32>) -> Result<()> {
+            self.reset(s)?;
+            s.ran.clone_from(saved);
+            Ok(())
+        }
+        fn saved_bytes(saved: &Vec<u32>) -> usize {
+            saved.len()
+        }
         fn context(&self) -> usize {
             10_000
         }
@@ -377,13 +437,13 @@ mod tests {
     }
 
     fn scheduler(slots: usize) -> Scheduler<Counter> {
-        Scheduler::new(Counter::default(), slots).unwrap()
+        Scheduler::new(Counter::default(), slots, 1 << 20).unwrap()
     }
 
     fn ask(s: &mut Scheduler<Counter>, prompt: Vec<u32>, max: usize) -> UnboundedReceiver<Event> {
         let (events, reply) = unbounded_channel();
         let sampling = SamplingParams::default();
-        s.queue.push_back(Request { prompt, max_tokens: max, sampling, events });
+        s.queue.push_back(Request { prompt, shared: 600, max_tokens: max, sampling, events });
         reply
     }
 
@@ -440,6 +500,21 @@ mod tests {
         let c = ask(&mut s, vec![5, 9], 1);
         finish(&mut s);
         assert_eq!(all(c)[0], Event::Started { cached: 0 });
+    }
+
+    #[test]
+    fn a_prompt_goes_on_from_the_longest_saved_start() {
+        let mut s = scheduler(1);
+        let cached = |s: &mut Scheduler<Counter>, more: &[u32]| {
+            let reply = ask(s, [&[7; 600], more].concat(), 3);
+            finish(s);
+            all(reply)[0].clone()
+        };
+        assert_eq!(cached(&mut s, &[1, 2]), Event::Started { cached: 0 });
+        // Another conversation with the same start.
+        assert_eq!(cached(&mut s, &[5]), Event::Started { cached: 600 });
+        // The first one's next prompt, its reply rewritten by the client.
+        assert_eq!(cached(&mut s, &[1, 2, 40, 41]), Event::Started { cached: 602 });
     }
 
     #[test]

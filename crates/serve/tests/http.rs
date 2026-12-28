@@ -20,6 +20,16 @@ struct Reciter {
 
 impl Model for Reciter {
     type Session = ();
+    type Saved = ();
+    fn save(&mut self, (): &()) -> Result<()> {
+        Ok(())
+    }
+    fn load(&mut self, (): &mut (), (): &()) -> Result<()> {
+        Ok(())
+    }
+    fn saved_bytes((): &()) -> usize {
+        0
+    }
     fn context(&self) -> usize {
         4096
     }
@@ -69,7 +79,7 @@ async fn chat_over_http() {
     let reply = tokenizer.encode(written.as_bytes(), true);
     let (total, stop) = (reply.len() as u64, tokenizer.eos_id().unwrap());
     assert_eq!(reply.last(), Some(&stop));
-    let mut scheduler = Scheduler::new(Reciter { reply, stop }, 2).unwrap();
+    let mut scheduler = Scheduler::new(Reciter { reply, stop }, 2, 0).unwrap();
     let (requests, queue) = channel();
     std::thread::spawn(move || scheduler.run(&queue));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -121,9 +121,24 @@ fn first_difference(a: &[i32], b: &[i32]) -> Option<usize> {
     if a == b { None } else { Some(a.iter().zip(b).take_while(|(x, y)| x == y).count()) }
 }
 
+/// A restored session must go on exactly as the one that was saved.
+fn restores(engine: &mut Engine, prompt: &[i32]) -> Result<bool> {
+    let (start, rest) = prompt.split_at(prompt.len() / 2);
+    let (mut a, mut b) = (engine.new_session()?, engine.new_session()?);
+    engine.prefill(&mut a, start, false)?;
+    let saved = engine.save(&a)?;
+    engine.restore(&mut b, &saved)?;
+    for s in [&mut a, &mut b] {
+        engine.prefill(s, rest, true)?;
+    }
+    Ok(engine.argmax(&a)? == engine.argmax(&b)?
+        && engine.read_state(&a)? == engine.read_state(&b)?)
+}
+
 fn check(engine: &mut Engine, prompts: &[Vec<i32>], count: usize) -> Result<bool> {
     let mut alone = Vec::new();
-    let mut ok = true;
+    let mut ok = restores(engine, &prompts[0])?;
+    println!("{} restored session", if ok { "ok  " } else { "FAIL" });
     let mut report = |what: &str, i: usize, want: &[i32], got: &[i32]| {
         let at = first_difference(want, got);
         println!(

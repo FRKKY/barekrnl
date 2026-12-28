@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use barekrnl_decode::{SamplingParams, canonical_sample};
 use barekrnl_nemochonk::engine::{
-    Engine, MAX_VERIFY_ROWS, PassCall, Prefill, Progress, Session, Tree,
+    Engine, MAX_VERIFY_ROWS, PassCall, Prefill, Progress, Saved, Session, Tree,
 };
 use barekrnl_nemochonk::text::tokenizer::Tokenizer;
 
@@ -108,6 +108,19 @@ impl NemoChonk {
 
 impl Model for NemoChonk {
     type Session = Session;
+    type Saved = Saved;
+
+    fn save(&mut self, s: &Session) -> Result<Saved> {
+        self.engine.save(s).map_err(text)
+    }
+
+    fn load(&mut self, s: &mut Session, saved: &Saved) -> Result<()> {
+        self.engine.restore(s, saved).map_err(text)
+    }
+
+    fn saved_bytes(saved: &Saved) -> usize {
+        saved.size()
+    }
 
     fn context(&self) -> usize {
         self.engine.max_context()
