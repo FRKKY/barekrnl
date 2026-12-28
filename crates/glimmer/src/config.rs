@@ -29,21 +29,21 @@ pub struct Config {
     pub layers: Vec<Option<f64>>,
 }
 
-fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
+pub(crate) fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.get(key).ok_or_else(|| format!("config.json: no {key}"))
 }
 
-fn count(v: &Value, key: &str) -> Result<usize> {
+pub(crate) fn count(v: &Value, key: &str) -> Result<usize> {
     let n = field(v, key)?.as_u64().filter(|n| (1..=i32::MAX as u64).contains(n));
     n.map(|n| n as usize).ok_or_else(|| format!("config.json: {key} is not a positive integer"))
 }
 
-fn real(v: &Value, key: &str) -> Result<f32> {
+pub(crate) fn real(v: &Value, key: &str) -> Result<f32> {
     let x = field(v, key)?.as_f64().map(|x| x as f32).filter(|x| x.is_finite() && *x > 0.0);
     x.ok_or_else(|| format!("config.json: {key} is not a positive number"))
 }
 
-fn expect(v: &Value, key: &str, want: impl Into<Value>) -> Result<()> {
+pub(crate) fn expect(v: &Value, key: &str, want: impl Into<Value>) -> Result<()> {
     let (got, want) = (field(v, key)?, want.into());
     if *got == want { Ok(()) } else { Err(format!("config.json: {key} is {got}, not {want}")) }
 }
