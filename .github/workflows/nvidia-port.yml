@@ -9,7 +9,7 @@ permissions:
 jobs:
   compile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - run: |
@@ -25,8 +25,20 @@ jobs:
           git clone -q --depth 1 https://github.com/ROCm/HIP.git && git -C HIP rev-parse HEAD
           printf '#pragma once\n#define HIP_VERSION_MAJOR 7\n#define HIP_VERSION_MINOR 16\n#define HIP_VERSION_PATCH 0\n#define HIP_VERSION 71600000\n' > HIP/include/hip/hip_version.h
           curl -fsSL -o llvm.sh https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 20 > llvm.log 2>&1 || { tail llvm.log; exit 1; }
-      - run: python3 port/check.py ~/cuda ~/deps
+      - run: port/prefix.sh ~/rocm ~/cuda ~/deps
+      # The translated kernels replace the originals in this checkout only.
+      - run: python3 port/translate.py nvidia && cp -r nvidia/crates . && rm -r nvidia
+      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: ROCM_PATH=~/rocm cargo build --locked --release -p barekrnl-nemochonk -p barekrnl-serve -p barekrnl-score
+      - run: ROCM_PATH=~/rocm cargo test --locked --release -p barekrnl-nemochonk-kernels --features gpu --no-run 2>&1 | tee probes.log
+      - run: |
+          mkdir -p out/lib && cp target/release/{nemochonk,accuracy,barekrnl-serve,barekrnl-score,barekrnl-replay} out/
+          cp "$(grep -oE 'target/[^)]*extents-[0-9a-f]+' probes.log | tail -1)" out/kernel-probes
+          cp ~/rocm/lib/*.so* out/lib/ && rm -f out/lib/libamdhip64.so out/lib/libcudart.so
+          git rev-parse HEAD > out/REVISION; tar -C out -cJf barekrnl-nvidia.tar.xz . && ls -la barekrnl-nvidia.tar.xz
       - uses: actions/upload-artifact@v4
         with:
-          name: port-report
-          path: port-report.json
+          name: barekrnl-nvidia
+          path: barekrnl-nvidia.tar.xz
+          if-no-files-found: error

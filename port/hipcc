@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""hipcc for NVIDIA: the arguments barekrnl-kernel-build gives, to clang."""
+import os
+import pathlib
+import sys
+
+prefix = pathlib.Path(__file__).resolve().parent.parent
+deps = prefix / "deps"
+args, out, given = [], [], sys.argv[1:]
+if given == ["--version"]:
+    os.execvp("clang++-20", ["clang++-20", "--version"])
+drop = ("--rocm-path=", "--offload-arch=", "-isystem", "-D__HIP_PLATFORM_AMD__")
+given = [a for a in given if not a.startswith(drop)]
+# `-x c++` follows `-x hip` for host files: both are CUDA here, for hip_runtime.h.
+i = 0
+while i < len(given):
+    if given[i] == "-x":
+        i += 2
+        continue
+    out.append(given[i])
+    i += 1
+os.execvp("clang++-20", ["clang++-20", "-x", "cuda", f"--cuda-path={prefix}/cuda", "--offload-arch=sm_80",
+    "-Wno-unknown-cuda-version", "-D__HIP_PLATFORM_NVIDIA__=1", f"-I{prefix}/port", "-idirafter", f"{prefix}/port/stub",
+    f"-I{deps}/hipother/hipnv/include", f"-I{deps}/HIP/include", "-include", "hip/hip_runtime.h", "-include", "bk_shim.hpp", *out])

@@ -69,3 +69,10 @@ for d in ("crates/nemochonk/hip", "crates/nemochonk/kernels", "crates/nemochonk/
         to = out / f
         to.parent.mkdir(parents=True, exist_ok=True)
         to.write_text(s)
+
+# NemoChonk calls no BLAS; every entry reports hipErrorNotSupported.
+shim = pathlib.Path("crates/hip/shim/blas.cpp")
+names = sorted(set(re.findall(r"^std::int32_t (gufo_\w+)\(", shim.read_text(), re.M)))
+to = out / shim
+to.parent.mkdir(parents=True, exist_ok=True)
+to.write_text("".join(f'extern "C" int {n}() {{ return 801; }}\n' for n in names))
