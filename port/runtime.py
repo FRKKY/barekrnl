@@ -9,7 +9,7 @@ calls = re.findall(r"pub fn (hip\w+)\(([^)]*)\)\s*->\s*([^;]+);", text)
 # These differ: the version the build recorded, AMD-only hints and flags.
 own = {
     "hipRuntimeGetVersion": "*a0 = HIP_VERSION; return hipSuccess;",
-    "hipMemAdvise": "if (int(a2) == 100) return hipSuccess; return hipMemAdvise(a0, a1, a2, a3);",
+    "hipMemAdvise": "if (int(a2) == 100) return hipSuccess; return hipMemAdvise(a0, a1, int(a2) == 3 ? hipMemAdviseSetPreferredLocation : a2, a3);",
     "hipEventCreateWithFlags": "return hipEventCreateWithFlags(a0, a1 & 7u);",
 }
 # HIP has a template beside these, so their type is written out.
@@ -37,7 +37,7 @@ HIP = {"HIP_SUCCESS": "hipSuccess", "HIP_ERROR_INVALID_VALUE": "hipErrorInvalidV
        "HIP_CPU_DEVICE_ID": "hipCpuDeviceId",
        "HIP_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED": "hipDeviceAttributeVirtualMemoryManagementSupported"}
 # Handled by the overrides above.
-skip = {"HIP_MEM_ADVISE_SET_COARSE_GRAIN", "HIP_EVENT_RELEASE_TO_SYSTEM"}
+skip = {"HIP_MEM_ADVISE_SET_COARSE_GRAIN", "HIP_MEM_ADVISE_SET_PREFERRED_LOCATION", "HIP_EVENT_RELEASE_TO_SYSTEM"}
 with open(sys.argv[1], "a") as out:
     for name, value in re.findall(r"pub const (HIP_\w+): *\w+ *= *([-0-9a-fA-Fx_]+);", text):
         if name in skip:
