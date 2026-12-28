@@ -26,10 +26,7 @@ struct KeyIds {
 
 #[derive(Debug, Clone, Copy)]
 enum BlockIds {
-    Gdp {
-        state: StateBufferId,
-        conv: StateBufferId,
-    },
+    Gdp { state: StateBufferId, conv: StateBufferId },
     Mqa(KeyIds),
 }
 
@@ -95,12 +92,7 @@ pub(crate) struct Regions(Vec<Arc<StateRegion>>);
 impl Regions {
     fn add(&mut self, keys: &KeyRows) {
         let buffers = [&keys.k, &keys.v, &keys.idx];
-        self.0.extend(
-            buffers
-                .into_iter()
-                .filter_map(|b| b.state_region())
-                .cloned(),
-        );
+        self.0.extend(buffers.into_iter().filter_map(|b| b.state_region()).cloned());
     }
 
     /// Backs rows `[first, end)` before they are written, and makes pages a
@@ -129,9 +121,7 @@ impl Regions {
     }
 
     fn settle(&self) -> Result<()> {
-        self.0
-            .first()
-            .map_or(Ok(()), |region| region.settle_remaps().map_err(unbacked))
+        self.0.first().map_or(Ok(()), |region| region.settle_remaps().map_err(unbacked))
     }
 }
 
@@ -170,18 +160,10 @@ impl StateLayout {
             .collect::<Result<_>>()?;
         let logits = state.fixed(Config::VOCAB as usize * size_of::<f32>());
         let mtp = match mtp {
-            true => Some((
-                keys(&mut state)?,
-                state.fixed(sizes::EMBD * size_of::<f32>()),
-            )),
+            true => Some((keys(&mut state)?, state.fixed(sizes::EMBD * size_of::<f32>()))),
             false => None,
         };
-        Ok(Self {
-            declaration: state,
-            blocks,
-            logits,
-            mtp,
-        })
+        Ok(Self { declaration: state, blocks, logits, mtp })
     }
 
     /// Device bytes one session claims: whole pages where state is
@@ -196,11 +178,7 @@ impl StateLayout {
 
     /// The part of [`Self::session_bytes`] mapped only as rows are written.
     pub fn demand_mapped_bytes(&self) -> usize {
-        if vmm::demand_mapped() {
-            self.declaration.context_bytes(StateBytes::Pages)
-        } else {
-            0
-        }
+        if vmm::demand_mapped() { self.declaration.context_bytes(StateBytes::Pages) } else { 0 }
     }
 
     /// The zeroed buffers of a new session on `stream`.
@@ -210,20 +188,13 @@ impl StateLayout {
         let account = state.account().cloned();
         let bytes = state.allocated_bytes();
         let keys = |state: &mut SessionState, ids: &KeyIds| -> Result<KeyRows> {
-            Ok(KeyRows {
-                k: state.take(ids.k)?,
-                v: state.take(ids.v)?,
-                idx: state.take(ids.idx)?,
-            })
+            Ok(KeyRows { k: state.take(ids.k)?, v: state.take(ids.v)?, idx: state.take(ids.idx)? })
         };
         let mut regions = Regions::default();
         let mut blocks = Vec::with_capacity(self.blocks.len());
         for ids in &self.blocks {
             blocks.push(match ids {
-                BlockIds::Gdp {
-                    state: recurrent,
-                    conv,
-                } => BlockState::Gdp(GdpState {
+                BlockIds::Gdp { state: recurrent, conv } => BlockState::Gdp(GdpState {
                     state: state.take(*recurrent)?,
                     conv: state.take(*conv)?,
                 }),
@@ -239,23 +210,11 @@ impl StateLayout {
                 let keys = keys(&mut state, ids)?;
                 let mut regions = Regions::default();
                 regions.add(&keys);
-                Some(MtpState {
-                    keys,
-                    regions,
-                    h_last: state.take(*h_last)?,
-                    rows: 0,
-                })
+                Some(MtpState { keys, regions, h_last: state.take(*h_last)?, rows: 0 })
             }
             None => None,
         };
         let logits = state.take(self.logits)?;
-        Ok(Buffers {
-            blocks,
-            regions,
-            logits,
-            mtp,
-            account,
-            bytes,
-        })
+        Ok(Buffers { blocks, regions, logits, mtp, account, bytes })
     }
 }

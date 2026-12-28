@@ -192,9 +192,7 @@ impl Engine {
         let wanted = wanted.min(PASS_ROWS);
         let Prompt { wide, .. } = &mut self.prompt;
         let fits = wanted <= NARROW_PASS_ROWS
-            || wide
-                .as_mut()
-                .is_some_and(|wide| wide.acquire(&self.model.stream));
+            || wide.as_mut().is_some_and(|wide| wide.acquire(&self.model.stream));
         if fits { wanted } else { NARROW_PASS_ROWS }
     }
 
@@ -241,12 +239,7 @@ impl Engine {
         while !rest.is_empty() {
             let (pass, after) = rest.split_at(self.pass_rows(rest.len()));
             let logits = logits && after.is_empty();
-            let plan = Prefill {
-                tokens: pass,
-                logits,
-                groups: 1,
-                checkpoints: &[],
-            };
+            let plan = Prefill { tokens: pass, logits, groups: 1, checkpoints: &[] };
             self.begin_prefill(s, plan, PassCall::default())?;
             rest = after;
         }
@@ -257,12 +250,7 @@ impl Engine {
     /// `[rows][262144]` (`PrefillRows`, for teacher forcing).
     pub fn prefill_rows(&mut self, s: &mut Session, tokens: &[i32]) -> Result<DeviceBuffer<f32>> {
         let every_row = self.model.stream.alloc(tokens.len() * VOCAB)?;
-        let plan = Prefill {
-            tokens,
-            logits: false,
-            groups: 1,
-            checkpoints: &[],
-        };
+        let plan = Prefill { tokens, logits: false, groups: 1, checkpoints: &[] };
         let mut pass = self.enter_pass(s, plan, PassCall::default(), Some(every_row))?;
         let ran = self.run_pass(s, &mut pass, PassCall::default());
         let logits = pass.every_row.take();
@@ -366,11 +354,7 @@ impl Engine {
             rows,
             logits: plan.logits,
             every_row,
-            capture_rows: plan
-                .checkpoints
-                .iter()
-                .map(|at| (at - pos0 - 1) as u32)
-                .collect(),
+            capture_rows: plan.checkpoints.iter().map(|at| (at - pos0 - 1) as u32).collect(),
             captured,
             il: 0,
             groups: plan.groups.clamp(1, self.model.trunk.blocks.len()),
@@ -398,8 +382,7 @@ impl Engine {
         s.record(pass.pos0, tokens);
         let r = self.prompt.rows_of(pass);
         r.upload_tokens(&self.model.stream, tokens)?;
-        self.model
-            .enter(Kind::Prompt, r, pass.rows, pass.pos0, input)
+        self.model.enter(Kind::Prompt, r, pass.rows, pass.pos0, input)
     }
 
     /// Nothing queued may outlive a failed pass: the next one reuses the
@@ -442,13 +425,7 @@ impl Engine {
         call: PassCall<'_>,
     ) -> Result<bool> {
         let m = &self.model;
-        let Prompt {
-            narrow,
-            wide,
-            work,
-            block_ends,
-            ..
-        } = &mut self.prompt;
+        let Prompt { narrow, wide, work, block_ends, .. } = &mut self.prompt;
         let r = match (&pass.wide, wide) {
             (Some(_), Some(wide)) => &mut wide.rows,
             _ => narrow,
@@ -516,9 +493,7 @@ fn finish_pass(
         m.read_head(r, rows - head_rows, head_rows)?;
     }
     if logit_rows > 0 {
-        let hidden = r
-            .hidden
-            .slice((1 + rows - logit_rows) * EMBD..(1 + rows) * EMBD);
+        let hidden = r.hidden.slice((1 + rows - logit_rows) * EMBD..(1 + rows) * EMBD);
         match &mut pass.every_row {
             Some(logits) => m.head(hidden, logits.as_mut_slice(), logit_rows)?,
             None => {
@@ -541,24 +516,10 @@ fn finish_pass(
             )?;
         }
         let rows = pass.capture_rows.len();
-        m.head(
-            captured.hidden.as_slice(),
-            captured.logits.as_mut_slice(),
-            rows,
-        )?;
+        m.head(captured.hidden.as_slice(), captured.logits.as_mut_slice(), rows)?;
     }
     s.pos = pass.pos0 + rows;
-    m.follow(
-        Kind::Prompt,
-        r,
-        s,
-        Kept {
-            row0: 0,
-            pos0: pass.pos0,
-            keep: rows,
-        },
-        input,
-    )
+    m.follow(Kind::Prompt, r, s, Kept { row0: 0, pos0: pass.pos0, keep: rows }, input)
 }
 
 /// The parts of `buffer` of `len` values that start at `starts`, ascending
@@ -623,21 +584,9 @@ fn relu2(m: &Model, work: &mut Work, ffn: &Relu2, rows: usize) -> Result<()> {
     let hid = work.ffn.hid.all();
     let (up, down) = (arena.q8(ffn.up)?, arena.q8(ffn.down)?);
     let to = f16_mut(work.phase.slice_mut(hid.clone()))?;
-    up.gemm16_to16(
-        &m.stream,
-        (f16(work.xf.as_slice())?, LD),
-        (to, LD_HID),
-        rows,
-        RELU2,
-    )?;
+    up.gemm16_to16(&m.stream, (f16(work.xf.as_slice())?, LD), (to, LD_HID), rows, RELU2)?;
     let from = f16(work.phase.slice(hid))?;
-    down.gemm16(
-        &m.stream,
-        (from, LD_HID),
-        (work.fed.as_mut_slice(), LD),
-        rows,
-        STORE,
-    )
+    down.gemm16(&m.stream, (from, LD_HID), (work.fed.as_mut_slice(), LD), rows, STORE)
 }
 
 /// A Gated DeltaProduct block: the fused projection with the convolution in
@@ -663,11 +612,7 @@ fn recurrence(
     let mut kept = captured.as_deref_mut().map_or_else(Vec::new, |to| {
         const LEN: usize = sizes::GDP_HIST_FLOATS;
         let blocks = to.gdp_blocks;
-        parts(
-            &mut to.conv,
-            (0..captures).map(|i| of_block(i, blocks) * LEN),
-            LEN,
-        )
+        parts(&mut to.conv, (0..captures).map(|i| of_block(i, blocks) * LEN), LEN)
     });
     launched(k::gemm_q8_gdp_conv(
         stream,
@@ -689,9 +634,8 @@ fn recurrence(
         &mut kept,
         captures as u32,
     ))?;
-    let ([proj], [beta, g]) = work
-        .phase
-        .views([spans.proj.all()], [spans.beta.all(), spans.g.all()]);
+    let ([proj], [beta, g]) =
+        work.phase.views([spans.proj.all()], [spans.beta.all(), spans.g.all()]);
     launched(k::gdp_prep(
         stream,
         proj,
@@ -704,10 +648,8 @@ fn recurrence(
         g,
         n,
     ))?;
-    let ([conv, beta, g], [o]) = work.phase.views(
-        [spans.conv.all(), spans.beta.all(), spans.g.all()],
-        [spans.o.all()],
-    );
+    let ([conv, beta, g], [o]) =
+        work.phase.views([spans.conv.all(), spans.beta.all(), spans.g.all()], [spans.o.all()]);
     let recurrent = state.state.as_mut_slice();
     launched(match captured {
         Some(to) => {
@@ -746,9 +688,7 @@ fn recurrence(
     ))?;
     let normed = f16(work.xf.as_slice())?;
     let to = (work.mixed.as_mut_slice(), LD);
-    arena
-        .q8(gdp.out)?
-        .gemm16(stream, (normed, LD_GDP), to, rows, STORE)
+    arena.q8(gdp.out)?.gemm16(stream, (normed, LD_GDP), to, rows, STORE)
 }
 
 /// An attention block: every row's keys first, then the keys each row
@@ -766,16 +706,8 @@ fn attention(
     let (stream, arena, spans) = (&m.stream, &m.trunk.arena, work.mixer);
     let proj = (work.phase.slice_mut(spans.proj.all()), ROW);
     let xa = (work.xa.as_slice(), LD);
-    arena
-        .q8(mqa.proj)?
-        .mm(stream, Kind::Prompt, xa, proj, rows, STORE)?;
-    let mut lane = KeyLane {
-        keys,
-        row0: 0,
-        rows,
-        pos0,
-        tree: 0,
-    };
+    arena.q8(mqa.proj)?.mm(stream, Kind::Prompt, xa, proj, rows, STORE)?;
+    let mut lane = KeyLane { keys, row0: 0, rows, pos0, tree: 0 };
     store_keys(m, arena, mqa, work, std::slice::from_mut(&mut lane), rows)?;
     let (n, ld) = (rows as u32, LD_Q as u32);
     if lane.sparse() {
@@ -818,9 +750,7 @@ fn attention(
     })?;
     let o = (work.phase.slice(spans.o.all()), LD_Q);
     let to = (work.mixed.as_mut_slice(), LD);
-    arena
-        .q8(mqa.out)?
-        .mm(stream, Kind::Prompt, o, to, rows, STORE)
+    arena.q8(mqa.out)?.mm(stream, Kind::Prompt, o, to, rows, STORE)
 }
 
 /// Selects the keys of the rows `[first, end)` without a score matrix; false
@@ -835,9 +765,7 @@ fn filter_keys(
 ) -> Result<bool> {
     let (spans, rows) = (work.mixer, end - first);
     let floats = score.len();
-    let Work {
-        phase, selection, ..
-    } = work;
+    let Work { phase, selection, .. } = work;
     let (sel, count) = selection.rows_mut(first, end)?;
     let launch = k::indexer_topk_filtered(
         &m.stream,
@@ -868,13 +796,9 @@ fn experts(
     let (stream, arena, spans, n) = (&m.stream, &m.trunk.arena, work.ffn, rows as u32);
     let xs = (work.xs.as_slice(), LD);
     let router = work.phase.slice_mut(spans.router.all());
-    arena
-        .dense(moe.router)?
-        .mm(stream, true, xs, router, rows)?;
+    arena.dense(moe.router)?.mm(stream, true, xs, router, rows)?;
     let routed = 0..rows * sizes::SLOTS;
-    let ([router], [weights]) = work
-        .phase
-        .views([spans.router.all()], [spans.weights.all()]);
+    let ([router], [weights]) = work.phase.views([spans.router.all()], [spans.weights.all()]);
     launched(k::router_select(
         stream,
         router,
@@ -888,9 +812,7 @@ fn experts(
     // The latent's only reader rounds it to F16: it waits as F16 where the
     // shared expert's hidden layer goes later.
     let latent = f16_mut(work.phase.slice_mut(spans.hid.all()))?;
-    arena
-        .q8(moe.latent_down)?
-        .gemm_to16(stream, xs, (latent, sizes::LATENT), rows)?;
+    arena.q8(moe.latent_down)?.gemm_to16(stream, xs, (latent, sizes::LATENT), rows)?;
     let (up, down) = (arena.experts(moe.up_exps)?, arena.experts(moe.down_exps)?);
     let ([latent], [h]) = work.phase.views([spans.hid.all()], [spans.h.all()]);
     launched(k::moe_up_gemm(
@@ -906,10 +828,9 @@ fn experts(
         up.fold,
         EXPERTS,
     ))?;
-    let ([h, weights], [slots, latent]) = work.phase.views(
-        [spans.h.all(), spans.weights.all()],
-        [spans.slots.all(), spans.latent.all()],
-    );
+    let ([h, weights], [slots, latent]) = work
+        .phase
+        .views([spans.h.all(), spans.weights.all()], [spans.slots.all(), spans.latent.all()]);
     launched(k::moe_down_gemm(
         stream,
         down.qs,
@@ -941,7 +862,5 @@ fn experts(
     relu2(m, work, &moe.shared, rows)?;
     let normed = f16(work.phase.slice(spans.normed.all()))?;
     let to = (work.fed.as_mut_slice(), LD);
-    arena
-        .q8(moe.latent_up)?
-        .gemm16(stream, (normed, LD_LAT), to, rows, ADD)
+    arena.q8(moe.latent_up)?.gemm16(stream, (normed, LD_LAT), to, rows, ADD)
 }

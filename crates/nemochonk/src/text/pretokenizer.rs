@@ -35,10 +35,7 @@ fn is_upperish(code: u8) -> bool {
 
 /// Ll Lm Lo M.
 fn is_lowerish(code: u8) -> bool {
-    matches!(
-        uc::category_of(code),
-        Category::Ll | Category::Lm | Category::Lo | Category::Mark
-    )
+    matches!(uc::category_of(code), Category::Ll | Category::Lm | Category::Lo | Category::Mark)
 }
 
 fn is_number(code: u8) -> bool {
@@ -64,12 +61,7 @@ pub struct Pieces<'a> {
 
 impl<'a> Pieces<'a> {
     pub fn new(text: &'a [u8]) -> Self {
-        Self {
-            s: text,
-            at: 0,
-            numbers_end: 0,
-            run: Vec::with_capacity(32),
-        }
+        Self { s: text, at: 0, numbers_end: 0, run: Vec::with_capacity(32) }
     }
 
     fn more(&self, p: usize) -> bool {
@@ -262,9 +254,7 @@ mod tests {
     use super::*;
 
     fn pieces(text: &str) -> Vec<&str> {
-        Pieces::new(text.as_bytes())
-            .map(|(b, e)| &text[b..e])
-            .collect()
+        Pieces::new(text.as_bytes()).map(|(b, e)| &text[b..e]).collect()
     }
 
     #[test]
@@ -275,22 +265,13 @@ mod tests {
         assert_eq!(pieces("HTTPServer"), ["HTTPServer"]);
         assert_eq!(pieces("a/b//\nc"), ["a", "/b", "//\n", "c"]);
         assert_eq!(pieces("end   "), ["end", "   "]);
-        assert_eq!(
-            pieces("éclair Ünder Ⅷx"),
-            ["éclair", " Ünder", " ", "Ⅷ", "x"]
-        );
+        assert_eq!(pieces("éclair Ünder Ⅷx"), ["éclair", " Ünder", " ", "Ⅷ", "x"]);
     }
     #[test]
     fn numbers_group_from_the_right() {
         assert_eq!(pieces("x 12345;"), ["x", " ", "12", "345", ";"]);
-        assert_eq!(
-            pieces("1 12 123 1234"),
-            ["1", " ", "12", " ", "123", " ", "1", "234"]
-        );
-        assert_eq!(
-            pieces("1234567 890123"),
-            ["1", "234", "567", " ", "890", "123"]
-        );
+        assert_eq!(pieces("1 12 123 1234"), ["1", " ", "12", " ", "123", " ", "1", "234"]);
+        assert_eq!(pieces("1234567 890123"), ["1", "234", "567", " ", "890", "123"]);
         // Code points of more than one byte count as one number each.
         assert_eq!(pieces("٣٤٥٦a12"), ["٣", "٤٥٦", "a", "12"]);
     }

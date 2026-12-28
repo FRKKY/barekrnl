@@ -76,11 +76,7 @@ impl ScratchSpace {
         if deferred::capturing_here() {
             return;
         }
-        let releaser = self
-            .releaser
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let releaser = self.releaser.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(releaser) = releaser {
             let _ = releaser.join();
         }
@@ -194,10 +190,7 @@ impl ScratchBackend for HipScratchBackend {
         Some(ScratchSpace {
             base: NonNull::new(base)?,
             pages,
-            state: Mutex::new(SpaceState {
-                mapped: vec![false; pages],
-                carved: 0,
-            }),
+            state: Mutex::new(SpaceState { mapped: vec![false; pages], carved: 0 }),
             releaser: Mutex::new(None),
         })
     }
@@ -233,12 +226,7 @@ impl ScratchBackend for HipScratchBackend {
             return None;
         }
         state.mapped[first..end].fill(true);
-        let run = ScratchRun {
-            handle,
-            space: range.base.as_ptr() as usize,
-            first,
-            pages,
-        };
+        let run = ScratchRun { handle, space: range.base.as_ptr() as usize, first, pages };
         let desc = crate::vmm::access();
         // SAFETY: the run lies inside the reservation and is mapped; one
         // descriptor.
@@ -293,25 +281,19 @@ impl ScratchBackend for HipScratchBackend {
         // not wait for. Unlike Gufo's, it frees them with no capture running,
         // as every other free that may synchronise the device, and after the
         // last release's thread, so waiting for it waits for both.
-        let previous = range
-            .releaser
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let previous = range.releaser.lock().unwrap_or_else(PoisonError::into_inner).take();
         let (tx, rx) = mpsc::channel::<Vec<Unmapped>>();
-        let releaser = thread::Builder::new()
-            .name("scratch-release".into())
-            .spawn(move || {
-                if let Some(previous) = previous {
-                    let _ = previous.join();
-                }
-                let Ok(unmapped) = rx.recv() else {
-                    return;
-                };
-                // Refused only on a capturing thread, which this is not.
-                let _exclusive = deferred::exclusive("scratch page free");
-                unmapped.into_iter().for_each(Unmapped::release);
-            });
+        let releaser = thread::Builder::new().name("scratch-release".into()).spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            let Ok(unmapped) = rx.recv() else {
+                return;
+            };
+            // Refused only on a capturing thread, which this is not.
+            let _exclusive = deferred::exclusive("scratch page free");
+            unmapped.into_iter().for_each(Unmapped::release);
+        });
         let Ok(releaser) = releaser else {
             // No thread: free them here.
             unmapped.into_iter().for_each(Unmapped::release);
@@ -325,10 +307,7 @@ impl ScratchBackend for HipScratchBackend {
                 unmapped.into_iter().for_each(Unmapped::release);
             }
         }
-        *range
-            .releaser
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(releaser);
+        *range.releaser.lock().unwrap_or_else(PoisonError::into_inner) = Some(releaser);
         Ok(())
     }
 
@@ -379,12 +358,9 @@ pub fn take<T: DeviceCopy>(
     home: &Stream,
     len: usize,
 ) -> Result<DeviceBuffer<T>, HipError> {
-    let bytes = len
-        .checked_mul(size_of::<T>())
-        .ok_or(HipError::refused("scratch buffer size overflow"))?;
-    let address = arena
-        .take(bytes, 0)
-        .map_err(|_| HipError::refused("scratch arena exhausted"))?;
+    let bytes =
+        len.checked_mul(size_of::<T>()).ok_or(HipError::refused("scratch buffer size overflow"))?;
+    let address = arena.take(bytes, 0).map_err(|_| HipError::refused("scratch arena exhausted"))?;
     arena
         .range()
         .ok_or(HipError::refused("scratch arena without addresses"))?

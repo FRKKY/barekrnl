@@ -67,10 +67,7 @@ impl Value {
 
     /// The member `key` of an object (`Find`).
     pub fn find(&self, key: &str) -> Option<&Value> {
-        self.members()
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+        self.members().iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     /// Python dict assignment on an object: replaces in place or appends
@@ -306,10 +303,7 @@ mod tests {
     fn parses_python_numbers() {
         let v = parse(br#"{"a":12345678901234567890123,"b":-0,"c":1.0,"d":1e2,"e":-0.0}"#)
             .expect("valid");
-        assert_eq!(
-            v.find("a"),
-            Some(&Value::Int("12345678901234567890123".into()))
-        );
+        assert_eq!(v.find("a"), Some(&Value::Int("12345678901234567890123".into())));
         assert_eq!(v.find("b"), Some(&Value::Int("0".into())));
         assert_eq!(v.find("c"), Some(&Value::Double(1.0)));
         assert_eq!(v.find("d"), Some(&Value::Double(100.0)));
@@ -328,10 +322,7 @@ mod tests {
     fn writes_python_text() {
         let v = parse(r#"{"b":[1,{"z":null,"y":true}],"a":"é\u0001\"\\\n"}"#.as_bytes())
             .expect("valid");
-        assert_eq!(
-            dump(&v),
-            r#"{"b": [1, {"z": null, "y": true}], "a": "é\u0001\"\\\n"}"#
-        );
+        assert_eq!(dump(&v), r#"{"b": [1, {"z": null, "y": true}], "a": "é\u0001\"\\\n"}"#);
         assert!(!Value::Int("0".into()).truthy() && Value::Int("-1".into()).truthy());
         assert!(!Value::Double(-0.0).truthy() && Value::Double(f64::NAN).truthy());
     }

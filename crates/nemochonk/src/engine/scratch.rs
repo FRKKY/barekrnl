@@ -134,10 +134,7 @@ pub(crate) struct Selection {
 
 impl Selection {
     fn new(stream: &Stream, rows: usize) -> Result<Self> {
-        Ok(Self {
-            keys: None,
-            count: indices(stream, rows, sizes::COUNT_BOUND as usize)?,
-        })
+        Ok(Self { keys: None, count: indices(stream, rows, sizes::COUNT_BOUND as usize)? })
     }
 
     fn map(&mut self, stream: &Stream, max_context: usize) -> Result<()> {
@@ -232,11 +229,7 @@ impl Rows {
             hid: take(LD_HID),
             normed: take(LD_LAT),
         };
-        let spare = if kind == Kind::Step {
-            MAX_VERIFY_ROWS
-        } else {
-            0
-        };
+        let spare = if kind == Kind::Step { MAX_VERIFY_ROWS } else { 0 };
         Ok(Self {
             rows,
             host_tokens: PinnedBuffer::zeroed(rows)?,
@@ -305,12 +298,7 @@ impl Wide {
         let rows = Rows::new(stream, Kind::Prompt, PASS_ROWS, &|len| {
             Ok(scratch_arena::take(&arena, stream, len.max(64))?)
         })?;
-        Ok(Some(Self {
-            arena,
-            set,
-            rows,
-            max_context,
-        }))
+        Ok(Some(Self { arena, set, rows, max_context }))
     }
 
     /// Whether a wide pass could run now (`WideFits`): the set and what the
@@ -341,12 +329,7 @@ impl Wide {
         if !self.fits() || self.arena.map_transient_set(self.set).is_err() {
             return false;
         }
-        let mapped = self
-            .rows
-            .work
-            .selection
-            .map(stream, self.max_context)
-            .is_ok();
+        let mapped = self.rows.work.selection.map(stream, self.max_context).is_ok();
         if !mapped {
             self.release();
         }

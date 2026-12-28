@@ -7,8 +7,8 @@
 //! What a block does not have is absent from its type, where C++ leaves null
 //! pointers.
 
-use barekrnl_formats::GgmlType;
 use barekrnl_formats::gguf::{Gguf, Tensor};
+use barekrnl_formats::GgmlType;
 
 use crate::config::{Config, Ffn, Mixer};
 
@@ -211,10 +211,7 @@ impl MtpWeights {
     /// duplicate the trunk's and are not used.
     pub fn bind(shards: &[Gguf<'_>], trunk: &Config) -> Result<Self, String> {
         trunk.check_mtp(first_shard(shards)?)?;
-        let block = BlockBinder {
-            binder: Binder { shards },
-            index: trunk.n_layers,
-        };
+        let block = BlockBinder { binder: Binder { shards }, index: trunk.n_layers };
         Ok(Self {
             eh_proj: block.q8("nextn.eh_proj.weight", [2 * Config::EMBD, Config::EMBD])?,
             enorm: block.f32("nextn.enorm.weight", &[Config::EMBD])?,
@@ -230,9 +227,7 @@ impl MtpWeights {
 
 /// The shard that holds the metadata of the set.
 fn first_shard<'g, 'a>(shards: &'g [Gguf<'a>]) -> Result<&'g Gguf<'a>, String> {
-    shards
-        .first()
-        .ok_or_else(|| "empty GGUF shard set".to_owned())
+    shards.first().ok_or_else(|| "empty GGUF shard set".to_owned())
 }
 
 /// Finds and checks tensors by name (`Binder`).
@@ -243,10 +238,7 @@ struct Binder<'s, 'a> {
 
 impl<'s, 'a> Binder<'s, 'a> {
     fn find(&self, name: &str) -> Option<(usize, &'s Tensor<'a>)> {
-        self.shards
-            .iter()
-            .enumerate()
-            .find_map(|(shard, gguf)| Some((shard, gguf.tensor(name)?)))
+        self.shards.iter().enumerate().find_map(|(shard, gguf)| Some((shard, gguf.tensor(name)?)))
     }
 
     /// The tensor `name` of type `ty` and dimensions `dims` (`Get`); trailing
@@ -254,9 +246,8 @@ impl<'s, 'a> Binder<'s, 'a> {
     /// without data, which its reader keeps for types it cannot size;
     /// [`Gguf`] opens no file that holds one.
     fn get(&self, name: &str, ty: GgmlType, dims: &[u32]) -> Result<TensorRef, String> {
-        let (shard, tensor) = self
-            .find(name)
-            .ok_or_else(|| format!("nemochonk: missing tensor {name}"))?;
+        let (shard, tensor) =
+            self.find(name).ok_or_else(|| format!("nemochonk: missing tensor {name}"))?;
         if tensor.ty != ty {
             return Err(format!(
                 "nemochonk: {name} is {}, expected {}",
@@ -265,10 +256,7 @@ impl<'s, 'a> Binder<'s, 'a> {
             ));
         }
         let (kept, trailing) = tensor.dims.split_at(tensor.dims.len().min(dims.len()));
-        let same = kept
-            .iter()
-            .copied()
-            .eq(dims.iter().map(|&dim| u64::from(dim)));
+        let same = kept.iter().copied().eq(dims.iter().map(|&dim| u64::from(dim)));
         if !same || trailing.iter().any(|&dim| dim != 1) {
             return Err(format!("nemochonk: {name} has an unexpected shape"));
         }
@@ -276,13 +264,7 @@ impl<'s, 'a> Binder<'s, 'a> {
         for (ne, &dim) in std::iter::zip(&mut ne, kept) {
             *ne = dim;
         }
-        Ok(TensorRef {
-            ty,
-            ne,
-            shard,
-            offset: tensor.offset,
-            size_bytes: tensor.bytes,
-        })
+        Ok(TensorRef { ty, ne, shard, offset: tensor.offset, size_bytes: tensor.bytes })
     }
 
     fn q8(&self, name: &str, dims: [u32; 2]) -> Result<TensorRef, String> {
@@ -337,10 +319,7 @@ impl BlockBinder<'_, '_> {
             v: self.q8("attn_v.weight", [EMBD, Config::HEAD_DIM])?,
             out: self.q8("attn_output.weight", [Config::Q, EMBD])?,
             idx_k: self.q8("indexer.attn_k.weight", [EMBD, IDX_DIM])?,
-            idx_q_b: self.q8(
-                "indexer.attn_q_b.weight",
-                [EMBD, IDX_DIM * Config::IDX_HEADS],
-            )?,
+            idx_q_b: self.q8("indexer.attn_q_b.weight", [EMBD, IDX_DIM * Config::IDX_HEADS])?,
             idx_k_norm: self.f32("indexer.k_norm.weight", &[IDX_DIM])?,
             idx_k_norm_b: self.f32("indexer.k_norm.bias", &[IDX_DIM])?,
             idx_q_norm: self.f32("indexer.q_norm.weight", &[EMBD])?,
@@ -362,10 +341,7 @@ impl BlockBinder<'_, '_> {
             out: self.q8("attn_output.weight", [INNER, EMBD])?,
             alpha: self.q8("ssm_alpha.weight", [EMBD, HEADS])?,
             beta: self.q8("ssm_beta.weight", [EMBD, Config::GDP_BETA])?,
-            conv: self.f32(
-                "ssm_conv1d.weight",
-                &[Config::GDP_CONV, Config::GDP_CHANNELS],
-            )?,
+            conv: self.f32("ssm_conv1d.weight", &[Config::GDP_CONV, Config::GDP_CHANNELS])?,
             a: self.f32("ssm_a.weight", &[HEADS])?,
             dt_bias: self.f32("ssm_dt.bias", &[HEADS])?,
             norm: self.f32("ssm_norm.weight", &[INNER])?,

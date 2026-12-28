@@ -65,10 +65,7 @@ impl CodeObjectLoad {
     where
         F: FnOnce() -> Result<(), HipError> + Send + 'static,
     {
-        let loader = thread::Builder::new()
-            .name("code-objects".into())
-            .spawn(load)
-            .ok();
+        let loader = thread::Builder::new().name("code-objects".into()).spawn(load).ok();
         Self { loader }
     }
 
@@ -133,13 +130,7 @@ mod gpu_tests {
         assert_eq!(error.operation, "hipGetFuncBySymbol");
         assert_eq!(error.kind, crate::ErrorKind::Runtime);
         load_code_objects(&[]).unwrap();
-        CodeObjectLoad::start(|| load_code_objects(&[]))
-            .wait()
-            .unwrap();
-        assert!(
-            CodeObjectLoad::start(|| load_code_objects(&[not_a_kernel]))
-                .wait()
-                .is_err()
-        );
+        CodeObjectLoad::start(|| load_code_objects(&[])).wait().unwrap();
+        assert!(CodeObjectLoad::start(|| load_code_objects(&[not_a_kernel])).wait().is_err());
     }
 }

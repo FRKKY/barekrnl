@@ -80,11 +80,7 @@ impl F16 {
         let exponent = ((bits >> 23) & 0xff) as i32;
         let mantissa = bits & 0x007f_ffff;
         if exponent == 0xff {
-            let nan = if mantissa == 0 {
-                0
-            } else {
-                0x0200 | (mantissa >> 13) as u16
-            };
+            let nan = if mantissa == 0 { 0 } else { 0x0200 | (mantissa >> 13) as u16 };
             return Self(sign | 0x7c00 | nan);
         }
         let half_exponent = exponent - 127 + 15;
@@ -160,9 +156,7 @@ thread_local! {
 /// other's buffers.
 #[doc(hidden)]
 pub fn thread_allocation_events() -> AllocationEvents {
-    ALLOCATION_EVENTS
-        .try_with(std::cell::Cell::get)
-        .unwrap_or_default()
+    ALLOCATION_EVENTS.try_with(std::cell::Cell::get).unwrap_or_default()
 }
 
 /// A new allocation's identity, counted for [`thread_allocation_events`].
@@ -289,9 +283,7 @@ impl Allocation {
     /// Hands the memory over to stream `side` until [`Allocation::give_back`];
     /// fails while it is lent already.
     pub(crate) fn hand_over(&self, side: u64) -> bool {
-        self.lending
-            .compare_exchange(0, HANDED | side, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.lending.compare_exchange(0, HANDED | side, Ordering::AcqRel, Ordering::Acquire).is_ok()
     }
 
     /// Lends the memory for reading until [`Allocation::give_back`]; fails
@@ -306,15 +298,9 @@ impl Allocation {
 
     /// Ends a hand-over or one lending for reading.
     pub(crate) fn give_back(&self) {
-        let _ = self
-            .lending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |lending| {
-                Some(if lending & HANDED != 0 {
-                    0
-                } else {
-                    lending.saturating_sub(1)
-                })
-            });
+        let _ = self.lending.fetch_update(Ordering::AcqRel, Ordering::Acquire, |lending| {
+            Some(if lending & HANDED != 0 { 0 } else { lending.saturating_sub(1) })
+        });
     }
 
     /// Whether the host addresses this memory too (managed or host memory).
@@ -345,8 +331,7 @@ impl Allocation {
         if offset > self.bytes {
             return None;
         }
-        self.host_base()
-            .map(|base| base.as_ptr().wrapping_add(offset))
+        self.host_base().map(|base| base.as_ptr().wrapping_add(offset))
     }
 }
 
@@ -356,9 +341,7 @@ impl Drop for Allocation {
         match &mut self.backing {
             Backing::Mapped(mapping) => {
                 // Unregistering may synchronise the device like a shared free.
-                deferred::defer(Deferred::Registered {
-                    mapping: Arc::clone(mapping),
-                });
+                deferred::defer(Deferred::Registered { mapping: Arc::clone(mapping) });
                 return;
             }
             Backing::Exact | Backing::Managed => {
@@ -472,11 +455,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             // runs (the free queue is drained on the way).
             let _exclusive = deferred::exclusive("hipMalloc")?;
             // SAFETY: valid out-pointer.
-            (
-                unsafe { sys::hipMalloc(&mut raw, bytes.max(1)) },
-                "hipMalloc",
-                Backing::Exact,
-            )
+            (unsafe { sys::hipMalloc(&mut raw, bytes.max(1)) }, "hipMalloc", Backing::Exact)
         } else {
             // SAFETY: valid out-pointer and a live stream.
             (
@@ -500,13 +479,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
             lending: AtomicU64::new(0),
             backing,
         };
-        Ok(Self {
-            owner: Owner {
-                allocation: Arc::new(allocation),
-            },
-            len,
-            _element: PhantomData,
-        })
+        Ok(Self { owner: Owner { allocation: Arc::new(allocation) }, len, _element: PhantomData })
     }
 
     /// Managed memory of `home` (`hipMallocManaged`, attached globally).
@@ -538,14 +511,9 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// The same memory as `U` values; refused unless it holds a whole
     /// number of aligned `U` (see [`DeviceSlice::cast`]).
     pub(crate) fn reinterpret<U: DeviceCopy>(self) -> Result<DeviceBuffer<U>, HipError> {
-        let len = castable::<T, U>(self.owner.allocation.ptr.as_ptr() as usize, self.len).ok_or(
-            HipError::refused("buffer is no whole number of aligned values"),
-        )?;
-        Ok(DeviceBuffer {
-            owner: self.owner,
-            len,
-            _element: PhantomData,
-        })
+        let len = castable::<T, U>(self.owner.allocation.ptr.as_ptr() as usize, self.len)
+            .ok_or(HipError::refused("buffer is no whole number of aligned values"))?;
+        Ok(DeviceBuffer { owner: self.owner, len, _element: PhantomData })
     }
 
     /// The state region whose addresses this buffer is
@@ -609,13 +577,10 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// allocation, because a replay could write it.
     fn settled_host_base(&self) -> Result<NonNull<u8>, HipError> {
         let allocation = &self.owner.allocation;
-        let base = allocation
-            .host_base()
-            .ok_or(HipError::refused("host view of device-only memory"))?;
+        let base =
+            allocation.host_base().ok_or(HipError::refused("host view of device-only memory"))?;
         if Arc::strong_count(allocation) != 1 {
-            return Err(HipError::refused(
-                "host view of memory a captured graph holds",
-            ));
+            return Err(HipError::refused("host view of memory a captured graph holds"));
         }
         // SAFETY: a live stream handle.
         let status = unsafe { sys::hipStreamSynchronize(allocation.home.raw) };
@@ -694,9 +659,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// the order of `stream`, the home stream (`hipMemPrefetchAsync`).
     pub fn prefetch(&self, stream: &Stream, device: Option<i32>) -> Result<(), HipError> {
         if self.owner.allocation.home.id != stream.id() {
-            return Err(HipError::refused(
-                "prefetch on a stream that does not own the buffer",
-            ));
+            return Err(HipError::refused("prefetch on a stream that does not own the buffer"));
         }
         // SAFETY: as in `advise_preferred_location`; migration keeps the
         // contents, and stream-ordered frees wait for it.
@@ -742,10 +705,7 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
         exclusive: [Range<usize>; E],
     ) -> ([DeviceSlice<'_, T>; S], [DeviceSliceMut<'_, T>; E]) {
         for range in shared.iter().chain(&exclusive) {
-            assert!(
-                range.start <= range.end && range.end <= self.len,
-                "device slice out of range"
-            );
+            assert!(range.start <= range.end && range.end <= self.len, "device slice out of range");
         }
         // Empty views name no memory, so they overlap nothing.
         let overlap = |a: &Range<usize>, b: &Range<usize>| {
@@ -793,23 +753,15 @@ impl<T: DeviceCopy> DeviceBuffer<T> {
     /// could write it again.
     pub fn freeze(self, stream: &Stream) -> Result<DeviceTensor<T>, HipError> {
         if self.owner.allocation.home.id != stream.id() {
-            return Err(HipError::refused(
-                "freeze on a stream that does not own the buffer",
-            ));
+            return Err(HipError::refused("freeze on a stream that does not own the buffer"));
         }
         stream.synchronize()?;
         let len = self.len;
         let mut owner = self.owner;
-        let allocation = Arc::get_mut(&mut owner.allocation).ok_or(HipError::refused(
-            "freeze of a buffer that a captured graph still holds",
-        ))?;
+        let allocation = Arc::get_mut(&mut owner.allocation)
+            .ok_or(HipError::refused("freeze of a buffer that a captured graph still holds"))?;
         allocation.shared = true;
-        Ok(DeviceTensor {
-            owner: Arc::new(owner),
-            offset: 0,
-            len,
-            _element: PhantomData,
-        })
+        Ok(DeviceTensor { owner: Arc::new(owner), offset: 0, len, _element: PhantomData })
     }
 }
 
@@ -830,13 +782,7 @@ impl DeviceBuffer<u8> {
         // A device address the host never dereferences.
         let ptr = NonNull::new(std::ptr::without_provenance_mut::<c_void>(region.address()))
             .ok_or(HipError::refused("state region without an address"))?;
-        Ok(Self::adopt(
-            home,
-            ptr,
-            bytes,
-            bytes,
-            Backing::Region(Some(region)),
-        ))
+        Ok(Self::adopt(home, ptr, bytes, bytes, Backing::Region(Some(region))))
     }
 
     /// A buffer of `home` over `bytes` of `arena` from `address`, a piece
@@ -852,13 +798,7 @@ impl DeviceBuffer<u8> {
         // A device address the host never dereferences.
         let ptr = NonNull::new(std::ptr::without_provenance_mut::<c_void>(address))
             .ok_or(HipError::refused("scratch buffer without an address"))?;
-        Ok(Self::adopt(
-            home,
-            ptr,
-            bytes,
-            bytes,
-            Backing::Scratch(Some(arena)),
-        ))
+        Ok(Self::adopt(home, ptr, bytes, bytes, Backing::Scratch(Some(arena))))
     }
 }
 
@@ -889,12 +829,7 @@ impl<T: DeviceCopy> DeviceTensor<T> {
     pub(crate) fn from_shared(owner: Arc<Owner>, offset: usize, len: usize) -> Self {
         debug_assert!(owner.allocation.shared);
         debug_assert!(offset + len * size_of::<T>() <= owner.allocation.bytes);
-        Self {
-            owner,
-            offset,
-            len,
-            _element: PhantomData,
-        }
+        Self { owner, offset, len, _element: PhantomData }
     }
 
     pub(crate) fn owner(&self) -> &Arc<Owner> {
@@ -953,9 +888,7 @@ impl<T: DeviceCopy> DeviceTensor<T> {
     /// `self` ends in the same allocation, like two adjacent GGUF tensors
     /// that a kernel reads as one matrix with more rows; `None` otherwise.
     pub fn join(&self, next: &DeviceTensor<T>) -> Option<DeviceTensor<T>> {
-        let end = self
-            .offset
-            .checked_add(self.len.checked_mul(size_of::<T>())?)?;
+        let end = self.offset.checked_add(self.len.checked_mul(size_of::<T>())?)?;
         (Arc::ptr_eq(&self.owner, &next.owner) && end == next.offset).then(|| DeviceTensor {
             owner: Arc::clone(&self.owner),
             offset: self.offset,
@@ -1036,11 +969,7 @@ impl<'a, T> DeviceSlice<'a, T> {
         Self {
             // `wrapping_byte_add` keeps this safe code; the address is only
             // dereferenced on the device, within the allocation.
-            ptr: allocation
-                .ptr
-                .as_ptr()
-                .cast::<T>()
-                .wrapping_byte_add(offset),
+            ptr: allocation.ptr.as_ptr().cast::<T>().wrapping_byte_add(offset),
             len,
             allocation,
             _borrow: PhantomData,
@@ -1077,17 +1006,10 @@ impl<'a, T> DeviceSlice<'a, T> {
     }
 
     pub fn range(self, range: Range<usize>) -> Self {
-        assert!(
-            range.start <= range.end && range.end <= self.len,
-            "device slice out of range"
-        );
+        assert!(range.start <= range.end && range.end <= self.len, "device slice out of range");
         // `wrapping_add` keeps this safe code: the address is only dereferenced
         // on the device, inside the bounds checked above.
-        Self {
-            ptr: self.ptr.wrapping_add(range.start),
-            len: range.end - range.start,
-            ..self
-        }
+        Self { ptr: self.ptr.wrapping_add(range.start), len: range.end - range.start, ..self }
     }
 }
 
@@ -1179,15 +1101,8 @@ impl<'a, T> DeviceSliceMut<'a, T> {
     }
 
     pub fn range(self, range: Range<usize>) -> Self {
-        assert!(
-            range.start <= range.end && range.end <= self.len,
-            "device slice out of range"
-        );
-        Self {
-            ptr: self.ptr.wrapping_add(range.start),
-            len: range.end - range.start,
-            ..self
-        }
+        assert!(range.start <= range.end && range.end <= self.len, "device slice out of range");
+        Self { ptr: self.ptr.wrapping_add(range.start), len: range.end - range.start, ..self }
     }
 
     /// Two disjoint exclusive views, like `<[T]>::split_at_mut`.
@@ -1222,20 +1137,12 @@ pub struct IndexSpec {
 impl IndexSpec {
     /// Every value below `bound`.
     pub fn below(bound: u32) -> Self {
-        Self {
-            bound,
-            mask: u32::MAX,
-            padded: false,
-            signed: false,
-        }
+        Self { bound, mask: u32::MAX, padded: false, signed: false }
     }
 
     /// Also admits the padding value `u32::MAX`.
     pub fn padded(self) -> Self {
-        Self {
-            padded: true,
-            ..self
-        }
+        Self { padded: true, ..self }
     }
 
     /// The bound applies to `value & mask` only.
@@ -1245,10 +1152,7 @@ impl IndexSpec {
 
     /// Every value but the padding also fits a non-negative `i32`.
     pub fn signed(self) -> Self {
-        Self {
-            signed: true,
-            ..self
-        }
+        Self { signed: true, ..self }
     }
 
     pub fn admits(&self, value: u32) -> bool {
@@ -1293,13 +1197,7 @@ impl Derivation {
     /// No allocation has id 0, so it never equals a derivation from source
     /// indices.
     pub fn geometry(producer: u64, tag: u64) -> Self {
-        Self {
-            source: 0,
-            address: 0,
-            len: 0,
-            generation: producer,
-            tag,
-        }
+        Self { source: 0, address: 0, len: 0, generation: producer, tag }
     }
 }
 
@@ -1334,12 +1232,7 @@ pub struct DeviceIndices {
 
 impl DeviceIndices {
     pub(crate) fn new(buffer: DeviceBuffer<u32>, spec: IndexSpec) -> Self {
-        Self {
-            buffer,
-            spec,
-            generation: 0,
-            derived: None,
-        }
+        Self { buffer, spec, generation: 0, derived: None }
     }
 
     /// The buffer for a host upload, which invalidates any derivation.
@@ -1387,12 +1280,7 @@ impl DeviceIndices {
             .derived
             .filter(|p| p.address == values.address() && p.len == values.len())
             .map(|p| p.from);
-        IndexSlice {
-            values,
-            spec: self.spec,
-            generation: self.generation,
-            derived,
-        }
+        IndexSlice { values, spec: self.spec, generation: self.generation, derived }
     }
 
     /// A view that a kernel writes through, for launchers whose contract
@@ -1415,10 +1303,7 @@ impl DeviceIndices {
     /// may read, waiting for `stream` (the home stream) as
     /// [`DeviceBuffer::freeze`] does.
     pub fn freeze(self, stream: &Stream) -> Result<IndexTensor, HipError> {
-        Ok(IndexTensor {
-            values: self.buffer.freeze(stream)?,
-            spec: self.spec,
-        })
+        Ok(IndexTensor { values: self.buffer.freeze(stream)?, spec: self.spec })
     }
 
     /// Records that the values in `range` were computed from `derivation`.
@@ -1430,11 +1315,8 @@ impl DeviceIndices {
     #[doc(hidden)]
     pub unsafe fn assume_derived(&mut self, range: Range<usize>, derivation: Derivation) {
         let product = self.buffer.slice(range);
-        self.derived = Some(Product {
-            from: derivation,
-            address: product.address(),
-            len: product.len(),
-        });
+        self.derived =
+            Some(Product { from: derivation, address: product.address(), len: product.len() });
     }
 }
 
@@ -1453,12 +1335,7 @@ pub struct DeviceIndexPair {
 
 impl DeviceIndexPair {
     pub(crate) fn new(buffer: DeviceBuffer<u32>, split: usize, specs: [IndexSpec; 2]) -> Self {
-        Self {
-            buffer,
-            split,
-            specs,
-            generation: 0,
-        }
+        Self { buffer, split, specs, generation: 0 }
     }
 
     /// The buffer for a host upload.
@@ -1531,12 +1408,7 @@ impl IndexTensor {
     }
 
     pub fn view(&self) -> IndexSlice<'_> {
-        IndexSlice {
-            values: self.values.view(),
-            spec: self.spec,
-            generation: 0,
-            derived: None,
-        }
+        IndexSlice { values: self.values.view(), spec: self.spec, generation: 0, derived: None }
     }
 
     /// Sub-view; panics on an out-of-range request, like slice indexing.
@@ -1688,35 +1560,23 @@ impl QuantTensor {
     /// adjacent in one allocation ([`DeviceTensor::join`]).
     pub fn join(&self, next: &QuantTensor) -> Option<QuantTensor> {
         (self.format == next.format).then_some(())?;
-        Some(Self {
-            bytes: self.bytes.join(&next.bytes)?,
-            format: self.format,
-        })
+        Some(Self { bytes: self.bytes.join(&next.bytes)?, format: self.format })
     }
 
     pub fn view(&self) -> QuantSlice<'_> {
-        QuantSlice {
-            bytes: self.bytes.view(),
-            format: self.format,
-        }
+        QuantSlice { bytes: self.bytes.view(), format: self.format }
     }
 
     /// The bytes from `from` on in the same format, for the trailing rows of
     /// a stacked matrix ([`DeviceTensor::tail`]).
     pub fn tail(&self, from: usize) -> Option<QuantTensor> {
-        Some(Self {
-            bytes: self.bytes.tail(from)?,
-            format: self.format,
-        })
+        Some(Self { bytes: self.bytes.tail(from)?, format: self.format })
     }
 
     /// The first `len` bytes in the same format, for the leading rows of a
     /// matrix ([`DeviceTensor::head`]).
     pub fn head(&self, len: usize) -> Option<QuantTensor> {
-        Some(Self {
-            bytes: self.bytes.head(len)?,
-            format: self.format,
-        })
+        Some(Self { bytes: self.bytes.head(len)?, format: self.format })
     }
 }
 
@@ -1790,11 +1650,7 @@ impl<T: DeviceCopy> PinnedBuffer<T> {
         // SAFETY: `bytes` were just allocated; all-zero is a valid `T`
         // (DeviceCopy types accept every bit pattern).
         unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, bytes) };
-        Ok(Self {
-            ptr,
-            len,
-            transfer: RefCell::new(Transfer::Idle(None)),
-        })
+        Ok(Self { ptr, len, transfer: RefCell::new(Transfer::Idle(None)) })
     }
 
     pub fn from_slice(values: &[T]) -> Result<Self, HipError> {
@@ -1887,9 +1743,7 @@ impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
         }
         // hipHostFree synchronises the device implicitly, so it waits until no
         // capture runs.
-        deferred::defer(Deferred::Host {
-            ptr: self.ptr.cast(),
-        });
+        deferred::defer(Deferred::Host { ptr: self.ptr.cast() });
     }
 }
 
@@ -1908,11 +1762,7 @@ mod tests {
         assert!(table.covers(&IndexSpec::below(1000).padded()));
         assert!(!table.covers(&IndexSpec::below(1001)));
         assert!(!IndexSpec::below(1000).covers(&IndexSpec::below(10).padded()));
-        assert!(
-            !IndexSpec::below(u32::MAX)
-                .signed()
-                .covers(&IndexSpec::below(u32::MAX))
-        );
+        assert!(!IndexSpec::below(u32::MAX).signed().covers(&IndexSpec::below(u32::MAX)));
         assert!(!table.covers(&IndexSpec::below(10).masked(0xFFFF)));
         // Every value a covered spec admits, the covering one admits.
         let specs = [

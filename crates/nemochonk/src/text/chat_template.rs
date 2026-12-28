@@ -104,11 +104,7 @@ pub struct Message {
 impl Message {
     /// A message with text content (`Message::Text`).
     pub fn text(role: impl Into<String>, text: impl Into<String>) -> Self {
-        Self {
-            role: role.into(),
-            content: Content::Text(text.into()),
-            ..Self::default()
-        }
+        Self { role: role.into(), content: Content::Text(text.into()), ..Self::default() }
     }
 }
 
@@ -222,11 +218,7 @@ fn scan_run(messages: &[Message], start: usize) -> Run<'_> {
         match &message.content {
             Content::None => {}
             Content::Text(content) => {
-                let markers = if role == "user" {
-                    content.matches(MEDIA).count()
-                } else {
-                    0
-                };
+                let markers = if role == "user" { content.matches(MEDIA).count() } else { 0 };
                 let ends_in_media = content.ends_with(MEDIA_END);
                 let text_first =
                     !content.is_empty() && (markers == 0 || !content.starts_with(MEDIA));
@@ -236,9 +228,7 @@ fn scan_run(messages: &[Message], start: usize) -> Run<'_> {
                 }
                 if markers > 0 {
                     images += markers;
-                    image = content
-                        .rfind(MEDIA)
-                        .map(|at| LeadingImage::Marker(&content[at..]));
+                    image = content.rfind(MEDIA).map(|at| LeadingImage::Marker(&content[at..]));
                     image_is_last = ends_in_media;
                 } else if !content.is_empty() {
                     image_is_last = false;
@@ -303,11 +293,7 @@ fn content(
                 }
             }
             out.plain(separator);
-            out.plain(if strip {
-                text.trim_end_matches(' ')
-            } else {
-                text
-            });
+            out.plain(if strip { text.trim_end_matches(' ') } else { text });
             *text_before = marker.is_none() || !text.ends_with(MEDIA_END);
         }
         Content::Parts(parts) => {
@@ -371,18 +357,12 @@ fn tool_results(
     results: &[&Message],
 ) -> Result<(), String> {
     for call in calls.iter().filter(|call| !call.id.is_empty()) {
-        for result in results
-            .iter()
-            .filter(|result| result.tool_call_id == call.id)
-        {
+        for result in results.iter().filter(|result| result.tool_call_id == call.id) {
             tool_result(out, result)?;
         }
     }
     let listed = |id: &str| !id.is_empty() && calls.iter().any(|call| call.id == id);
-    for result in results
-        .iter()
-        .filter(|result| !listed(&result.tool_call_id))
-    {
+    for result in results.iter().filter(|result| !listed(&result.tool_call_id)) {
         tool_result(out, result)?;
     }
     Ok(())
@@ -415,10 +395,7 @@ fn tool_list(tools: &[Value]) -> Result<String, String> {
             let name =
                 member("name").ok_or_else(|| format!("tool {index} has no function name"))?;
             let truthy_or = |key, default| {
-                member(key)
-                    .filter(|value| value.truthy())
-                    .cloned()
-                    .unwrap_or(default)
+                member(key).filter(|value| value.truthy()).cloned().unwrap_or(default)
             };
             Ok(object([
                 ("type", Value::string("function")),
@@ -444,16 +421,11 @@ fn answer_schema(format: &Value) -> Result<Option<Value>, String> {
                 .find("json_schema")
                 .and_then(|definition| definition.find("schema"))
                 .ok_or("response_format json_schema has no schema")?;
-            Ok(Some(schema)
-                .filter(|schema| **schema != Value::Null)
-                .cloned())
+            Ok(Some(schema).filter(|schema| **schema != Value::Null).cloned())
         }
         Some(Value::String(kind)) if kind == "json_object" => {
             let of_type = |kind| object([("type", Value::string(kind))]);
-            Ok(Some(object([(
-                "anyOf",
-                Value::Array(vec![of_type("object"), of_type("array")]),
-            )])))
+            Ok(Some(object([("anyOf", Value::Array(vec![of_type("object"), of_type("array")]))])))
         }
         _ => Ok(None),
     }
@@ -583,11 +555,7 @@ pub fn render_chat(
         }
     }
     if leading_system {
-        out.shared_prefix_items = if messages.is_empty() {
-            0
-        } else {
-            out.items.len()
-        };
+        out.shared_prefix_items = if messages.is_empty() { 0 } else { out.items.len() };
     }
     Ok(out)
 }
@@ -701,18 +669,10 @@ pub fn tokenize(
                             .ok_or("vocabulary has no [IMG], [IMG_BREAK] or [IMG_END]")?,
                     ),
                 };
-                out.images.push(ImageSpan {
-                    image: *image,
-                    first: out.ids.len(),
-                    grid,
-                });
+                out.images.push(ImageSpan { image: *image, first: out.ids.len(), grid });
                 for row in 1..=grid.rows {
                     out.ids.extend(std::iter::repeat_n(ids.img, grid.cols));
-                    out.ids.push(if row == grid.rows {
-                        ids.end
-                    } else {
-                        ids.row_break
-                    });
+                    out.ids.push(if row == grid.rows { ids.end } else { ids.row_break });
                 }
                 last_image_end = out.ids.len();
             }

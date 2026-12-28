@@ -57,21 +57,14 @@ impl Reply {
         ];
         let id =
             |(text, mark): (&str, Mark)| Some((tokenizer.find_special(text.as_bytes())?, mark));
-        Self {
-            marks: marks.into_iter().filter_map(id).collect(),
-            state: State::new(),
-        }
+        Self { marks: marks.into_iter().filter_map(id).collect(), state: State::new() }
     }
 
     /// The parts `token` completes.
     pub fn push(&mut self, tokenizer: &Tokenizer, token: TokenId) -> Vec<Part> {
         match self.marks.iter().find(|(id, _)| *id == token) {
             Some(&(_, mark)) => self.state.mark(mark),
-            None => self
-                .state
-                .bytes(tokenizer.token_bytes(token))
-                .into_iter()
-                .collect(),
+            None => self.state.bytes(tokenizer.token_bytes(token)).into_iter().collect(),
         }
     }
 
@@ -83,18 +76,12 @@ impl Reply {
 
 impl State {
     fn new() -> Self {
-        Self {
-            place: Place::Answer,
-            pending: Vec::new(),
-            name: Vec::new(),
-        }
+        Self { place: Place::Answer, pending: Vec::new(), name: Vec::new() }
     }
 
     fn mark(&mut self, mark: Mark) -> Vec<Part> {
         if mark == Mark::Args && matches!(self.place, Place::Name | Place::CallId) {
-            let name = String::from_utf8_lossy(&std::mem::take(&mut self.name))
-                .trim()
-                .to_owned();
+            let name = String::from_utf8_lossy(&std::mem::take(&mut self.name)).trim().to_owned();
             self.place = Place::Arguments;
             return vec![Part::Call(name)];
         }
@@ -146,11 +133,7 @@ impl State {
         let mut parts: Vec<Part> = self.part(&pending).into_iter().collect();
         if matches!(self.place, Place::Name | Place::CallId) {
             let name = std::mem::take(&mut self.name);
-            parts.push(Part::Text(format!(
-                "{}{}",
-                control::CALLS,
-                String::from_utf8_lossy(&name)
-            )));
+            parts.push(Part::Text(format!("{}{}", control::CALLS, String::from_utf8_lossy(&name))));
         }
         self.place = Place::Answer;
         parts

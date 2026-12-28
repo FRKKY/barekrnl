@@ -67,19 +67,14 @@ impl BatchPlanner {
     /// # Panics
     /// Without a session, or with more than [`MAX_BATCH`].
     pub fn new(most: &[usize]) -> Self {
-        assert!(
-            (1..=MAX_BATCH).contains(&most.len()),
-            "batch planner sessions"
-        );
+        assert!((1..=MAX_BATCH).contains(&most.len()), "batch planner sessions");
         let lane = |&most: &usize| Lane {
             most: most.min(MAX_VERIFY_ROWS - 1),
             open: true,
             found: false,
             reach: Vec::new(),
         };
-        Self {
-            lanes: most.iter().map(lane).collect(),
-        }
+        Self { lanes: most.iter().map(lane).collect() }
     }
 
     /// Session `l` drafts `drafts` tokens found in its context, and no others.
@@ -126,12 +121,7 @@ impl BatchPlanner {
         let n = self.lanes.len();
         let mut drafts: Vec<(f32, usize, usize)> = Vec::new();
         for (l, lane) in self.lanes.iter().enumerate() {
-            drafts.extend(
-                lane.reach
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &reach)| (reach, i, l)),
-            );
+            drafts.extend(lane.reach.iter().enumerate().map(|(i, &reach)| (reach, i, l)));
         }
         // A session's drafts reach less and less far, so every prefix of this
         // order is a prefix of each session's drafts.
@@ -172,12 +162,7 @@ mod tests {
             }
         }
         let chosen = planner.choose();
-        assert!(
-            chosen
-                .iter()
-                .zip(&made)
-                .all(|(c, m)| c <= m && *m < MAX_VERIFY_ROWS)
-        );
+        assert!(chosen.iter().zip(&made).all(|(c, m)| c <= m && *m < MAX_VERIFY_ROWS));
         assert!(p.len() + made.iter().sum::<usize>() <= MAX_BATCH_ROWS);
         chosen
     }
@@ -186,11 +171,7 @@ mod tests {
     fn sure_drafts_fill_the_pass_and_hopeless_ones_are_dropped() {
         for n in 1..=MAX_BATCH {
             let fill = (n * (MAX_VERIFY_ROWS - 1)).min(MAX_BATCH_ROWS - n);
-            assert_eq!(
-                run(&vec![1.0; n]).iter().sum::<usize>(),
-                fill,
-                "{n} sessions"
-            );
+            assert_eq!(run(&vec![1.0; n]).iter().sum::<usize>(), fill, "{n} sessions");
             assert_eq!(run(&vec![0.01; n]), vec![0; n]);
             for p in [0.0, 0.3, 0.6, 0.9] {
                 run(&vec![p; n]);
@@ -201,10 +182,7 @@ mod tests {
     #[test]
     fn rows_go_to_the_likelier_drafts() {
         let chosen = run(&[0.99, 0.2, 0.99, 0.2]);
-        assert!(
-            chosen[0] > 1 && chosen[2] > 1 && chosen[1] == 0 && chosen[3] == 0,
-            "{chosen:?}"
-        );
+        assert!(chosen[0] > 1 && chosen[2] > 1 && chosen[1] == 0 && chosen[3] == 0, "{chosen:?}");
     }
 
     #[test]

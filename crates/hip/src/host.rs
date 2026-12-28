@@ -129,11 +129,7 @@ impl HostMemory {
     /// Page-locked host memory (`hipHostMalloc`), mapped into the device
     /// when `mapped` (`hipHostMallocMapped`).
     pub fn pinned(bytes: usize, mapped: bool) -> Result<Self, HipError> {
-        let flags = if mapped {
-            sys::HIP_HOST_MALLOC_MAPPED
-        } else {
-            sys::HIP_HOST_MALLOC_DEFAULT
-        };
+        let flags = if mapped { sys::HIP_HOST_MALLOC_MAPPED } else { sys::HIP_HOST_MALLOC_DEFAULT };
         // Allocation may synchronise the device: wait until no capture runs.
         let _exclusive = deferred::exclusive("hipHostMalloc")?;
         let mut raw = std::ptr::null_mut::<c_void>();
@@ -142,13 +138,7 @@ impl HostMemory {
         check(status, "hipHostMalloc")?;
         let host = NonNull::new(raw.cast::<u8>())
             .ok_or(HipError::refused("hipHostMalloc returned null"))?;
-        Ok(Self {
-            release: Some(HostRelease {
-                host,
-                bytes,
-                kind: HostKind::Pinned,
-            }),
-        })
+        Ok(Self { release: Some(HostRelease { host, bytes, kind: HostKind::Pinned }) })
     }
 
     /// An unnamed memory file of `bytes` (`memfd_create`, `ftruncate`),
@@ -189,18 +179,13 @@ impl HostMemory {
             release: Some(HostRelease {
                 host,
                 bytes,
-                kind: HostKind::Memfd {
-                    fd,
-                    registered: false,
-                },
+                kind: HostKind::Memfd { fd, registered: false },
             }),
         })
     }
 
     fn parts(&self) -> &HostRelease {
-        self.release
-            .as_ref()
-            .expect("host memory is present until it is consumed")
+        self.release.as_ref().expect("host memory is present until it is consumed")
     }
 
     pub fn len(&self) -> usize {
@@ -214,14 +199,9 @@ impl HostMemory {
     /// Registers a memory file with HIP (`hipHostRegister`, mapped);
     /// page-locked memory is registered already.
     pub fn register(&mut self) -> Result<(), HipError> {
-        let parts = self
-            .release
-            .as_mut()
-            .expect("host memory is present until it is consumed");
+        let parts = self.release.as_mut().expect("host memory is present until it is consumed");
         let HostKind::Memfd { registered, .. } = &mut parts.kind else {
-            return Err(HipError::refused(
-                "page-locked memory is registered already",
-            ));
+            return Err(HipError::refused("page-locked memory is registered already"));
         };
         if *registered {
             return Err(HipError::refused("memory file is registered already"));
@@ -273,20 +253,10 @@ impl HostMemory {
             return Err((self, error));
         }
         let Some(device) = NonNull::new(device) else {
-            return Err((
-                self,
-                HipError::refused("hipHostGetDevicePointer returned null"),
-            ));
+            return Err((self, HipError::refused("hipHostGetDevicePointer returned null")));
         };
-        let release = self
-            .release
-            .take()
-            .expect("host memory is present until it is consumed");
-        Ok(DeviceBuffer::<u8>::host_visible(
-            stream.inner(),
-            device,
-            release,
-        ))
+        let release = self.release.take().expect("host memory is present until it is consumed");
+        Ok(DeviceBuffer::<u8>::host_visible(stream.inner(), device, release))
     }
 }
 
@@ -295,15 +265,10 @@ impl std::fmt::Debug for HostMemory {
         let parts = self.parts();
         let kind = match parts.kind {
             HostKind::Pinned => "pinned",
-            HostKind::Memfd {
-                registered: true, ..
-            } => "registered memory file",
+            HostKind::Memfd { registered: true, .. } => "registered memory file",
             HostKind::Memfd { .. } => "memory file",
         };
-        f.debug_struct("HostMemory")
-            .field("kind", &kind)
-            .field("bytes", &parts.bytes)
-            .finish()
+        f.debug_struct("HostMemory").field("kind", &kind).field("bytes", &parts.bytes).finish()
     }
 }
 

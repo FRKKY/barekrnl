@@ -56,23 +56,19 @@ pub fn record(
 }
 
 pub fn add(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
-    a.checked_add(b)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    a.checked_add(b).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 pub fn sub(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
-    a.checked_sub(b)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    a.checked_sub(b).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 pub fn mul(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
-    a.checked_mul(b)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    a.checked_mul(b).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 pub fn div(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
-    a.checked_div(b)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    a.checked_div(b).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 fn require(
@@ -86,11 +82,7 @@ fn require(
         return Err(LaunchError::ForeignStream { param });
     }
     if actual < required {
-        return Err(LaunchError::ExtentTooShort {
-            param,
-            required,
-            actual,
-        });
+        return Err(LaunchError::ExtentTooShort { param, required, actual });
     }
     Ok(())
 }
@@ -112,13 +104,7 @@ pub fn require_out<T>(
     slice: &DeviceSliceMut<'_, T>,
     required: usize,
 ) -> Result<(), LaunchError> {
-    require(
-        param,
-        Some(slice.home_stream()),
-        stream,
-        slice.len(),
-        required,
-    )
+    require(param, Some(slice.home_stream()), stream, slice.len(), required)
 }
 
 /// Index arguments: like `require_in`, and every value must lie below `limit`.
@@ -129,16 +115,7 @@ pub fn require_indices(
     required: usize,
     limit: usize,
 ) -> Result<(), LaunchError> {
-    require_index_spec(
-        stream,
-        param,
-        indices,
-        required,
-        limit,
-        u32::MAX,
-        false,
-        false,
-    )
+    require_index_spec(stream, param, indices, required, limit, u32::MAX, false, false)
 }
 
 /// Index arguments whose kernel bounds only `value & mask`, skips the
@@ -164,11 +141,7 @@ pub fn require_index_spec(
     }
     let bound = indices.bound();
     if usize::try_from(bound).map_or(true, |bound| bound > limit) {
-        return Err(LaunchError::IndexBound {
-            param,
-            bound,
-            limit,
-        });
+        return Err(LaunchError::IndexBound { param, bound, limit });
     }
     Ok(())
 }
@@ -210,13 +183,7 @@ pub fn require_indices_out(
     padded: bool,
     signed: bool,
 ) -> Result<(), LaunchError> {
-    require(
-        param,
-        Some(indices.home_stream()),
-        stream,
-        indices.len(),
-        required,
-    )?;
+    require(param, Some(indices.home_stream()), stream, indices.len(), required)?;
     let spec = indices.spec();
     if spec.mask != mask {
         return Err(LaunchError::IndexSpec {
@@ -231,11 +198,7 @@ pub fn require_indices_out(
         });
     }
     if usize::try_from(spec.bound).is_ok_and(|bound| below > bound) {
-        return Err(LaunchError::IndexBound {
-            param,
-            bound: spec.bound,
-            limit: below,
-        });
+        return Err(LaunchError::IndexBound { param, bound: spec.bound, limit: below });
     }
     // Non-negative int32 values need an unmasked bound within i32.
     if (signed || spec.signed) && (mask != u32::MAX || below > 1 << 31) {
@@ -269,10 +232,7 @@ pub fn require_derived(
     tag: u64,
 ) -> Result<(), LaunchError> {
     if indices.derived() != Some(source.derivation(tag)) {
-        return Err(LaunchError::Provenance {
-            param,
-            source: source_name,
-        });
+        return Err(LaunchError::Provenance { param, source: source_name });
     }
     Ok(())
 }
@@ -288,10 +248,7 @@ pub fn require_produced(
     tag: u64,
 ) -> Result<(), LaunchError> {
     if indices.derived() != Some(Derivation::geometry(key, tag)) {
-        return Err(LaunchError::Provenance {
-            param,
-            source: producer,
-        });
+        return Err(LaunchError::Provenance { param, source: producer });
     }
     Ok(())
 }
@@ -308,13 +265,10 @@ pub fn require_quant(
     tail: usize,
 ) -> Result<(), LaunchError> {
     let row_bytes =
-        weights
-            .format()
-            .encoded_bytes(cols as u64)
-            .ok_or(LaunchError::InvalidArgument {
-                param,
-                reason: "columns are not a whole number of format blocks",
-            })?;
+        weights.format().encoded_bytes(cols as u64).ok_or(LaunchError::InvalidArgument {
+            param,
+            reason: "columns are not a whole number of format blocks",
+        })?;
     let required = usize::try_from(row_bytes)
         .ok()
         .and_then(|b| b.checked_mul(rows))
@@ -363,19 +317,11 @@ pub fn precondition(
     launcher: &'static str,
     requirement: &'static str,
 ) -> Result<(), LaunchError> {
-    if holds {
-        Ok(())
-    } else {
-        Err(LaunchError::Precondition {
-            launcher,
-            requirement,
-        })
-    }
+    if holds { Ok(()) } else { Err(LaunchError::Precondition { launcher, requirement }) }
 }
 
 pub fn rem(a: usize, b: usize, param: &'static str) -> Result<usize, LaunchError> {
-    a.checked_rem(b)
-        .ok_or(LaunchError::ExtentOverflow { param })
+    a.checked_rem(b).ok_or(LaunchError::ExtentOverflow { param })
 }
 
 pub fn finish(
@@ -416,14 +362,8 @@ mod tests {
             mul(usize::MAX, 2, "cache"),
             Err(LaunchError::ExtentOverflow { param: "cache" })
         );
-        assert_eq!(
-            sub(1, 2, "tail"),
-            Err(LaunchError::ExtentOverflow { param: "tail" })
-        );
-        assert_eq!(
-            div(1, 0, "rows"),
-            Err(LaunchError::ExtentOverflow { param: "rows" })
-        );
+        assert_eq!(sub(1, 2, "tail"), Err(LaunchError::ExtentOverflow { param: "tail" }));
+        assert_eq!(div(1, 0, "rows"), Err(LaunchError::ExtentOverflow { param: "rows" }));
     }
 }
 

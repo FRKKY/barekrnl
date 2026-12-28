@@ -166,9 +166,7 @@ pub(crate) struct Columns {
 
 impl std::fmt::Debug for Columns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Columns")
-            .field("bytes", &self.qs.len())
-            .finish_non_exhaustive()
+        f.debug_struct("Columns").field("bytes", &self.qs.len()).finish_non_exhaustive()
     }
 }
 
@@ -199,20 +197,16 @@ impl Block {
     /// block that has them.
     pub fn moe_read(&self) -> Option<(F32Slot, F32Slot)> {
         match &self.ffn {
-            Some(Ffn {
-                layers: Layers::Moe { hc_read, moe },
-                ..
-            }) => Some((*hc_read, moe.pre_exp_norm)),
+            Some(Ffn { layers: Layers::Moe { hc_read, moe }, .. }) => {
+                Some((*hc_read, moe.pre_exp_norm))
+            }
             _ => None,
         }
     }
 
     fn moe_mut(&mut self) -> Option<&mut Moe> {
         match &mut self.ffn {
-            Some(Ffn {
-                layers: Layers::Moe { moe, .. },
-                ..
-            }) => Some(moe),
+            Some(Ffn { layers: Layers::Moe { moe, .. }, .. }) => Some(moe),
             _ => None,
         }
     }
@@ -277,12 +271,7 @@ impl Layout {
     }
 
     fn load_later(&mut self, t: &TensorRef, repack: Repack) {
-        self.loads.push(Load {
-            shard: t.shard,
-            offset: t.offset,
-            bytes: t.size_bytes,
-            repack,
-        });
+        self.loads.push(Load { shard: t.shard, offset: t.offset, bytes: t.size_bytes, repack });
     }
 
     fn q8(&mut self, t: &TensorRef) -> Q8Slot {
@@ -303,35 +292,20 @@ impl Layout {
         };
         let mut row = 0;
         for t in parts {
-            self.load_later(
-                t,
-                Repack::Q8 {
-                    into,
-                    row,
-                    rows: rows(t),
-                },
-            );
+            self.load_later(t, Repack::Q8 { into, row, rows: rows(t) });
             row += rows(t);
         }
         into
     }
 
     fn floats(&mut self, t: &TensorRef) -> F32Slot {
-        let slot = F32Slot {
-            at: self.take(t.size_bytes),
-            len: t.elements() as usize,
-        };
+        let slot = F32Slot { at: self.take(t.size_bytes), len: t.elements() as usize };
         self.load_later(t, Repack::Copy(slot));
         slot
     }
 
     fn dense(&mut self, t: &TensorRef) -> DenseSlot {
-        let slot = DenseSlot {
-            at: self.take(t.size_bytes),
-            n: rows(t),
-            k: columns(t),
-            bf16: true,
-        };
+        let slot = DenseSlot { at: self.take(t.size_bytes), n: rows(t), k: columns(t), bf16: true };
         self.load_later(t, Repack::Bf16(slot));
         slot
     }
@@ -357,11 +331,7 @@ impl Layout {
     }
 
     fn hc(&mut self, w: &HcWeights) -> Hc {
-        Hc {
-            read: self.floats(&w.read),
-            write: self.floats(&w.write),
-            mix: self.floats(&w.mix),
-        }
+        Hc { read: self.floats(&w.read), write: self.floats(&w.write), mix: self.floats(&w.mix) }
     }
 
     fn gdp(&mut self, w: &GdpWeights) -> Gdp {
@@ -405,11 +375,7 @@ impl Layout {
     }
 
     fn relu2(&mut self, up: &TensorRef, down: &TensorRef) -> Relu2 {
-        Relu2 {
-            up: self.q8(up),
-            down: self.q8(down),
-            down_columns: None,
-        }
+        Relu2 { up: self.q8(up), down: self.q8(down), down_columns: None }
     }
 
     fn block(&mut self, w: &BlockWeights) -> Block {
@@ -425,10 +391,9 @@ impl Layout {
                 hc: self.hc(&ffn.hc),
                 layers: match &ffn.layers {
                     FfnLayers::Dense { up, down } => Layers::Dense(self.relu2(up, down)),
-                    FfnLayers::Moe { hc_read, moe } => Layers::Moe {
-                        hc_read: self.floats(hc_read),
-                        moe: Box::new(self.moe(moe)),
-                    },
+                    FfnLayers::Moe { hc_read, moe } => {
+                        Layers::Moe { hc_read: self.floats(hc_read), moe: Box::new(self.moe(moe)) }
+                    }
                 },
             }),
         }
@@ -472,10 +437,7 @@ impl Layout {
         let mut arena = alloc(self.bytes)?;
         let batches = self.batches()?;
         let staged = |batch: &[Load]| {
-            batch
-                .iter()
-                .map(|load| load.bytes.next_multiple_of(ALIGN))
-                .sum::<usize>()
+            batch.iter().map(|load| load.bytes.next_multiple_of(ALIGN)).sum::<usize>()
         };
         let mut staging = alloc(batches.iter().map(|batch| staged(batch)).max().unwrap_or(0))?;
         let mut upload = FileUpload::new()?;
@@ -487,12 +449,7 @@ impl Layout {
                 let Some(file) = files.get(load.shard) else {
                     return fail("a tensor of a file that is not open");
                 };
-                ranges.push(FileRange {
-                    file,
-                    offset: load.offset,
-                    size: load.bytes,
-                    at,
-                });
+                ranges.push(FileRange { file, offset: load.offset, size: load.bytes, at });
                 at += load.bytes.next_multiple_of(ALIGN);
             }
             upload.copy_ranges(&ranges, staging)?;
@@ -520,10 +477,7 @@ fn part<T: DeviceCopy>(
     at: usize,
     len: usize,
 ) -> Result<barekrnl_hip::DeviceSliceMut<'_, T>> {
-    arena
-        .slice_mut(at..at + len * size_of::<T>())
-        .cast::<T>()
-        .ok_or_else(misaligned)
+    arena.slice_mut(at..at + len * size_of::<T>()).cast::<T>().ok_or_else(misaligned)
 }
 
 fn misaligned() -> Error {
@@ -548,29 +502,11 @@ fn repack(
             let (qs, d) = (part.qs..part.qs + rows * part.ldq, rows * (part.k / 32));
             let ([], [qs, d]) = arena.views([], [qs, part.d..part.d + d * size_of::<F16>()]);
             let d = d.cast::<F16>().ok_or_else(misaligned)?;
-            launched(k::repack_q8(
-                stream,
-                raw,
-                qs,
-                d,
-                rows,
-                part.k as u32,
-                part.ldq as u32,
-            ))
+            launched(k::repack_q8(stream, raw, qs, d, rows, part.k as u32, part.ldq as u32))
         }
-        Repack::Experts {
-            into,
-            n,
-            k: cols,
-            pairs,
-        } => {
-            let ([], [qs, e]) = arena.views(
-                [],
-                [
-                    into.qs..into.qs + into.blocks * 16,
-                    into.e..into.e + into.blocks,
-                ],
-            );
+        Repack::Experts { into, n, k: cols, pairs } => {
+            let ([], [qs, e]) = arena
+                .views([], [into.qs..into.qs + into.blocks * 16, into.e..into.e + into.blocks]);
             let (experts, n, cols) = (sizes::EXPERTS as u32, n as u32, cols as u32);
             launched(if pairs {
                 k::repack_mxfp4_pairs(stream, raw, qs, e, experts, n, cols)
@@ -687,9 +623,7 @@ impl Filled {
     }
 
     fn freeze(self, stream: &Stream) -> Result<Arena> {
-        Ok(Arena {
-            bytes: self.arena.freeze(stream)?,
-        })
+        Ok(Arena { bytes: self.arena.freeze(stream)? })
     }
 }
 
@@ -756,11 +690,7 @@ impl Arena {
         } else {
             DenseValues::F32(self.view(w.at, len)?)
         };
-        Ok(Dense {
-            w: values,
-            n: w.n,
-            k: w.k,
-        })
+        Ok(Dense { w: values, n: w.n, k: w.k })
     }
 
     pub fn experts(&self, w: ExpertSlot) -> Result<Experts<'_>> {
@@ -808,16 +738,7 @@ impl Trunk {
             ffn.down_columns = Some(copy);
             bytes += size;
         }
-        Ok(Self {
-            arena,
-            blocks,
-            token_embd,
-            output,
-            output_norm,
-            hc_head_read,
-            gdp_blocks,
-            bytes,
-        })
+        Ok(Self { arena, blocks, token_embd, output, output_norm, hc_head_read, gdp_blocks, bytes })
     }
 }
 
@@ -836,12 +757,7 @@ fn copy_columns(stream: &Stream, w: Q8<'_>) -> Result<(Columns, usize)> {
         d.as_mut_slice(),
     ))?;
     let bytes = qs.len() + d.len() * size_of::<F16>();
-    let copy = Columns {
-        qs: qs.freeze(stream)?,
-        d: d.freeze(stream)?,
-        n: w.n,
-        k: w.k,
-    };
+    let copy = Columns { qs: qs.freeze(stream)?, d: d.freeze(stream)?, n: w.n, k: w.k };
     Ok((copy, bytes))
 }
 

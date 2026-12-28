@@ -45,9 +45,7 @@ impl GgufFiles {
 
     /// The parsed headers, in shard order.
     pub fn parse(&self) -> Result<Vec<Gguf<'_>>, String> {
-        std::iter::zip(&self.paths, &self.files)
-            .map(|(path, file)| parse(path, file))
-            .collect()
+        std::iter::zip(&self.paths, &self.files).map(|(path, file)| parse(path, file)).collect()
     }
 
     /// The files' paths, in shard order.

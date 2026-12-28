@@ -61,13 +61,7 @@ impl DeviceProbe {
             unsafe { sys::hipStreamDestroy(stream) };
             return Err(error);
         }
-        Ok(Self {
-            probe: Mutex::new(Probe {
-                stream,
-                buffer,
-                pending: false,
-            }),
-        })
+        Ok(Self { probe: Mutex::new(Probe { stream, buffer, pending: false }) })
     }
 
     /// Submits a copy unless one is outstanding, then reports its state
@@ -169,10 +163,7 @@ mod tests {
     fn a_poisoned_stream_counts_as_a_lost_context_while_it_lives() {
         let _faults = fault::sticky();
         let probe = DeviceProbe::new().expect("probe");
-        let (other, faulted) = (
-            Stream::new().expect("stream"),
-            Stream::new().expect("stream"),
-        );
+        let (other, faulted) = (Stream::new().expect("stream"), Stream::new().expect("stream"));
         // An error of the call alone leaves the stream usable.
         fault::inject("hipStreamSynchronize", 1);
         assert!(faulted.synchronize().is_err());

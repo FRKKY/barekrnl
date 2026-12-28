@@ -89,7 +89,6 @@ mod table;
 pub mod vmm;
 mod weights;
 
-pub use barekrnl_formats::GgmlType;
 pub use build_info::{BUILD_HIP_VERSION, BUILD_ROCM_ROOT, BUILD_ROCM_VERSION};
 pub use code_objects::{CodeObjectAnchor, CodeObjectLoad, load_code_objects};
 pub use deferred::collect as collect_deferred_frees;
@@ -99,6 +98,7 @@ pub use device::{
 };
 pub use error::{ErrorKind, HipError, LaunchError};
 pub use graph::{Graph, GraphCache, GraphRun, MismatchPolicy};
+pub use barekrnl_formats::GgmlType;
 pub use host::{HostMemory, Residency};
 pub use launch::Launch;
 pub use mapped::{MappedFile, advise_random_access, huge_page_buffer};

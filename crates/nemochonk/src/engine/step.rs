@@ -139,17 +139,7 @@ impl Engine {
             s.screened = false;
             let pos0 = s.pos;
             s.pos += 1;
-            m.follow(
-                Kind::Step,
-                &mut steps.rows,
-                s,
-                Kept {
-                    row0: row,
-                    pos0,
-                    keep: 1,
-                },
-                &[],
-            )?;
+            m.follow(Kind::Step, &mut steps.rows, s, Kept { row0: row, pos0, keep: 1 }, &[])?;
         }
         Ok(())
     }
@@ -174,10 +164,7 @@ impl Engine {
         if sessions.is_empty() || sessions.len() > MAX_BATCH || sessions.len() != tokens.len() {
             return invalid("verify batch size");
         }
-        if !tokens
-            .iter()
-            .all(|tokens| (1..=MAX_VERIFY_ROWS).contains(&tokens.len()))
-        {
+        if !tokens.iter().all(|tokens| (1..=MAX_VERIFY_ROWS).contains(&tokens.len())) {
             return invalid("verify rows out of range");
         }
         if tree != Tree::Chain && (tokens.len() != 1 || tokens[0].len() != 4) {
@@ -187,13 +174,7 @@ impl Engine {
         let mut row0 = 0;
         for (s, tokens) in sessions.iter().zip(tokens) {
             let (rows, pos0) = (tokens.len(), s.pos);
-            self.steps.pending.push(Pending {
-                session: s.id,
-                row0,
-                rows,
-                pos0,
-                tree,
-            });
+            self.steps.pending.push(Pending { session: s.id, row0, rows, pos0, tree });
             row0 += rows;
         }
         Ok(())
@@ -227,12 +208,7 @@ impl Engine {
             if pos0 + rows > m.max_context {
                 return fail("context full");
             }
-            lanes.push(Lane {
-                s,
-                row0,
-                rows,
-                pos0,
-            });
+            lanes.push(Lane { s, row0, rows, pos0 });
             row0 += rows;
         }
         for (lane, tokens) in lanes.iter_mut().zip(tokens) {
@@ -256,12 +232,7 @@ impl Engine {
         let hidden = steps.rows.hidden.slice(EMBD..(1 + rows) * EMBD);
         let screen = verify.flatten().filter(|_| rows <= sizes::SCREEN_ROWS);
         steps.screened = false;
-        match (
-            screen,
-            &m.mtp,
-            &mut self.drafts,
-            layers.lanes.as_mut_slice(),
-        ) {
+        match (screen, &m.mtp, &mut self.drafts, layers.lanes.as_mut_slice()) {
             (Some(margin), Some(mtp), Some(drafts), _) => {
                 steps.screened = true;
                 mtp.screen_head(m, drafts, hidden, steps.logits.as_mut_slice(), rows, margin)
@@ -281,23 +252,14 @@ impl Engine {
         settle(m, s, &steps.log, pending.row0, keep, 0x7654_3210)?;
         s.pos = pending.pos0 + keep;
         s.history.truncate(s.pos);
-        let kept = Kept {
-            row0: pending.row0,
-            pos0: pending.pos0,
-            keep,
-        };
+        let kept = Kept { row0: pending.row0, pos0: pending.pos0, keep };
         m.follow(Kind::Step, &mut steps.rows, s, kept, &[])
     }
 
     /// Keeps the path of the session's branched verification that ends at
     /// `row` (`AcceptTree`).
     pub fn accept_tree(&mut self, s: &mut Session, row: usize) -> Result<()> {
-        let tree = self
-            .steps
-            .pending
-            .iter()
-            .find(|p| p.session == s.id)
-            .map(|p| p.tree);
+        let tree = self.steps.pending.iter().find(|p| p.session == s.id).map(|p| p.tree);
         let kept = match tree {
             Some(Tree::SecondFirstDraft) if row == 3 => 1,
             Some(Tree::SecondSecondDraft) if row == 3 => 2,
@@ -315,11 +277,9 @@ impl Engine {
             let BlockState::Mqa(KeyRows { k: key, v, idx }) = block else {
                 continue;
             };
-            for (rows, width) in [
-                (key, sizes::HEAD_DIM),
-                (v, sizes::HEAD_DIM),
-                (idx, sizes::INDEXER_DIM),
-            ] {
+            for (rows, width) in
+                [(key, sizes::HEAD_DIM), (v, sizes::HEAD_DIM), (idx, sizes::INDEXER_DIM)]
+            {
                 let span = |row: usize| row * width..(row + 1) * width;
                 let ([source], [target]) = rows.views([span(from)], [span(to)]);
                 sources.push(halves(source)?);
@@ -335,22 +295,14 @@ impl Engine {
         let host = steps.rows.host_tokens.host_mut()?;
         let token = host[3];
         host[kept] = token;
-        let Rows {
-            host_tokens,
-            tokens,
-            ..
-        } = &mut steps.rows;
+        let Rows { host_tokens, tokens, .. } = &mut steps.rows;
         m.stream.upload_indices_async(host_tokens, 4, tokens)?;
         if let Some(entry) = s.history.get_mut(to) {
             *entry = token as i32;
         }
         s.pos = to + 1;
         s.history.truncate(s.pos);
-        let kept = Kept {
-            row0: 0,
-            pos0: pending.pos0,
-            keep: kept + 1,
-        };
+        let kept = Kept { row0: 0, pos0: pending.pos0, keep: kept + 1 };
         m.follow(Kind::Step, &mut steps.rows, s, kept, &[])
     }
 
@@ -396,8 +348,7 @@ impl Engine {
             let Some(mtp) = &s.mtp else {
                 return fail("screened logits without an MTP head");
             };
-            self.model
-                .head(mtp.h_last.as_slice(), s.logits.as_mut_slice(), 1)?;
+            self.model.head(mtp.h_last.as_slice(), s.logits.as_mut_slice(), 1)?;
             s.screened = false;
         }
         Ok(())
@@ -406,12 +357,7 @@ impl Engine {
     /// The token of the largest logit of each of the last batch's first
     /// `rows` rows, and that logit (`Predictions`); waits.
     pub fn step_maxima(&mut self, rows: usize) -> Result<Vec<(i32, f32)>> {
-        let Steps {
-            logits,
-            picks,
-            picked,
-            ..
-        } = &mut self.steps;
+        let Steps { logits, picks, picked, .. } = &mut self.steps;
         let ids = argmax(&self.model, logits.as_slice(), picks, rows)?;
         let mut copies = self.model.stream.begin_download(picked)?;
         for (row, &id) in ids.iter().enumerate() {
@@ -419,10 +365,7 @@ impl Engine {
             copies.copy_2d(logits.slice(at..at + 1), 1, row, 1, 1, 1)?;
         }
         copies.finish()?;
-        Ok(ids
-            .into_iter()
-            .zip(picked.host()?.iter().copied())
-            .collect())
+        Ok(ids.into_iter().zip(picked.host()?.iter().copied()).collect())
     }
 
     /// Copies up to eight of the last verification's rows, from `row0` on,
@@ -435,10 +378,7 @@ impl Engine {
             return invalid("logits rows out of range");
         }
         let logits = self.steps.logits.slice(row0 * VOCAB..(row0 + rows) * VOCAB);
-        Ok(self
-            .model
-            .stream
-            .download_async_front(logits, &mut drafts.rows)?)
+        Ok(self.model.stream.download_async_front(logits, &mut drafts.rows)?)
     }
 
     /// The rows [`Self::download_rows`] copied, one after another; waits.
@@ -456,9 +396,7 @@ impl Engine {
         let mut value = [0.0];
         let at = usize::try_from(ids[0]).ok().filter(|&at| at < VOCAB);
         if let Some(at) = at {
-            self.model
-                .stream
-                .download(s.logits.slice(at..at + 1), &mut value)?;
+            self.model.stream.download(s.logits.slice(at..at + 1), &mut value)?;
         }
         Ok((ids[0], value[0]))
     }
@@ -495,9 +433,7 @@ pub(crate) fn copy_all(
     sources: &[DeviceSlice<'_, f32>],
     targets: &mut [DeviceSliceMut<'_, f32>],
 ) -> Result<()> {
-    let batches = sources
-        .chunks(sizes::COPY_REGIONS)
-        .zip(targets.chunks_mut(sizes::COPY_REGIONS));
+    let batches = sources.chunks(sizes::COPY_REGIONS).zip(targets.chunks_mut(sizes::COPY_REGIONS));
     for (sources, targets) in batches {
         let floats: Vec<u32> = sources.iter().map(|source| source.len() as u32).collect();
         let count = sources.len() as u32;
@@ -527,16 +463,7 @@ fn settle(
     let count = states.len() as u32;
     let (stream, log) = (&m.stream, log.as_slice());
     let (row0, rows) = (row0 as u32, rows as u32);
-    launched(k::gdp_settle(
-        stream,
-        &mut states,
-        &mut convs,
-        count,
-        log,
-        row0,
-        rows,
-        path,
-    ))
+    launched(k::gdp_settle(stream, &mut states, &mut convs, count, log, row0, rows, path))
 }
 
 /// The layers of a step, each session's cache work on its own state.
@@ -560,33 +487,13 @@ impl PassLayers for StepLayers<'_, '_> {
         };
         let tree = self.tree;
         let mut lanes = Vec::with_capacity(self.lanes.len());
-        for Lane {
-            s,
-            row0,
-            rows,
-            pos0,
-        } in &mut self.lanes
-        {
+        for Lane { s, row0, rows, pos0 } in &mut self.lanes {
             let BlockState::Mqa(keys) = &mut s.blocks[il] else {
                 return fail("session state of another model");
             };
-            lanes.push(KeyLane {
-                keys,
-                row0: *row0,
-                rows: *rows,
-                pos0: *pos0,
-                tree,
-            });
+            lanes.push(KeyLane { keys, row0: *row0, rows: *rows, pos0: *pos0, tree });
         }
-        attention(
-            m,
-            &m.trunk.arena,
-            work,
-            self.work,
-            mqa,
-            &mut lanes,
-            self.rows,
-        )
+        attention(m, &m.trunk.arena, work, self.work, mqa, &mut lanes, self.rows)
     }
 
     fn relu2(&mut self, m: &Model, work: &mut Work, ffn: &Relu2) -> Result<()> {
@@ -608,10 +515,7 @@ impl StepLayers<'_, '_> {
         }
         let o = (work.phase.slice(work.mixer.o.all()), LD_GDP);
         let to = (work.mixed.as_mut_slice(), LD);
-        m.trunk
-            .arena
-            .q8(gdp.out)?
-            .mm(&m.stream, Kind::Step, o, to, self.rows, STORE)
+        m.trunk.arena.q8(gdp.out)?.mm(&m.stream, Kind::Step, o, to, self.rows, STORE)
     }
 
     /// The block up to its output product, all sessions in one launch; false
@@ -696,9 +600,7 @@ impl StepLayers<'_, '_> {
             Some(log) => log.slice_mut(block..block + sizes::GDP_LOG_CONV),
             None => work.phase.slice_mut(spans.proj.all()),
         };
-        arena
-            .q8(gdp.proj)?
-            .mm(stream, Kind::Step, xa, (proj, ROW), n, STORE)?;
+        arena.q8(gdp.proj)?.mm(stream, Kind::Step, xa, (proj, ROW), n, STORE)?;
         for lane in &mut self.lanes {
             let BlockState::Gdp(state) = &mut lane.s.blocks[il] else {
                 return fail("session state of another model");
@@ -725,9 +627,8 @@ impl StepLayers<'_, '_> {
                 None => {
                     let conv = spans.conv.from(row * sizes::GDP_CHANNELS);
                     let g = spans.g.from(row * sizes::GDP_HEADS);
-                    let ([proj], [conv, g, beta, o]) = work
-                        .phase
-                        .views([spans.proj.from(row * ROW)], [conv, g, beta, o]);
+                    let ([proj], [conv, g, beta, o]) =
+                        work.phase.views([spans.proj.from(row * ROW)], [conv, g, beta, o]);
                     (proj, conv, g, None, beta, o)
                 }
             };
@@ -771,9 +672,7 @@ pub(crate) fn attention(
     let (stream, spans) = (&m.stream, work.mixer);
     let proj = (work.phase.slice_mut(spans.proj.all()), ROW);
     let xa = (work.xa.as_slice(), LD);
-    arena
-        .q8(mqa.proj)?
-        .mm(stream, Kind::Step, xa, proj, rows, STORE)?;
+    arena.q8(mqa.proj)?.mm(stream, Kind::Step, xa, proj, rows, STORE)?;
     store_keys(m, arena, mqa, work, lanes, rows)?;
     if lanes.iter().any(KeyLane::sparse) {
         index_queries(m, Kind::Step, arena, mqa, work, rows)?;
@@ -784,10 +683,8 @@ pub(crate) fn attention(
             select_keys(m, Kind::Step, work, &mut step.score, lane, (0, lane.rows))?;
         }
         let (key, v) = (lane.keys.k.as_slice(), lane.keys.v.as_slice());
-        let ([q], [o]) = work.phase.views(
-            [spans.proj.from(lane.row0 * ROW)],
-            [spans.o.from(lane.row0 * LD_Q)],
-        );
+        let ([q], [o]) =
+            work.phase.views([spans.proj.from(lane.row0 * ROW)], [spans.o.from(lane.row0 * LD_Q)]);
         let (pos, n, ldq, ldo) = (lane.pos0 as u32, lane.rows as u32, ROW as u32, LD_Q as u32);
         let scratch = Some(step.score.as_mut_slice());
         launched(if sparse {
@@ -814,9 +711,7 @@ pub(crate) fn attention(
     }
     let o = (work.phase.slice(spans.o.all()), LD_Q);
     let to = (work.mixed.as_mut_slice(), LD);
-    arena
-        .q8(mqa.out)?
-        .mm(stream, Kind::Step, o, to, rows, STORE)
+    arena.q8(mqa.out)?.mm(stream, Kind::Step, o, to, rows, STORE)
 }
 
 /// Selects the lane's keys without a score matrix; false if they are too few
@@ -832,9 +727,7 @@ fn filter_keys(
         return Ok(false);
     }
     let (spans, floats, row) = (work.mixer, score.len(), lane.row0);
-    let Work {
-        phase, selection, ..
-    } = work;
+    let Work { phase, selection, .. } = work;
     let (sel, count) = selection.rows_mut(row, row + lane.rows)?;
     let launch = k::indexer_topk_decode_filtered(
         &m.stream,
@@ -856,10 +749,8 @@ fn filter_keys(
     }
     // Lists that hold every key need no look at the overflow word, which
     // would wait for the device.
-    Ok(
-        sizes::decode_filter_cannot_overflow(lane.end(), lane.rows, floats)
-            || filter_held(m, score)?,
-    )
+    Ok(sizes::decode_filter_cannot_overflow(lane.end(), lane.rows, floats)
+        || filter_held(m, score)?)
 }
 
 /// A squared-ReLU FFN: `work.xf` to `work.fed`. The down projection of few
@@ -875,18 +766,14 @@ fn relu2(
     let (stream, hid) = (&m.stream, work.ffn.hid.all());
     let xf = (work.xf.as_slice(), LD);
     let to = (work.phase.slice_mut(hid.clone()), LD_HID);
-    arena
-        .q8(ffn.up)?
-        .mm(stream, Kind::Step, xf, to, rows, RELU2)?;
+    arena.q8(ffn.up)?.mm(stream, Kind::Step, xf, to, rows, RELU2)?;
     let from = (work.phase.slice(hid), LD_HID);
     let to = (work.fed.as_mut_slice(), LD);
     match &ffn.down_columns {
         Some(columns) if rows <= sizes::COL_GEMV_ROWS => {
             columns.mm(stream, from, to, rows, step.columns.as_mut_slice())
         }
-        _ => arena
-            .q8(ffn.down)?
-            .mm(stream, Kind::Step, from, to, rows, STORE),
+        _ => arena.q8(ffn.down)?.mm(stream, Kind::Step, from, to, rows, STORE),
     }
 }
 
@@ -904,13 +791,9 @@ pub(crate) fn experts(
     let (stream, spans, n) = (&m.stream, work.ffn, rows as u32);
     let xs = (work.xs.as_slice(), LD);
     let router = work.phase.slice_mut(spans.router.all());
-    arena
-        .dense(moe.router)?
-        .mm(stream, false, xs, router, rows)?;
+    arena.dense(moe.router)?.mm(stream, false, xs, router, rows)?;
     let routed = 0..rows * sizes::SLOTS;
-    let ([router], [weights]) = work
-        .phase
-        .views([spans.router.all()], [spans.weights.all()]);
+    let ([router], [weights]) = work.phase.views([spans.router.all()], [spans.weights.all()]);
     launched(k::router_select(
         stream,
         router,
@@ -922,18 +805,13 @@ pub(crate) fn experts(
     ))?;
     let ids = work.ids.slice(routed);
     let latent = (work.phase.slice_mut(spans.latent.all()), sizes::LATENT);
-    arena
-        .q8(moe.latent_down)?
-        .mm(stream, Kind::Step, xs, latent, rows, STORE)?;
+    arena.q8(moe.latent_down)?.mm(stream, Kind::Step, xs, latent, rows, STORE)?;
     let (up, down) = (arena.experts(moe.up_exps)?, arena.experts(moe.down_exps)?);
     let ([latent], [h]) = work.phase.views([spans.latent.all()], [spans.h.all()]);
-    launched(k::moe_up(
-        stream, up.qs, up.e, up.packed, latent, ids, h, n, EXPERTS,
-    ))?;
-    let ([h, weights], [slots, normed]) = work.phase.views(
-        [spans.h.all(), spans.weights.all()],
-        [spans.slots.all(), spans.normed.all()],
-    );
+    launched(k::moe_up(stream, up.qs, up.e, up.packed, latent, ids, h, n, EXPERTS))?;
+    let ([h, weights], [slots, normed]) = work
+        .phase
+        .views([spans.h.all(), spans.weights.all()], [spans.slots.all(), spans.normed.all()]);
     launched(k::moe_down(
         stream,
         down.qs,
@@ -952,7 +830,5 @@ pub(crate) fn experts(
     relu2(m, arena, work, step, &moe.shared, rows)?;
     let normed = (work.phase.slice(spans.normed.all()), LD_LAT);
     let to = (work.fed.as_mut_slice(), LD);
-    arena
-        .q8(moe.latent_up)?
-        .mm(stream, Kind::Step, normed, to, rows, ADD)
+    arena.q8(moe.latent_up)?.mm(stream, Kind::Step, normed, to, rows, ADD)
 }

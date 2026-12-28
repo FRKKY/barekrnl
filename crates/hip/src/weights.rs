@@ -177,10 +177,7 @@ pub struct LoadedWeights {
 impl LoadedWeights {
     /// The tensor for `pending`. Panics for a handle of another loader.
     pub fn get<T: DeviceCopy>(&self, pending: Pending<T>) -> DeviceTensor<T> {
-        assert_eq!(
-            pending.loader, self.loader,
-            "tensor handle from another WeightLoader"
-        );
+        assert_eq!(pending.loader, self.loader, "tensor handle from another WeightLoader");
         let (owner, offset) = &self.tensors[pending.index];
         DeviceTensor::from_shared(Arc::clone(owner), *offset, pending.len)
     }
@@ -234,17 +231,12 @@ impl<'s> WeightLoader<'s> {
         offset: usize,
         len: usize,
     ) -> Result<Pending<T>, HipError> {
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .ok_or(HipError::refused("weight size overflows"))?;
-        if matches!(
-            self.placement,
-            Placement::Map | Placement::HostCopy | Placement::DeviceImage
-        ) && !offset.is_multiple_of(align_of::<T>())
+        let bytes =
+            len.checked_mul(size_of::<T>()).ok_or(HipError::refused("weight size overflows"))?;
+        if matches!(self.placement, Placement::Map | Placement::HostCopy | Placement::DeviceImage)
+            && !offset.is_multiple_of(align_of::<T>())
         {
-            return Err(HipError::refused(
-                "mapped weight is not aligned to its element type",
-            ));
+            return Err(HipError::refused("mapped weight is not aligned to its element type"));
         }
         self.add_parts(&[(file, offset, bytes)], 0)
     }
@@ -265,34 +257,24 @@ impl<'s> WeightLoader<'s> {
         if matches!(self.placement, Placement::Map | Placement::HostCopy)
             && (parts.len() != 1 || tail != 0)
         {
-            return Err(HipError::refused(
-                "joined or padded weights need a copy placement",
-            ));
+            return Err(HipError::refused("joined or padded weights need a copy placement"));
         }
         let mut bytes = 0usize;
         for &(file, offset, size) in parts {
-            let end = offset
-                .checked_add(size)
-                .ok_or(HipError::refused("weight range overflows"))?;
+            let end =
+                offset.checked_add(size).ok_or(HipError::refused("weight range overflows"))?;
             if end > file.len() {
                 return Err(HipError::refused("weight range lies outside its file"));
             }
-            bytes = bytes
-                .checked_add(size)
-                .ok_or(HipError::refused("weight size overflows"))?;
+            bytes = bytes.checked_add(size).ok_or(HipError::refused("weight size overflows"))?;
         }
-        let total = bytes
-            .checked_add(tail)
-            .ok_or(HipError::refused("weight size overflows"))?;
+        let total = bytes.checked_add(tail).ok_or(HipError::refused("weight size overflows"))?;
         if !total.is_multiple_of(size_of::<T>()) {
-            return Err(HipError::refused(
-                "weight bytes are not whole elements of its type",
-            ));
+            return Err(HipError::refused("weight bytes are not whole elements of its type"));
         }
         let start = self.arena_bytes.next_multiple_of(ARENA_ALIGNMENT);
-        let end = start
-            .checked_add(total)
-            .ok_or(HipError::refused("weight arena size overflows"))?;
+        let end =
+            start.checked_add(total).ok_or(HipError::refused("weight arena size overflows"))?;
         let first = self.entries.len();
         let mut arena_offset = start;
         for &(file, offset, size) in parts {
@@ -305,12 +287,7 @@ impl<'s> WeightLoader<'s> {
             arena_offset += size;
         }
         self.arena_bytes = end;
-        self.queued.push(Queued {
-            first,
-            parts: parts.len(),
-            bytes,
-            tail,
-        });
+        self.queued.push(Queued { first, parts: parts.len(), bytes, tail });
         Ok(Pending {
             loader: self.id,
             index: self.queued.len() - 1,
@@ -332,10 +309,7 @@ impl<'s> WeightLoader<'s> {
             Placement::HostCopy => self.finish_host_copy()?,
             Placement::DeviceImage => self.finish_device_image()?,
         };
-        Ok(LoadedWeights {
-            loader: self.id,
-            tensors,
-        })
+        Ok(LoadedWeights { loader: self.id, tensors })
     }
 
     /// Copies on the device from the registered file mappings into arenas of
@@ -381,11 +355,7 @@ impl<'s> WeightLoader<'s> {
         let mut start = 0;
         while start < self.queued.len() {
             // A run of tensors that fills one arena (at least one tensor).
-            let end = if start < tail {
-                tail
-            } else {
-                self.queued.len()
-            };
+            let end = if start < tail { tail } else { self.queued.len() };
             let mut offsets = Vec::new();
             let mut bytes = 0usize;
             for q in &self.queued[start..end] {
@@ -398,9 +368,7 @@ impl<'s> WeightLoader<'s> {
             }
             let mut arena = self.alloc_arena(bytes)?;
             if let Some(prefaulted) = prefaulted.take() {
-                prefaulted
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                prefaulted.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
             }
             for (q, &offset) in self.queued[start..].iter().zip(&offsets) {
                 let mut at = offset;
@@ -418,16 +386,13 @@ impl<'s> WeightLoader<'s> {
                         }
                     };
                     self.stream.copy(
-                        registrations[index]
-                            .1
-                            .slice(e.file_offset..e.file_offset + e.bytes),
+                        registrations[index].1.slice(e.file_offset..e.file_offset + e.bytes),
                         arena.slice_mut(at..at + e.bytes),
                     )?;
                     at += e.bytes;
                 }
                 if q.tail != 0 {
-                    self.stream
-                        .fill_bytes(arena.slice_mut(at..at + q.tail), 0)?;
+                    self.stream.fill_bytes(arena.slice_mut(at..at + q.tail), 0)?;
                 }
             }
             start += offsets.len();
@@ -548,8 +513,7 @@ impl<'s> WeightLoader<'s> {
         for (q, &(arena, offset)) in self.queued.iter().zip(&placed) {
             if q.tail != 0 {
                 let at = offset + q.bytes;
-                self.stream
-                    .fill_bytes(buffers[arena].slice_mut(at..at + q.tail), 0)?;
+                self.stream.fill_bytes(buffers[arena].slice_mut(at..at + q.tail), 0)?;
             }
         }
         let mut owners = Vec::with_capacity(buffers.len());
@@ -557,10 +521,7 @@ impl<'s> WeightLoader<'s> {
             // The first freeze waits for the tail fills on the stream.
             owners.push(Arc::clone(buffer.freeze(self.stream)?.owner()));
         }
-        Ok(placed
-            .into_iter()
-            .map(|(arena, offset)| (Arc::clone(&owners[arena]), offset))
-            .collect())
+        Ok(placed.into_iter().map(|(arena, offset)| (Arc::clone(&owners[arena]), offset)).collect())
     }
 
     /// Faults every distinct file into the page cache, in parallel.
@@ -632,9 +593,8 @@ impl<'s> WeightLoader<'s> {
     fn device_image(&self, file: &MappedFile) -> Result<Option<Arc<Owner>>, HipError> {
         let fits = crate::stream::device_memory()
             .is_ok_and(|(free, _)| heap_fits_above_reserve(free as u64, file.len() as u64));
-        let Some(mut image) = fits
-            .then(|| self.stream.alloc_persistent::<u8>(file.len()).ok())
-            .flatten()
+        let Some(mut image) =
+            fits.then(|| self.stream.alloc_persistent::<u8>(file.len()).ok()).flatten()
         else {
             return Ok(None);
         };
@@ -760,11 +720,7 @@ impl Published {
     fn wait_for_workers(&self, index: usize, stop: &AtomicBool) -> Result<(), HipError> {
         let poisoned = || HipError::refused("weight upload lock poisoned");
         let mut bases = self.bases.lock().map_err(|_| poisoned())?;
-        while index
-            > self
-                .started
-                .load(Ordering::Relaxed)
-                .saturating_add(ARENAS_AHEAD)
+        while index > self.started.load(Ordering::Relaxed).saturating_add(ARENAS_AHEAD)
             && !stop.load(Ordering::Relaxed)
         {
             bases = self.ready.wait(bases).map_err(|_| poisoned())?;
@@ -816,18 +772,10 @@ fn upload_worker(
         if !direct_files.iter().any(|(known, _)| *known == file) {
             direct_files.push((file, open_direct(entry.file.file())));
         }
-        let direct_file = direct_files
-            .iter()
-            .find(|(known, _)| *known == file)
-            .and_then(|(_, f)| f.as_ref());
-        let payload = read_chunk(
-            &entry.file,
-            direct_file,
-            offset,
-            task.size,
-            staging.host_mut()?,
-        )
-        .map_err(|_| HipError::refused("reading the weight file failed"))?;
+        let direct_file =
+            direct_files.iter().find(|(known, _)| *known == file).and_then(|(_, f)| f.as_ref());
+        let payload = read_chunk(&entry.file, direct_file, offset, task.size, staging.host_mut()?)
+            .map_err(|_| HipError::refused("reading the weight file failed"))?;
         let Some(base) = published.base(task.arena, stop)? else {
             break;
         };
@@ -896,18 +844,14 @@ struct FileShared {
 
 impl FileShared {
     fn lock(&self) -> Result<MutexGuard<'_, FileQueue>, HipError> {
-        self.queue
-            .lock()
-            .map_err(|_| HipError::refused("weight upload lock poisoned"))
+        self.queue.lock().map_err(|_| HipError::refused("weight upload lock poisoned"))
     }
 
     fn wait<'a>(
         &self,
         queue: MutexGuard<'a, FileQueue>,
     ) -> Result<MutexGuard<'a, FileQueue>, HipError> {
-        self.changed
-            .wait(queue)
-            .map_err(|_| HipError::refused("weight upload lock poisoned"))
+        self.changed.wait(queue).map_err(|_| HipError::refused("weight upload lock poisoned"))
     }
 }
 
@@ -987,15 +931,7 @@ impl FileUpload {
         size: usize,
         destination: DeviceBuffer<u8>,
     ) -> Result<(), HipError> {
-        self.copy_ranges(
-            &[FileRange {
-                file,
-                offset,
-                size,
-                at: 0,
-            }],
-            destination,
-        )
+        self.copy_ranges(&[FileRange { file, offset, size, at: 0 }], destination)
     }
 
     /// [`FileUpload::copy`] of several file ranges into one destination, each
@@ -1008,14 +944,8 @@ impl FileUpload {
         mut destination: DeviceBuffer<u8>,
     ) -> Result<(), HipError> {
         let inside = |range: &FileRange<'_>| {
-            range
-                .offset
-                .checked_add(range.size)
-                .is_some_and(|end| end <= range.file.len())
-                && range
-                    .at
-                    .checked_add(range.size)
-                    .is_some_and(|end| end <= destination.len())
+            range.offset.checked_add(range.size).is_some_and(|end| end <= range.file.len())
+                && range.at.checked_add(range.size).is_some_and(|end| end <= destination.len())
         };
         if !ranges.iter().all(inside) {
             let mut queue = self.shared.lock()?;
@@ -1156,14 +1086,8 @@ fn file_transfer(
     stream: &Stream,
     staging: &mut PinnedBuffer<u8>,
 ) -> Result<(), HipError> {
-    let payload = read_chunk(
-        &task.file,
-        direct,
-        task.offset,
-        task.size,
-        staging.host_mut()?,
-    )
-    .map_err(|_| HipError::refused("reading the weight file failed"))?;
+    let payload = read_chunk(&task.file, direct, task.offset, task.size, staging.host_mut()?)
+        .map_err(|_| HipError::refused("reading the weight file failed"))?;
     let source = staging.host()?[payload].as_ptr();
     // SAFETY: the destination lies inside a buffer the `FileUpload` owns
     // (`copy` checked the range) and frees or returns only after this chunk
@@ -1261,11 +1185,7 @@ mod tests {
         let (offset, size) = (DIRECT_ALIGNMENT + 5, DIRECT_ALIGNMENT);
         let mut staging = vec![0u8; 3 * DIRECT_ALIGNMENT];
         let range = read_chunk(&file, Some(&failing), offset, size, &mut staging).unwrap();
-        assert_eq!(
-            range,
-            0..size,
-            "the buffered read places the bytes at the start"
-        );
+        assert_eq!(range, 0..size, "the buffered read places the bytes at the start");
         assert_eq!(staging[range], bytes[offset..offset + size]);
         drop(file);
         let _ = std::fs::remove_file(&path);
@@ -1277,9 +1197,8 @@ mod tests {
     #[cfg(feature = "gpu")]
     fn cached_copies_split_into_arenas_with_a_short_last_one() {
         let path = std::env::temp_dir().join(format!("gufo-arenas-{}.bin", std::process::id()));
-        let bytes: Vec<u8> = (0..1u32 << 16)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8)
-            .collect();
+        let bytes: Vec<u8> =
+            (0..1u32 << 16).map(|i| (i.wrapping_mul(2_654_435_761) >> 9) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = MappedFile::open(&path).unwrap();
         let stream = Stream::new().unwrap();
@@ -1292,10 +1211,7 @@ mod tests {
             offset += size + 7;
         }
         let placed = loader.finish_cached_with(4096, 600).unwrap();
-        let weights = LoadedWeights {
-            loader: loader.id,
-            tensors: placed,
-        };
+        let weights = LoadedWeights { loader: loader.id, tensors: placed };
         let tensors: Vec<_> = queued
             .into_iter()
             .map(|(offset, size, pending)| (offset, size, weights.get(pending)))
@@ -1326,9 +1242,8 @@ mod tests {
     #[cfg(feature = "gpu")]
     fn direct_copies_split_into_arenas() {
         let path = std::env::temp_dir().join(format!("gufo-direct-{}.bin", std::process::id()));
-        let bytes: Vec<u8> = (0..1u32 << 16)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8 | 1)
-            .collect();
+        let bytes: Vec<u8> =
+            (0..1u32 << 16).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8 | 1).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = MappedFile::open(&path).unwrap();
         let stream = Stream::new().unwrap();
@@ -1342,9 +1257,7 @@ mod tests {
                 // Two ranges and a tail in one tensor.
                 expected.extend_from_slice(&bytes[40_000..40_100]);
                 expected.extend_from_slice(&[0; 32]);
-                loader
-                    .add_parts::<u8>(&[(&file, offset, size), (&file, 40_000, 100)], 32)
-                    .unwrap()
+                loader.add_parts::<u8>(&[(&file, offset, size), (&file, 40_000, 100)], 32).unwrap()
             } else {
                 loader.add::<u8>(&file, offset, size).unwrap()
             };
@@ -1352,10 +1265,7 @@ mod tests {
             offset += size + 7;
         }
         let placed = loader.finish_direct_with(4096).unwrap();
-        let weights = LoadedWeights {
-            loader: loader.id,
-            tensors: placed,
-        };
+        let weights = LoadedWeights { loader: loader.id, tensors: placed };
         let tensors: Vec<_> = queued
             .into_iter()
             .map(|(expected, pending)| (expected, weights.get(pending)))
@@ -1389,18 +1299,12 @@ mod tests {
         let stream = Stream::new().unwrap();
         let mut loader = WeightLoader::new(&stream, Placement::DirectCopy);
         let data = loader.add_parts::<u8>(&[(&file, 0, 4000)], 0).unwrap();
-        let empty: Vec<_> = (0..6)
-            .map(|_| loader.add_parts::<u8>(&[(&file, 0, 0)], 4000).unwrap())
-            .collect();
+        let empty: Vec<_> =
+            (0..6).map(|_| loader.add_parts::<u8>(&[(&file, 0, 0)], 4000).unwrap()).collect();
         let placed = loader.finish_direct_with(4096).unwrap();
-        let weights = LoadedWeights {
-            loader: loader.id,
-            tensors: placed,
-        };
+        let weights = LoadedWeights { loader: loader.id, tensors: placed };
         let mut back = vec![0u8; 4000];
-        stream
-            .download(weights.get(data).view(), &mut back)
-            .unwrap();
+        stream.download(weights.get(data).view(), &mut back).unwrap();
         assert!(back.iter().all(|&b| b == 5));
         for pending in empty {
             let tensor = weights.get(pending);
@@ -1418,9 +1322,8 @@ mod tests {
     #[cfg(feature = "gpu")]
     fn joined_weights_with_a_zero_tail() {
         let path = std::env::temp_dir().join(format!("gufo-joined-{}.bin", std::process::id()));
-        let bytes: Vec<u8> = (0..1u32 << 14)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8 | 1)
-            .collect();
+        let bytes: Vec<u8> =
+            (0..1u32 << 14).map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8 | 1).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = MappedFile::open(&path).unwrap();
         let stream = Stream::new().unwrap();
@@ -1435,9 +1338,8 @@ mod tests {
         ] {
             let mut loader = WeightLoader::new(&stream, placement).managed_arenas(managed);
             let single = loader.add::<u8>(&file, 7, 33).unwrap();
-            let joined = loader
-                .add_parts::<u8>(&[(&file, 100, 300), (&file, 5000, 212)], 64)
-                .unwrap();
+            let joined =
+                loader.add_parts::<u8>(&[(&file, 100, 300), (&file, 5000, 212)], 64).unwrap();
             let weights = loader.finish().unwrap();
             let (single, joined) = (weights.get(single), weights.get(joined));
             let mut back = vec![0u8; joined.len()];
@@ -1456,11 +1358,7 @@ mod tests {
         for placement in [Placement::Map, Placement::HostCopy] {
             let mut loader = WeightLoader::new(&stream, placement);
             assert!(loader.add_parts::<u8>(&[(&file, 0, 64)], 16).is_err());
-            assert!(
-                loader
-                    .add_parts::<u8>(&[(&file, 0, 64), (&file, 64, 64)], 0)
-                    .is_err()
-            );
+            assert!(loader.add_parts::<u8>(&[(&file, 0, 64), (&file, 64, 64)], 0).is_err());
         }
         let mut loader = WeightLoader::new(&stream, Placement::DirectCopy);
         assert!(loader.add_parts::<f32>(&[(&file, 0, 6)], 0).is_err());
@@ -1474,9 +1372,8 @@ mod tests {
     #[test]
     fn direct_and_buffered_reads_agree() {
         let path = std::env::temp_dir().join(format!("gufo-read-chunk-{}.bin", std::process::id()));
-        let bytes: Vec<u8> = (0..(3 << 20) as u32)
-            .map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
-            .collect();
+        let bytes: Vec<u8> =
+            (0..(3 << 20) as u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
         let file = MappedFile::open(&path).unwrap();
         let mut staging = vec![0u8; CHUNK + DIRECT_ALIGNMENT];

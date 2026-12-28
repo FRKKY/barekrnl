@@ -26,12 +26,7 @@ impl<T: DeviceCopy, const WIDTH: usize> RowTable<T, WIDTH> {
     pub fn new(stream: &Stream) -> Result<Self, HipError> {
         let mut header = stream.alloc::<u64>(2)?;
         stream.upload(&[0, 0], header.as_mut_slice())?;
-        Ok(Self {
-            header,
-            rows: None,
-            count: 0,
-            tag: 0,
-        })
+        Ok(Self { header, rows: None, count: 0, tag: 0 })
     }
 
     /// Replaces the rows and the tag, in the order of `stream` (the home

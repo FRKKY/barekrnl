@@ -48,9 +48,7 @@ fn main() -> Result<()> {
             let mut done = 0;
             for position in window.positions() {
                 for token in &tokens[done..position] {
-                    engine
-                        .decode(&mut [&mut session], &[*token])
-                        .map_err(text)?;
+                    engine.decode(&mut [&mut session], &[*token]).map_err(text)?;
                 }
                 done = position;
                 engine.read_logits(&session, &mut row).map_err(text)?;
@@ -61,10 +59,7 @@ fn main() -> Result<()> {
         let logits = engine.prefill_rows(&mut session, &tokens).map_err(text)?;
         for position in window.positions() {
             let at = (position - 1) * VOCAB;
-            engine
-                .stream()
-                .download(logits.slice(at..at + VOCAB), &mut row)
-                .map_err(text)?;
+            engine.stream().download(logits.slice(at..at + VOCAB), &mut row).map_err(text)?;
             give(&row)?;
         }
         Ok(())

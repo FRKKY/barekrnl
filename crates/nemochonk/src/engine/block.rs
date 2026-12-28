@@ -126,18 +126,7 @@ impl Model {
         let w = self.trunk.arena.q8(self.trunk.token_embd)?;
         let rows = tokens.len() as u32;
         let (cols, ldq) = (w.k as u32, w.ldq as u32);
-        launched(k::embed_q8(
-            &self.stream,
-            w.qs,
-            w.d,
-            cols,
-            ldq,
-            tokens,
-            rows,
-            out,
-            copies,
-            w.n,
-        ))
+        launched(k::embed_q8(&self.stream, w.qs, w.d, cols, ldq, tokens, rows, out, copies, w.n))
     }
 
     /// Overwrites the embeddings of positions `[pos0, pos0 + rows)` in `to`,
@@ -157,9 +146,7 @@ impl Model {
             if first >= end {
                 continue;
             }
-            let source = span
-                .rows
-                .range((first - span.first) * EMBD..(end - span.first) * EMBD);
+            let source = span.rows.range((first - span.first) * EMBD..(end - span.first) * EMBD);
             for copy in 0..copies {
                 let at = ((first - pos0) * copies + copy) * EMBD;
                 let len = ((end - first - 1) * copies + 1) * EMBD;
@@ -249,9 +236,7 @@ impl Model {
             Layers::Moe { moe, .. } => layers.moe(self, &mut r.work, moe)?,
         }
         let (ffn_mix, ffn_write) = (arena.floats(ffn.hc.mix)?, arena.floats(ffn.hc.write)?);
-        let Work {
-            xa, xs, mixed, fed, ..
-        } = &mut r.work;
+        let Work { xa, xs, mixed, fed, .. } = &mut r.work;
         let streams = r.streams.as_mut_slice();
         let Some(reads) = next_reads else {
             return launched(k::hc_write(
@@ -293,8 +278,7 @@ impl Model {
         let end = first + rows;
         launched(k::hc_read(
             &self.stream,
-            r.streams
-                .slice(first * sizes::STREAM_FLOATS..end * sizes::STREAM_FLOATS),
+            r.streams.slice(first * sizes::STREAM_FLOATS..end * sizes::STREAM_FLOATS),
             rows as u32,
             self.trunk.arena.floats(self.trunk.hc_head_read)?,
             self.trunk.arena.floats(self.trunk.output_norm)?,
@@ -317,20 +301,9 @@ impl Model {
         logits: DeviceSliceMut<'_, f32>,
         rows: usize,
     ) -> Result<()> {
-        let kind = if rows <= super::scratch::MAX_BATCH_ROWS {
-            Kind::Step
-        } else {
-            Kind::Prompt
-        };
+        let kind = if rows <= super::scratch::MAX_BATCH_ROWS { Kind::Step } else { Kind::Prompt };
         let output = self.trunk.arena.q8(self.trunk.output)?;
-        output.mm(
-            &self.stream,
-            kind,
-            (hidden, EMBD),
-            (logits, VOCAB),
-            rows,
-            STORE,
-        )
+        output.mm(&self.stream, kind, (hidden, EMBD), (logits, VOCAB), rows, STORE)
     }
 }
 
@@ -370,9 +343,8 @@ pub(crate) fn store_keys(
     const ROW: usize = mqa_rows::ROWS;
     let stream = &m.stream;
     let spans = work.mixer;
-    let ([proj], [idx_k]) = work
-        .phase
-        .views([spans.proj.from(mqa_rows::IDX_K)], [spans.idx_k.all()]);
+    let ([proj], [idx_k]) =
+        work.phase.views([spans.proj.from(mqa_rows::IDX_K)], [spans.idx_k.all()]);
     launched(k::layer_norm(
         stream,
         proj,
@@ -439,9 +411,7 @@ pub(crate) fn index_queries(
     let queries = arena.q8(mqa.idx_q_b)?;
     queries.mm(stream, kind, (x, EMBD), (q, sizes::INDEXER_Q), rows, STORE)?;
     let weights = work.phase.slice_mut(spans.idx_w.all());
-    arena
-        .dense(mqa.idx_proj)?
-        .mm(stream, false, (work.xa.as_slice(), LD), weights, rows)
+    arena.dense(mqa.idx_proj)?.mm(stream, false, (work.xa.as_slice(), LD), weights, rows)
 }
 
 /// The scale of the indexer's scores: 1 / sqrt(its query width).
@@ -468,9 +438,7 @@ pub(crate) fn select_keys(
         let rows = chunk.min(end - done);
         let (row, pos) = (lane.row0 + done, (lane.pos0 + done) as u32);
         let q = work.phase.slice(spans.idx_q.from(row * sizes::INDEXER_Q));
-        let w = work
-            .phase
-            .slice(spans.idx_w.from(row * sizes::INDEXER_HEADS));
+        let w = work.phase.slice(spans.idx_w.from(row * sizes::INDEXER_HEADS));
         let (n, scores, scale) = (rows as u32, score.as_mut_slice(), score_scale());
         launched(match kind {
             Kind::Prompt => {

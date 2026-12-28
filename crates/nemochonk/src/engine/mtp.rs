@@ -76,15 +76,7 @@ impl Signs {
     fn of(stream: &Stream, head: Q8<'_>) -> Result<Self> {
         let (n, k, ldq) = (head.n as u32, head.k as u32, head.ldq as u32);
         let mut energy = stream.alloc::<f32>(head.k)?;
-        launched(k::column_energy(
-            stream,
-            head.qs,
-            head.d,
-            n,
-            k,
-            ldq,
-            energy.as_mut_slice(),
-        ))?;
+        launched(k::column_energy(stream, head.qs, head.d, n, k, ldq, energy.as_mut_slice()))?;
         let mut host = vec![0.0; head.k];
         stream.download(energy.as_slice(), &mut host)?;
         let mut dims = indices(stream, sizes::SIGN_DIMS, head.k)?;
@@ -102,11 +94,7 @@ impl Signs {
             bits.as_mut_slice(),
             scale.as_mut_slice(),
         ))?;
-        Ok(Self {
-            bits: bits.freeze(stream)?,
-            scale: scale.freeze(stream)?,
-            dims,
-        })
+        Ok(Self { bits: bits.freeze(stream)?, scale: scale.freeze(stream)?, dims })
     }
 
     fn bytes(&self) -> usize {
@@ -130,10 +118,7 @@ impl Screen {
         ))?;
         let mut slack = [0.0; 4];
         stream.download(bounds.as_slice(), &mut slack)?;
-        Ok(Self {
-            sketch: sketch.freeze(stream)?,
-            slack,
-        })
+        Ok(Self { sketch: sketch.freeze(stream)?, slack })
     }
 
     fn bytes(&self) -> usize {
@@ -146,12 +131,7 @@ impl MtpHead {
     pub fn new(stream: &Stream, block: MtpBlock, head: Q8<'_>) -> Result<Self> {
         let (signs, screen) = (Signs::of(stream, head)?, Screen::of(stream, head)?);
         let bytes = block.bytes + signs.bytes() + screen.bytes();
-        Ok(Self {
-            block,
-            signs,
-            screen,
-            bytes,
-        })
+        Ok(Self { block, signs, screen, bytes })
     }
 
     /// The head's values of every row of `logits` that can come within
@@ -193,13 +173,7 @@ impl MtpHead {
     /// `eh_proj [enorm(embedding) | hnorm(hidden)]`, to `work.fed`, and its
     /// norm to `work.xa`.
     fn enter(&self, m: &Model, kind: Kind, r: &mut Rows, run: MtpRows<'_>) -> Result<()> {
-        let MtpRows {
-            pos,
-            rows,
-            token,
-            hidden,
-            input,
-        } = run;
+        let MtpRows { pos, rows, token, hidden, input } = run;
         let (stream, eps, n) = (&m.stream, m.config.rms_eps, rows as u32);
         let (arena, embd) = (&self.block.arena, EMBD as u32);
         let tokens = r.tokens.slice(token..token + rows);
@@ -210,18 +184,7 @@ impl MtpHead {
         let mut norm = |x: DeviceSlice<'_, f32>, w, at: usize| {
             let to = work.phase.slice_mut(hid.from(at));
             let ld = LD_HID as u32;
-            launched(k::rms_norm(
-                stream,
-                x,
-                embd,
-                w,
-                Some(to),
-                None,
-                ld,
-                embd,
-                n,
-                eps,
-            ))
+            launched(k::rms_norm(stream, x, embd, w, Some(to), None, ld, embd, n, eps))
         };
         norm(work.xf.as_slice(), arena.floats(self.block.enorm)?, 0)?;
         let hidden = match hidden {
@@ -231,9 +194,7 @@ impl MtpHead {
         norm(hidden, arena.floats(self.block.hnorm)?, EMBD)?;
         let joined = (work.phase.slice(hid.all()), LD_HID);
         let to = (work.fed.as_mut_slice(), LD);
-        arena
-            .q8(self.block.eh_proj)?
-            .mm(stream, kind, joined, to, rows, STORE)?;
+        arena.q8(self.block.eh_proj)?.mm(stream, kind, joined, to, rows, STORE)?;
         let norm = arena.floats(self.block.attn_norm)?;
         rms_norm(m, work.fed.as_slice(), norm, work.xa.as_mut_slice(), rows)
     }
@@ -276,18 +237,7 @@ fn rms_norm(
     rows: usize,
 ) -> Result<()> {
     let (ld, dim, eps) = (LD as u32, EMBD as u32, m.config.rms_eps);
-    launched(k::rms_norm(
-        &m.stream,
-        x,
-        ld,
-        w,
-        Some(out),
-        None,
-        ld,
-        dim,
-        rows as u32,
-        eps,
-    ))
+    launched(k::rms_norm(&m.stream, x, ld, w, Some(out), None, ld, dim, rows as u32, eps))
 }
 
 impl Model {
@@ -319,18 +269,7 @@ impl Model {
             let rows = keep - skipped;
             state.regions.back(first, end)?;
             let (token, hidden) = (row0 + skipped, Hidden::Pass(hidden));
-            head.enter(
-                self,
-                kind,
-                r,
-                MtpRows {
-                    pos: first,
-                    rows,
-                    token,
-                    hidden,
-                    input,
-                },
-            )?;
+            head.enter(self, kind, r, MtpRows { pos: first, rows, token, hidden, input })?;
             let (arena, mqa, work) = (&head.block.arena, &head.block.mqa, &mut r.work);
             let proj = work.phase.slice_mut(work.mixer.proj.from(mqa_rows::K));
             let xa = (work.xa.as_slice(), LD);
@@ -342,13 +281,7 @@ impl Model {
                 rows,
                 STORE,
             )?;
-            let lane = KeyLane {
-                keys: &mut state.keys,
-                row0: 0,
-                rows,
-                pos0: first,
-                tree: 0,
-            };
+            let lane = KeyLane { keys: &mut state.keys, row0: 0, rows, pos0: first, tree: 0 };
             store_keys(self, arena, mqa, work, &mut [lane], rows)?;
         }
         state.rows = state.rows.max(end);
@@ -370,8 +303,7 @@ impl Model {
     ) -> Result<usize> {
         let to = if row0 == 0 { 0 } else { 1 + r.rows };
         let span = |row: usize, rows: usize| row * EMBD..(row + rows) * EMBD;
-        self.stream
-            .copy(state.h_last.as_slice(), r.hidden.slice_mut(span(to, 1)))?;
+        self.stream.copy(state.h_last.as_slice(), r.hidden.slice_mut(span(to, 1)))?;
         if row0 > 0 && keep > 1 {
             let rows = keep - 1;
             let ([from], [to]) = r.hidden.views([span(1 + row0, rows)], [span(to + 1, rows)]);
@@ -436,11 +368,7 @@ pub struct DraftPick {
 fn pick(ids: &[i32], logits: &[f32]) -> DraftPick {
     let weight = |logit: f32| (logit - logits[0]).exp();
     let sum: f32 = logits.iter().map(|&logit| weight(logit)).sum();
-    DraftPick {
-        token: ids[0],
-        prob: 1.0 / sum,
-        second: weight(logits[1]) / sum,
-    }
+    DraftPick { token: ids[0], prob: 1.0 / sum, second: weight(logits[1]) / sum }
 }
 
 impl Engine {
@@ -490,11 +418,7 @@ impl Engine {
         let (mut ids, mut logits) = (vec![0; n], vec![0.0; n]);
         stream.download(drafts.ids.slice(0..n), &mut ids)?;
         stream.download(drafts.values.slice(0..n), &mut logits)?;
-        Ok(ids
-            .chunks(PICK_TOP)
-            .zip(logits.chunks(PICK_TOP))
-            .map(|(i, l)| pick(i, l))
-            .collect())
+        Ok(ids.chunks(PICK_TOP).zip(logits.chunks(PICK_TOP)).map(|(i, l)| pick(i, l)).collect())
     }
 
     /// Greedy drafts of each session, which stands before `tokens[i]` and
@@ -528,10 +452,8 @@ impl Engine {
             if next.is_empty() {
                 break;
             }
-            let last: Vec<i32> = next
-                .iter()
-                .map(|&l| drafts[l].last().copied().unwrap_or(tokens[l]))
-                .collect();
+            let last: Vec<i32> =
+                next.iter().map(|&l| drafts[l].last().copied().unwrap_or(tokens[l])).collect();
             let mut live: Vec<&mut Session> = sessions
                 .iter_mut()
                 .enumerate()
@@ -602,14 +524,7 @@ impl Engine {
         if self.steps.verifying() {
             return invalid("a draft before the last verification was accepted");
         }
-        let (
-            m,
-            Steps {
-                rows: r,
-                work: step_work,
-                ..
-            },
-        ) = (&self.model, &mut self.steps);
+        let (m, Steps { rows: r, work: step_work, .. }) = (&self.model, &mut self.steps);
         let (Some(head), Some(drafts)) = (&m.mtp, &mut self.drafts) else {
             return invalid("no MTP head loaded");
         };
@@ -658,13 +573,7 @@ impl Engine {
         };
         r.upload_tokens(&m.stream, tokens)?;
         // Without input rows an entered row does not depend on its position.
-        let entered = MtpRows {
-            pos: 0,
-            rows: n,
-            token: 0,
-            hidden: Hidden::Of(hidden),
-            input: &[],
-        };
+        let entered = MtpRows { pos: 0, rows: n, token: 0, hidden: Hidden::Of(hidden), input: &[] };
         head.enter(m, Kind::Step, r, entered)?;
         drafts.order.truncate(step);
         drafts.order.push(sessions.iter().map(|s| s.id).collect());
@@ -678,17 +587,9 @@ impl Engine {
             if step == 0 {
                 state.rows = s.pos;
             }
-            lanes.push(KeyLane {
-                keys: &mut state.keys,
-                row0,
-                rows: 1,
-                pos0,
-                tree: 0,
-            });
+            lanes.push(KeyLane { keys: &mut state.keys, row0, rows: 1, pos0, tree: 0 });
         }
-        let out = drafts
-            .hidden
-            .slice_mut(row(step, 0).start..row(step, n - 1).end);
+        let out = drafts.hidden.slice_mut(row(step, 0).start..row(step, n - 1).end);
         head.row(m, r, step_work, &mut lanes, out)?;
         head.shortlist(m, drafts, step, n)
     }
@@ -709,50 +610,24 @@ impl MtpHead {
         let n = lanes.len();
         step::attention(m, arena, work, step_work, &self.block.mqa, lanes, n)?;
         // The residual is `mixed`: the input `fed` and the mixer's output.
-        launched(k::add_in_place(
-            stream,
-            work.fed.as_slice(),
-            work.mixed.as_mut_slice(),
-            n * LD,
-        ))?;
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), n * LD))?;
         let norm = arena.floats(self.block.ffn_norm)?;
         rms_norm(m, work.mixed.as_slice(), norm, work.xf.as_mut_slice(), n)?;
         let norm = arena.floats(self.block.moe.pre_exp_norm)?;
         rms_norm(m, work.fed.as_slice(), norm, work.xs.as_mut_slice(), n)?;
         step::experts(m, arena, work, step_work, &self.block.moe, n)?;
-        launched(k::add_in_place(
-            stream,
-            work.fed.as_slice(),
-            work.mixed.as_mut_slice(),
-            n * LD,
-        ))?;
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), n * LD))?;
         let norm = arena.floats(self.block.head_norm)?;
         let (ld, dim, eps) = (LD as u32, EMBD as u32, m.config.rms_eps);
         let x = work.mixed.as_slice();
-        launched(k::rms_norm(
-            stream,
-            x,
-            ld,
-            norm,
-            Some(out),
-            None,
-            dim,
-            dim,
-            n as u32,
-            eps,
-        ))
+        launched(k::rms_norm(stream, x, ld, norm, Some(out), None, dim, dim, n as u32, eps))
     }
 
     /// The head rows the signs rank best for each of draft step `step`'s
     /// `lanes` hidden rows, and their Q8 logits.
     fn shortlist(&self, m: &Model, drafts: &mut Drafts, step: usize, lanes: usize) -> Result<()> {
         const PER_CHUNK: usize = SHORTLIST / (VOCAB / sizes::SHORTLIST_CHUNK);
-        let Drafts {
-            hidden,
-            shortlist,
-            logits,
-            ..
-        } = drafts;
+        let Drafts { hidden, shortlist, logits, .. } = drafts;
         let (row0, embd, n) = (step * MAX_BATCH, EMBD as u32, lanes as u32);
         let hidden = hidden.slice(row0 * EMBD..(row0 + lanes) * EMBD);
         launched(k::sign_scores_chunk_top_lanes(

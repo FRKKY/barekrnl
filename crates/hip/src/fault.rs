@@ -14,9 +14,7 @@ thread_local! {
 #[cfg(feature = "gpu")]
 pub(crate) fn sticky() -> std::sync::MutexGuard<'static, ()> {
     static STICKY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    STICKY
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    STICKY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Makes the next check of `operation` fail with `code` (the GPU tests).

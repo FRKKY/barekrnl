@@ -30,11 +30,7 @@ static PENDING: Mutex<Vec<Deferred>> = Mutex::new(Vec::new());
 pub(crate) enum Deferred {
     /// Device memory from `hipMallocAsync` on `home`; `shared` memory may have
     /// been read on any stream.
-    Device {
-        ptr: NonNull<c_void>,
-        home: Arc<StreamInner>,
-        shared: bool,
-    },
+    Device { ptr: NonNull<c_void>, home: Arc<StreamInner>, shared: bool },
     /// Exactly sized device memory from `hipMalloc`; `hipFree` synchronises
     /// the device implicitly.
     Exact { ptr: NonNull<c_void> },
@@ -102,9 +98,7 @@ pub(crate) fn exclusive(
     if capturing_here() {
         return Err(HipError::capture_violation(operation));
     }
-    let guard = GATE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     free_queue(lock_pending());
     Ok(guard)
 }
@@ -115,9 +109,7 @@ pub(crate) fn defer(entry: Deferred) {
 }
 
 fn lock_pending() -> MutexGuard<'static, Vec<Deferred>> {
-    PENDING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Frees what is safe to free now. Never blocks on a running capture.
@@ -128,11 +120,7 @@ pub fn collect() {
     }
     // Stream-ordered frees only need their own stream to stop capturing.
     pending.retain(|entry| match entry {
-        Deferred::Device {
-            ptr,
-            home,
-            shared: false,
-        } if !home.is_capturing() => {
+        Deferred::Device { ptr, home, shared: false } if !home.is_capturing() => {
             // SAFETY: allocated by hipMallocAsync on `home`, used only on
             // `home`, which no longer captures; the free follows every use.
             unsafe {
