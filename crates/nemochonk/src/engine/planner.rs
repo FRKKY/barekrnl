@@ -25,6 +25,8 @@ const ROW_MS: f32 = 2.4;
 const TOKEN_MS: [f32; MAX_BATCH] = [8.0, 7.5, 6.5, 6.0, 5.5, 5.5, 5.5, 5.0];
 /// The acceptance expected of a draft not made yet.
 const NEXT_DRAFT: f32 = 0.6;
+/// The acceptance of a draft found in the context.
+const FOUND_DRAFT: f32 = 0.88;
 
 /// The chance that a draft is accepted, from the head's probabilities of it
 /// and of its second-best token; `later`: not the step's first draft
@@ -42,6 +44,8 @@ pub fn acceptance(best: f32, second: f32, later: bool) -> f32 {
 struct Lane {
     most: usize,
     open: bool,
+    /// Its drafts were found in the context, not made by the head.
+    found: bool,
     /// The chance that drafts `0..=i` are all accepted.
     reach: Vec<f32>,
 }
@@ -67,9 +71,19 @@ impl BatchPlanner {
         let lane = |&most: &usize| Lane {
             most: most.min(MAX_VERIFY_ROWS - 1),
             open: true,
+            found: false,
             reach: Vec::new(),
         };
         Self { lanes: most.iter().map(lane).collect() }
+    }
+
+    /// Session `l` drafts `drafts` tokens found in its context, and no others.
+    pub fn found(&mut self, l: usize, drafts: usize) {
+        let lane = &mut self.lanes[l];
+        (lane.open, lane.found) = (false, true);
+        for _ in 0..drafts.min(lane.most) {
+            lane.reach.push(lane.last() * FOUND_DRAFT);
+        }
     }
 
     /// The sessions to draft one more token for in one pass, ascending; none:
@@ -81,7 +95,8 @@ impl BatchPlanner {
         let mut next: Vec<usize> = (0..n).filter(|&l| worth(&self.lanes[l])).collect();
         // The likeliest first, as many as the pass has rows left for.
         next.sort_by(|&a, &b| self.lanes[b].last().total_cmp(&self.lanes[a].last()));
-        let drafted: usize = self.lanes.iter().map(|lane| lane.reach.len()).sum();
+        let made = self.lanes.iter().filter(|lane| !lane.found);
+        let drafted: usize = made.map(|lane| lane.reach.len()).sum();
         next.truncate(MAX_BATCH_ROWS - n - drafted);
         let total: f32 = next.iter().map(|&l| gain(&self.lanes[l])).sum();
         if next.is_empty() || total <= DRAFT_MS[next.len() - 1] {
@@ -113,7 +128,7 @@ impl BatchPlanner {
         drafts.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let pass = PASS_MS[n - 1];
         let (mut tokens, mut best, mut take) = (0.0, -pass[n - 1], 0);
-        for (i, draft) in drafts.iter().enumerate() {
+        for (i, draft) in drafts.iter().take(MAX_BATCH_ROWS - n).enumerate() {
             tokens += draft.0;
             let value = tokens * TOKEN_MS[n - 1] - pass[n + i];
             if value > best {
@@ -168,6 +183,18 @@ mod tests {
     fn rows_go_to_the_likelier_drafts() {
         let chosen = run(&[0.99, 0.2, 0.99, 0.2]);
         assert!(chosen[0] > 1 && chosen[2] > 1 && chosen[1] == 0 && chosen[3] == 0, "{chosen:?}");
+    }
+
+    #[test]
+    fn found_drafts_share_the_rows_with_made_ones() {
+        let mut planner = BatchPlanner::new(&[7, 2]);
+        planner.found(0, 7);
+        assert_eq!(planner.next(), [1]);
+        assert!(planner.choose()[0] > 2);
+        let mut full = BatchPlanner::new(&[7; MAX_BATCH]);
+        (0..MAX_BATCH).for_each(|l| full.found(l, 7));
+        assert!(full.next().is_empty());
+        assert!(full.choose().iter().sum::<usize>() <= MAX_BATCH_ROWS - MAX_BATCH);
     }
 
     #[test]

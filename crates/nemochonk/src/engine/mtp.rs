@@ -15,6 +15,7 @@ use crate::error::{Result, fail, invalid, launched};
 use crate::state_layout::MtpState;
 
 use super::block::{InputRows, KeyLane, Model, store_keys};
+use super::lookup::{context, lookup};
 use super::ops::{Kind, STORE};
 use super::planner::{BatchPlanner, acceptance};
 use super::scratch::{EMBD, LD, LD_HID, MAX_BATCH, MAX_VERIFY_ROWS, Rows, VOCAB, indices};
@@ -421,7 +422,8 @@ impl Engine {
     }
 
     /// Greedy drafts of each session, which stands before `tokens[i]` and
-    /// may verify `most[i]` of them: those worth their rows in one pass
+    /// may verify `most[i]` of them, copied from its context where that
+    /// repeats, else the head's: those worth their rows in one pass
     /// ([`BatchPlanner`]).
     pub fn draft_planned(
         &mut self,
@@ -434,6 +436,17 @@ impl Engine {
             return invalid("draft batch size");
         }
         let (mut planner, mut drafts) = (BatchPlanner::new(most), vec![Vec::new(); n]);
+        for (l, s) in sessions.iter().enumerate() {
+            // Its history is not always known.
+            if s.history.len() == s.pos {
+                let context = context(&s.history, tokens[l]);
+                let (depth, long) = (most[l].min(DRAFT_DEPTH), most[l].min(LOOKUP_DEPTH));
+                drafts[l] = lookup(&context, depth, long).to_vec();
+            }
+            if !drafts[l].is_empty() {
+                planner.found(l, drafts[l].len());
+            }
+        }
         for step in 0.. {
             let next = planner.next();
             if next.is_empty() {

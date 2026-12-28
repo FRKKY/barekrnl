@@ -5,6 +5,7 @@
 //! to eight.
 
 mod block;
+mod lookup;
 mod mtp;
 mod ops;
 mod parts;
