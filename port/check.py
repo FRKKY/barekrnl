@@ -8,7 +8,7 @@ cuda, deps = map(pathlib.Path, sys.argv[1:3])
 here = pathlib.Path(__file__).parent
 flags = ["clang++-20", "-x", "cuda", f"--cuda-path={cuda}", "--offload-arch=sm_80", "-O2", "-std=c++20",
          "-fsyntax-only", "-ferror-limit=0", "-Wno-unknown-cuda-version", "-DENGINE_ENABLE_HIP=1",
-         "-D__HIP_PLATFORM_NVIDIA__=1", f"-I{here}", f"-I{deps}/hipother/hipnv/include", f"-I{deps}/HIP/include",
+         "-D__HIP_PLATFORM_NVIDIA__=1", f"-I{here}", "-idirafter", str(here / "stub"), f"-I{deps}/hipother/hipnv/include", f"-I{deps}/HIP/include",
          "-I.", "-include", "hip/hip_runtime.h", "-include", "bk_shim.hpp"]
 kinds, report = collections.Counter(), {}
 for d in ("crates/nemochonk/hip", "crates/nemochonk/kernels"):
