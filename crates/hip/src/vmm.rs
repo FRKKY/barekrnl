@@ -581,7 +581,7 @@ impl StateBackend for HipStateBackend {
     type Home = Stream;
 
     fn create_page(&self) -> Option<PhysicalPage> {
-        PhysicalPage::create().ok()
+        PhysicalPage::create().inspect_err(|e| eprintln!("no state page: {e}")).ok()
     }
 
     fn page_key(&self, page: &PhysicalPage) -> Option<usize> {
