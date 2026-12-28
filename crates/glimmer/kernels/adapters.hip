@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "crates/glimmer/hip/draft_layers.hpp"
 #include "crates/glimmer/hip/layers.hpp"
 #include "crates/glimmer/hip/packed_gemm.hpp"
 
@@ -240,6 +241,100 @@ bool AttendAll(const void* q, const float* gate, const std::uint32_t* k_cache,
                    .window = 0,
                    .segments = rocm::kGlobalSegments},
                   stream);
+  return true;
+}
+
+bool AddRows(float* y, const float* x, std::uint32_t rows, std::uint32_t cols,
+             hipStream_t stream) {
+  if (rows == 0 || cols == 0)
+    return false;
+  rocm::AddRows(y, x, std::size_t{rows} * cols, stream);
+  return true;
+}
+
+bool NormRows(float* x, const float* gain, float eps, float* out,
+              std::uint32_t rows, std::uint32_t cols, hipStream_t stream) {
+  if (rows == 0 || cols == 0)
+    return false;
+  rocm::ResidualNorm(x, nullptr, gain, eps, out, rows, cols, stream);
+  return true;
+}
+
+bool MultiplyBrain(const void* matrix, std::uint32_t m, const float* x,
+                   float* y, std::uint32_t rows, std::uint32_t cols,
+                   hipStream_t stream) {
+  if (m == 0 || rows == 0 || cols == 0 || cols % rocm::kBrainUnit != 0)
+    return false;
+  rocm::MultiplyBrain(static_cast<const Bits*>(matrix), m, x, y, rows, cols,
+                      stream);
+  return true;
+}
+
+bool ConvolveIn(const void* base, const float* dynamic, const float* x,
+                std::uint32_t* codes, float* sums, float* scale,
+                std::uint32_t rows, std::uint32_t cols, hipStream_t stream) {
+  if (!Normed(rows, cols))
+    return false;
+  rocm::ConvolveQuantize({.base = static_cast<const Bits*>(base)}, dynamic, x,
+                         {.codes = codes, .sums = sums, .scale = scale}, rows,
+                         cols, stream);
+  return true;
+}
+
+bool ConvolveOut(const void* base, const float* dynamic, const float* in,
+                 float* x, const float* gain, float eps, float* out,
+                 std::uint32_t rows, std::uint32_t cols, hipStream_t stream) {
+  if (!Normed(rows, cols))
+    return false;
+  rocm::ConvolveResidualNorm({.base = static_cast<const Bits*>(base)}, dynamic,
+                             in, x, gain, eps, out, rows, cols, stream);
+  return true;
+}
+
+bool AttendBlock(const void* q, const void* k_cache, const void* v_cache,
+                 std::uint32_t tiles, float* out, std::uint32_t kv_heads,
+                 std::uint32_t position, std::uint32_t window,
+                 hipStream_t stream) {
+  if (!Held(tiles, rocm::kDraftBlock, position) || kv_heads == 0 ||
+      window == 0)
+    return false;
+  rocm::BlockAttention({.q = static_cast<const Bits*>(q),
+                        .cache = {.k = Mutable<Bits>(k_cache),
+                                  .v = Mutable<Bits>(v_cache),
+                                  .ring_tiles = tiles},
+                        .out = out,
+                        .kv_heads = kv_heads,
+                        .position = position,
+                        .window = window},
+                       stream);
+  return true;
+}
+
+bool TopCandidates(const float* logits, std::int32_t* best, std::uint32_t rows,
+                   std::uint32_t cols, hipStream_t stream) {
+  if (rows == 0 || cols < rocm::kCandidates)
+    return false;
+  rocm::TopCandidates(logits, best, rows, cols, stream);
+  return true;
+}
+
+bool ScoreCandidates(const float* logits, const std::int32_t* candidates,
+                     const float* condition, const void* predecessor,
+                     const void* successor, const std::int32_t* anchors,
+                     float* scores, std::uint32_t blocks, std::uint32_t vocab,
+                     std::uint32_t rank, hipStream_t stream) {
+  if (blocks == 0 || vocab == 0 || rank == 0)
+    return false;
+  rocm::ScoreCandidates({.logits = logits,
+                         .candidates = candidates,
+                         .condition = condition,
+                         .predecessor = static_cast<const Bits*>(predecessor),
+                         .successor = static_cast<const Bits*>(successor),
+                         .anchors = anchors,
+                         .scores = scores,
+                         .vocab = vocab,
+                         .rank = rank},
+                        blocks * (rocm::kDraftBlock - 1), stream);
   return true;
 }
 
