@@ -1,4 +1,6 @@
-//! The language model on the device: plain forwards, without drafts.
+//! The language model and its drafter on the device.
+
+mod drafter;
 
 use std::path::Path;
 
@@ -10,6 +12,7 @@ use barekrnl_hip::{
 use crate::Result;
 use crate::config::{Config, GROUP};
 use crate::tensors::{Packed, Tensors};
+use drafter::{Drafter, Ring};
 
 /// Most tokens of one forward, and most rows it computes logits for.
 pub const PASS: usize = 2048;
@@ -160,12 +163,26 @@ enum Keys {
 /// One conversation.
 pub struct Session {
     keys: Vec<Keys>,
+    /// The drafter's keys and values by layer; empty without one.
+    rings: Vec<Ring>,
     position: usize,
+    /// Tokens of its last forward.
+    last: usize,
 }
 
 impl Session {
     pub fn position(&self) -> usize {
         self.position
+    }
+
+    /// Takes back the last `rows` tokens of a forward of up to
+    /// [`LOGIT_ROWS`]: drafts that were not accepted.
+    pub fn take_back(&mut self, rows: usize) -> Result<()> {
+        if self.last > LOGIT_ROWS || rows >= self.last {
+            return Err("glimmer: these tokens cannot be taken back".into());
+        }
+        (self.position, self.last) = (self.position - rows, self.last - rows);
+        Ok(())
     }
 }
 
@@ -178,6 +195,7 @@ pub struct Engine {
     norm: DeviceTensor<f32>,
     layers: Vec<Layer>,
     scratch: Scratch,
+    drafter: Option<Drafter>,
     logit_rows: usize,
 }
 
@@ -187,8 +205,9 @@ fn ring_tiles(window: usize, context: usize) -> usize {
 }
 
 impl Engine {
-    /// Loads the model of `directory` for sessions of up to `context` tokens.
-    pub fn load(directory: &Path, context: usize) -> Result<Self> {
+    /// Loads the model of `directory`, and the drafter of `draft`, for
+    /// sessions of up to `context` tokens.
+    pub fn load(directory: &Path, draft: Option<&Path>, context: usize) -> Result<Self> {
         let path = directory.join("config.json");
         let json =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -229,6 +248,7 @@ impl Engine {
         let head = Matrix::of(s, files.packed("lm_head", c.vocab, c.hidden)?)?;
         let norm = vector(s, &files.norm(&format!("{root}.norm"), c.hidden, 0.0)?)?;
         let scratch = Scratch::new(s, &c, context)?;
+        let drafter = draft.map(|path| Drafter::load(s, path, &c, context)).transpose()?;
         Ok(Self {
             stream,
             config: c,
@@ -238,6 +258,7 @@ impl Engine {
             norm,
             layers,
             scratch,
+            drafter,
             logit_rows: 0,
         })
     }
@@ -263,7 +284,8 @@ impl Engine {
                 }
             });
         }
-        Ok(Session { keys, position: 0 })
+        let rings = self.drafter.as_ref().map(|d| d.new_rings(s, self.context)).transpose()?;
+        Ok(Session { keys, rings: rings.unwrap_or_default(), position: 0, last: 0 })
     }
 
     /// Runs up to [`PASS`] tokens and computes the logits of the last
@@ -312,6 +334,9 @@ impl Engine {
             project(stream, [&layer.ffn_down], y, &w.act, 0, n, c.ffn as u32)?;
             let next = layers.get(i + 1).map_or(&self.norm, |next| &next.attn_norm);
             w.add_norm(stream, c, Some(&layer.post_ffn_norm), next, n)?;
+            if let Some(drafter) = &mut self.drafter {
+                drafter.fuse(stream, w.x.as_slice(), i, &mut s.rings, [n, first, hidden])?;
+            }
         }
         if logit_rows > 0 {
             let (some, vocab) = (logit_rows as u32, c.vocab as u32);
@@ -321,7 +346,7 @@ impl Engine {
             launched(k::cap_logits(stream, w.logits.as_mut_slice(), some, vocab, gain, cap))?;
         }
         self.logit_rows = logit_rows;
-        s.position += rows;
+        (s.position, s.last) = (s.position + rows, rows);
         Ok(())
     }
 
@@ -387,7 +412,8 @@ fn project<const N: usize>(
 
 impl Scratch {
     fn new(s: &Stream, c: &Config, context: usize) -> Result<Self> {
-        let rows = PASS.min(context);
+        // At least what a block of drafts needs.
+        let rows = PASS.min(context).max(64);
         let floats = |n: usize| s.alloc_persistent::<f32>(n).map_err(text);
         let widest = c.hidden.max(c.ffn).max(c.q_dim());
         let segments = ((c.window + 16) / 256 + 2).max(context.div_ceil(TILE) / 64 + 34);

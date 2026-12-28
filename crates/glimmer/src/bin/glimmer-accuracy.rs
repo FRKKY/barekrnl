@@ -26,7 +26,7 @@ struct Args {
 fn main() -> Result<(), String> {
     let args = Args::parse();
     let windows = windows(&args.windows, &args.reference)?;
-    let mut engine = Engine::load(&args.model, CONTEXT)?;
+    let mut engine = Engine::load(&args.model, None, CONTEXT)?;
     let mut row = Vec::new();
     score(&windows, |window, give| {
         let mut session = engine.new_session()?;

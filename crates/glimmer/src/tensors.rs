@@ -130,6 +130,11 @@ impl Tensors {
         Ok(Packed { rows, cols, codes, scale, offset })
     }
 
+    /// The bytes of the bfloat16 tensor `name`.
+    pub fn brain(&self, name: &str, shape: &[usize]) -> Result<&[u8]> {
+        self.get(name, "BF16", 2, shape)
+    }
+
     /// The bfloat16 vector `name.weight`, plus `shift`.
     pub fn norm(&self, name: &str, len: usize, shift: f32) -> Result<Vec<f32>> {
         let bytes = self.get(&format!("{name}.weight"), "BF16", 2, &[len])?;
