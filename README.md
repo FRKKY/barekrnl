@@ -1,29 +1,63 @@
 # barekrnl
 
-Pure-Rust + AMDGPU HIP (`gfx1151` / Strix Halo) LLM inference engine with native OpenAI-compatible HTTP/SSE serving, speculative decoding (`MTP`, `DFlash2`, suffix lookup), plug-and-play adapters (`LoRA`, `WARMIND`, `GGUF` control vectors, hot-swap `PLE`, `halofx-loop`), and 27-layer GPU Vision + Video (`M-RoPE`).
+An LLM inference engine in Rust with HIP kernels for AMD Strix Halo (`gfx1151`).
 
-- **[Milestones & Verified Requirements Slab](MILESTONES.md)** (`9/14` active gates verified live on Bosgame M5; benchmarks vs Crucible `v0.42.13`)
-- **[Roadmap (`M7` & Remaining Stretch Targets)](ROADMAP.md)**
+Version 2 is being built around NemoChonk-Nano-95B-A7B, with Muse Glimmer 1.5
+next. **The version 2 code has not run on a GPU yet.** Its CPU tests pass and its
+kernels compile. No speed or accuracy is claimed until it is measured.
 
-## Build & Verify
+## Layout
+
+| Crate | What it does |
+| --- | --- |
+| `crates/nemochonk` | The NemoChonk engine, its kernels, tokenizer and chat template |
+| `crates/serve` | OpenAI chat API, request scheduler and prompt state cache |
+| `crates/score` | Times any OpenAI-compatible server the same way |
+| `crates/hip`, `mem`, `kernel-build` | HIP runtime layer, session memory, kernel build |
+| `crates/formats`, `gguf`, `json` | Model file and JSON readers |
+| `crates/amd`, `bin`, `core`, `decode` | Version 1, for Qwen4 ([milestones](docs/qwen4/MILESTONES.md), [roadmap](docs/qwen4/ROADMAP.md)) |
+
+## Build
+
+Needs Rust 1.98 or later and ROCm 10.1. `scripts/fetch-rocm.py` unpacks a pinned,
+checksum-verified ROCm without installing it; [CI](.github/workflows/ci.yml) shows
+the package list. No GPU is needed to build or to run the CPU tests.
 
 ```bash
-# Build kernels (requires ROCm / hipcc targeting gfx1151)
-ROCM_ROOT=/opt/rocm ./scripts/build-kernels.sh
-
-# Build engine & run unit suite
-cargo build --release --bin barekrnl
-cargo test --lib
+export ROCM_PATH=/opt/rocm
+cargo build --release -p barekrnl-nemochonk -p barekrnl-serve -p barekrnl-score
+cargo test --lib --bins --workspace
 ```
 
-## Serve
+## Serve NemoChonk
+
+Download `UD-Q4_K_XL` and the Q8_0 MTP file from
+[Unsloth's GGUF repository](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF).
+The model has its own license.
 
 ```bash
-BAREKRNL_HIP_LIB_DIR=/opt/rocm/lib \
-  ./target/release/barekrnl serve \
-  --model /path/to/qwen4-35b-exl3-505 \
-  --model-id Qwen4-35B-A3B \
-  --bind 127.0.0.1:8081 \
-  --max-num-seqs 4 \
-  --addons-dir /path/to/addons
+N=NemoChonk-Nano-95B-A7B-Preview
+./target/release/barekrnl-serve \
+  --model $N-UD-Q4_K_XL-00001-of-00002.gguf \
+  --mtp mtp-$N-Q8_0.gguf \
+  --listen 127.0.0.1:18088
 ```
+
+The server has no authentication: keep it on a trusted address. It streams
+reasoning, answers and tool calls. Stop strings, JSON output, log probabilities,
+images and a forced tool choice are refused for now.
+
+## Check and measure
+
+| Program | What it checks |
+| --- | --- |
+| `nemochonk check` | The same tokens with and without drafts, alone and in a batch, and after restoring a saved session |
+| `nemochonk bench` | Prompt reading and writing speed of the engine itself |
+| `accuracy` | Distance to the original model on [strix-benchmarks](https://github.com/JohannesBertens/strix-benchmarks)' reference rows |
+| `barekrnl-score` | Speed of a running server, one prompt at a time and all together |
+
+## Credits and license
+
+Apache-2.0. The NemoChonk engine comes from
+[rusty-gufo](https://github.com/mduka/rusty-gufo) and its kernels from
+[Gufo](https://github.com/gufo-org/gufo). See [NOTICE](NOTICE) and `licenses/`.
