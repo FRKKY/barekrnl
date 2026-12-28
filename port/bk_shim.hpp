@@ -1,7 +1,10 @@
 #pragma once
 // AMD instructions the kernels use, as plain code. A wave is an NVIDIA warp:
 // 32 threads in both.
+#include <hip/hip_bf16.h>
 #include <cstdint>
+#include <stdexcept>
+using hip_bfloat16 = __nv_bfloat16;
 #define BK __device__ __forceinline__
 BK unsigned bk_byte(unsigned a, unsigned b, unsigned s) {
   if (s >= 13) return 0xFFu;
@@ -58,3 +61,22 @@ BK V8 bk_wmma(V16 a, V16 b, V8 c) {
   return c;
 }
 #define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c) bk_wmma(a, b, c)
+template <class V16S, class V8>
+BK V8 bk_wmma_bf16(V16S a, V16S b, V8 c) {
+  using F = float __attribute__((ext_vector_type(16)));
+  F x, y;
+  for (int k = 0; k < 16; ++k) {
+    x[k] = __builtin_bit_cast(float, static_cast<unsigned>(static_cast<unsigned short>(a[k])) << 16);
+    y[k] = __builtin_bit_cast(float, static_cast<unsigned>(static_cast<unsigned short>(b[k])) << 16);
+  }
+  return bk_wmma(x, y, c);
+}
+#define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c) bk_wmma_bf16(a, b, c)
+/// x of lane l ^ n.
+BK float bk_xor(float x, int n) { return __shfl_xor_sync(0xFFFFFFFFu, x, n); }
+#define __HIP_MEMORY_SCOPE_AGENT 3
+template <class T>
+BK T bk_atomic_load(const T* p, int order) { T v; __atomic_load(const_cast<T*>(p), &v, __ATOMIC_ACQUIRE); return v; }
+#define __hip_atomic_load(p, order, scope) bk_atomic_load(p, order)
+#define __hip_atomic_store(p, v, order, scope) __atomic_store_n(p, v, order)
+#define __hip_atomic_fetch_add(p, v, order, scope) __atomic_fetch_add(p, v, order)
