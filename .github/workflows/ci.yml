@@ -14,7 +14,19 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      # GPU parity (amd_gpu_test, verify-qwen4) needs gfx1151 and runs on the box, not here.
+      - uses: actions/cache@v4
+        id: rocm
+        with:
+          path: ~/rocm
+          key: rocm-10.1.0-3-${{ hashFiles('scripts/fetch-rocm.py') }}
+      - if: steps.rocm.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/rocm "$RUNNER_TEMP/debs"
+          python3 scripts/fetch-rocm.py "$RUNNER_TEMP/debs" ~/rocm amdrocm-base10.1 amdrocm-llvm10.1 \
+            amdrocm-runtime-dev10.1 amdrocm-blas-dev10.1 amdrocm-hipblas-common-dev10.1 \
+            amdrocm-ccl-dev10.1 amdrocm-blas10.1-gfx1151
+      - run: echo "ROCM_PATH=$HOME/rocm/opt/rocm/core-10.1" >> "$GITHUB_ENV"
+      # Kernels compile here; tests that run them need a gfx1151 device.
       - run: cargo build --locked --bin barekrnl
       - run: cargo test --locked --lib --bins --workspace
       # Deny-by-default lints only; style warnings are not gated yet.

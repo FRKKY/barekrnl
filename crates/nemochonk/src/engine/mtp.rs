@@ -1,0 +1,492 @@
+//! The MTP head (`MtpRows`, `MtpFollow`, `MtpDraft`): one attention and
+//! expert block that reads the trunk's hidden row of a position and the
+//! token after it and predicts the token after that. Its rows follow the
+//! trunk's: each pass writes the keys of the rows it completes, and only a
+//! draft computes a whole row.
+
+use barekrnl_hip::{
+    DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, PinnedBuffer,
+    Stream,
+};
+use barekrnl_nemochonk_kernels as k;
+use barekrnl_nemochonk_kernels::sizes;
+
+use crate::device_weights::{Arena, MtpBlock, Q8, mqa_rows};
+use crate::error::{Result, fail, invalid, launched};
+use crate::state_layout::MtpState;
+
+use super::block::{InputRows, KeyLane, Model, store_keys};
+use super::ops::{Kind, STORE};
+use super::scratch::{EMBD, LD, LD_HID, MAX_VERIFY_ROWS, Rows, VOCAB, indices};
+use super::step::{self, StepWork, Steps};
+use super::{Engine, Session};
+
+/// Greedy drafting (`kDraftDepth`, `kDraftGate`): up to this many drafts,
+/// each further one only after one the head gives at least this probability.
+pub const DRAFT_DEPTH: usize = 3;
+pub const DRAFT_GATE: f32 = 0.7;
+/// Most drafts a long context match proposes.
+pub const LOOKUP_DEPTH: usize = MAX_VERIFY_ROWS - 1;
+/// Head rows a draft rescores in Q8 (`kShortlist`): the best of each
+/// [`sizes::SHORTLIST_CHUNK`] by the signs of the head's weights.
+pub const SHORTLIST: usize = 1536;
+/// Most candidates [`Engine::draft_top`] returns.
+pub const MAX_DRAFT_TOP: usize = sizes::TOP_ROW;
+
+/// The MTP head's weights and the two small copies of the output head that
+/// come with it.
+pub(crate) struct MtpHead {
+    block: MtpBlock,
+    signs: Signs,
+    screen: Screen,
+    /// Device bytes, the copies included (`mtp_bytes_`).
+    pub bytes: usize,
+}
+
+/// The signs of the output head, a bit per weight, and a scale per row:
+/// drafts rank the vocabulary with them (`sign_head_`).
+struct Signs {
+    bits: DeviceTensor<u32>,
+    scale: DeviceTensor<f32>,
+}
+
+/// The output head in Q4 with an error bound per row, which rules out most
+/// rows of a verification (`screen_head_`).
+struct Screen {
+    qs: DeviceTensor<u8>,
+    d: DeviceTensor<F16>,
+    bound: DeviceTensor<f32>,
+}
+
+impl Signs {
+    fn of(stream: &Stream, head: Q8<'_>) -> Result<Self> {
+        let mut bits = stream.alloc_persistent::<u32>(head.n * (head.k / 32))?;
+        let mut scale = stream.alloc_persistent::<f32>(head.n)?;
+        launched(k::build_sign_matrix(
+            stream,
+            head.qs,
+            head.d,
+            head.n as u32,
+            head.k as u32,
+            head.ldq as u32,
+            bits.as_mut_slice(),
+            scale.as_mut_slice(),
+        ))?;
+        Ok(Self { bits: bits.freeze(stream)?, scale: scale.freeze(stream)? })
+    }
+
+    fn bytes(&self) -> usize {
+        self.bits.len() * size_of::<u32>() + self.scale.len() * size_of::<f32>()
+    }
+}
+
+impl Screen {
+    fn of(stream: &Stream, head: Q8<'_>) -> Result<Self> {
+        let mut qs = stream.alloc_persistent::<u8>(head.n * (head.k / 2))?;
+        let mut d = stream.alloc_persistent::<F16>(head.n * (head.k / 32))?;
+        let mut bound = stream.alloc_persistent::<f32>(head.n)?;
+        launched(k::build_screen(
+            stream,
+            head.qs,
+            head.d,
+            head.n as u32,
+            head.k as u32,
+            head.ldq as u32,
+            qs.as_mut_slice(),
+            d.as_mut_slice(),
+            bound.as_mut_slice(),
+        ))?;
+        Ok(Self { qs: qs.freeze(stream)?, d: d.freeze(stream)?, bound: bound.freeze(stream)? })
+    }
+
+    fn bytes(&self) -> usize {
+        self.qs.len() + self.d.len() * size_of::<F16>() + self.bound.len() * size_of::<f32>()
+    }
+}
+
+impl MtpHead {
+    /// `head`: the trunk's output head.
+    pub fn new(stream: &Stream, block: MtpBlock, head: Q8<'_>) -> Result<Self> {
+        let (signs, screen) = (Signs::of(stream, head)?, Screen::of(stream, head)?);
+        let bytes = block.bytes + signs.bytes() + screen.bytes();
+        Ok(Self { block, signs, screen, bytes })
+    }
+
+    /// The head's values of every row of `logits` that can come within
+    /// `margin` of its maximum, -inf for the others (`ScreenHead`).
+    pub fn screen_head(
+        &self,
+        m: &Model,
+        drafts: &mut Drafts,
+        hidden: DeviceSlice<'_, f32>,
+        logits: DeviceSliceMut<'_, f32>,
+        rows: usize,
+        margin: f32,
+    ) -> Result<()> {
+        let head = m.trunk.arena.q8(m.trunk.output)?;
+        launched(k::screen_head(
+            &m.stream,
+            head.qs,
+            head.d,
+            head.n as u32,
+            head.k as u32,
+            head.ldq as u32,
+            self.screen.qs.view(),
+            self.screen.d.view(),
+            self.screen.bound.view(),
+            hidden,
+            EMBD as u32,
+            logits,
+            VOCAB as u32,
+            rows as u32,
+            drafts.screen.as_mut_slice(),
+            margin,
+        ))
+    }
+
+    /// The input of the head's block,
+    /// `eh_proj [enorm(embedding) | hnorm(hidden)]`, to `work.fed`, and its
+    /// norm to `work.xa`.
+    fn enter(&self, m: &Model, kind: Kind, r: &mut Rows, run: MtpRows<'_>) -> Result<()> {
+        let MtpRows { pos, rows, token, hidden, input } = run;
+        let (stream, eps, n) = (&m.stream, m.config.rms_eps, rows as u32);
+        let (arena, embd) = (&self.block.arena, EMBD as u32);
+        let tokens = r.tokens.slice(token..token + rows);
+        let work = &mut r.work;
+        m.embed(tokens, work.xf.as_mut_slice(), 1)?;
+        m.apply_input(input, &mut work.xf, 1, pos + 1, rows)?;
+        let hid = work.ffn.hid;
+        let mut norm = |x: DeviceSlice<'_, f32>, w, at: usize| {
+            let to = work.phase.slice_mut(hid.from(at));
+            let ld = LD_HID as u32;
+            launched(k::rms_norm(stream, x, embd, w, Some(to), None, ld, embd, n, eps))
+        };
+        norm(work.xf.as_slice(), arena.floats(self.block.enorm)?, 0)?;
+        let hidden = match hidden {
+            Hidden::Pass(row) => r.hidden.slice(row * EMBD..(row + rows) * EMBD),
+            Hidden::Of(row) => row,
+        };
+        norm(hidden, arena.floats(self.block.hnorm)?, EMBD)?;
+        let joined = (work.phase.slice(hid.all()), LD_HID);
+        let to = (work.fed.as_mut_slice(), LD);
+        arena.q8(self.block.eh_proj)?.mm(stream, kind, joined, to, rows, STORE)?;
+        let norm = arena.floats(self.block.attn_norm)?;
+        rms_norm(m, work.fed.as_slice(), norm, work.xa.as_mut_slice(), rows)
+    }
+}
+
+/// The first `keep` rows of a session's in a pass: from `row0` on in the
+/// pass, from `pos0` on in the session.
+#[derive(Clone, Copy)]
+pub(crate) struct Kept {
+    pub row0: usize,
+    pub pos0: usize,
+    pub keep: usize,
+}
+
+/// MTP rows to run.
+struct MtpRows<'a> {
+    /// The first one's position, and how many.
+    pos: usize,
+    rows: usize,
+    /// Row r embeds the pass's token `token + r`, that of position
+    /// `pos + r + 1`.
+    token: usize,
+    hidden: Hidden<'a>,
+    input: &'a [InputRows<'a>],
+}
+
+/// Where the trunk's hidden rows of MTP rows stand.
+enum Hidden<'a> {
+    /// From this row of [`Rows::hidden`] on.
+    Pass(usize),
+    Of(DeviceSlice<'a, f32>),
+}
+
+/// Normed rows of the block, both at its padded stride.
+fn rms_norm(
+    m: &Model,
+    x: DeviceSlice<'_, f32>,
+    w: DeviceSlice<'_, f32>,
+    out: DeviceSliceMut<'_, f32>,
+    rows: usize,
+) -> Result<()> {
+    let (ld, dim, eps) = (LD as u32, EMBD as u32, m.config.rms_eps);
+    launched(k::rms_norm(&m.stream, x, ld, w, Some(out), None, ld, dim, rows as u32, eps))
+}
+
+impl Model {
+    /// Takes the head along with rows a pass ran of the session
+    /// (`MtpFollow`, `LaneFollow`): the keys of the MTP rows they complete,
+    /// which nobody reads the output of, and the hidden row of the last.
+    pub fn follow(
+        &self,
+        kind: Kind,
+        r: &mut Rows,
+        s: &mut Session,
+        kept: Kept,
+        input: &[InputRows<'_>],
+    ) -> Result<()> {
+        let Kept { row0, pos0, keep } = kept;
+        let (Some(head), Some(state)) = (&self.mtp, &mut s.mtp) else {
+            return Ok(());
+        };
+        // Of position pos0 - 1 + j the MTP row reads hidden j, the session's
+        // for j = 0 and the pass row j - 1 after it, and token j.
+        let end = pos0 + keep - 1;
+        let first = state.rows.max(pos0.saturating_sub(1));
+        if first < end {
+            let skipped = first + 1 - pos0;
+            let mut hidden = row0 + skipped;
+            if skipped == 0 {
+                hidden = self.join_hidden(r, state, row0, keep)?;
+            }
+            let rows = keep - skipped;
+            state.regions.back(first, end)?;
+            let (token, hidden) = (row0 + skipped, Hidden::Pass(hidden));
+            head.enter(self, kind, r, MtpRows { pos: first, rows, token, hidden, input })?;
+            let (arena, mqa, work) = (&head.block.arena, &head.block.mqa, &mut r.work);
+            let proj = work.phase.slice_mut(work.mixer.proj.from(mqa_rows::K));
+            let xa = (work.xa.as_slice(), LD);
+            arena.q8(mqa.proj.below(mqa_rows::K))?.mm(
+                &self.stream,
+                kind,
+                xa,
+                (proj, mqa_rows::ROWS),
+                rows,
+                STORE,
+            )?;
+            let lane = KeyLane { keys: &mut state.keys, row0: 0, rows, pos0: first, tree: 0 };
+            store_keys(self, arena, mqa, work, &mut [lane], rows)?;
+        }
+        state.rows = state.rows.max(end);
+        let last = row0 + keep;
+        let last = r.hidden.slice(last * EMBD..(last + 1) * EMBD);
+        Ok(self.stream.copy(last, state.h_last.as_mut_slice())?)
+    }
+
+    /// Puts the session's hidden row before those of its pass rows from
+    /// `row0` on; the row of [`Rows::hidden`] it is in. The row before a
+    /// later lane's is another session's: such a lane's rows are copied
+    /// behind the pass.
+    fn join_hidden(
+        &self,
+        r: &mut Rows,
+        state: &MtpState,
+        row0: usize,
+        keep: usize,
+    ) -> Result<usize> {
+        let to = if row0 == 0 { 0 } else { 1 + r.rows };
+        let span = |row: usize, rows: usize| row * EMBD..(row + rows) * EMBD;
+        self.stream.copy(state.h_last.as_slice(), r.hidden.slice_mut(span(to, 1)))?;
+        if row0 > 0 && keep > 1 {
+            let rows = keep - 1;
+            let ([from], [to]) = r.hidden.views([span(1 + row0, rows)], [span(to + 1, rows)]);
+            self.stream.copy(from, to)?;
+        }
+        Ok(to)
+    }
+}
+
+/// What drafts and screened verifications run on, besides a step's rows.
+pub(crate) struct Drafts {
+    /// The head's hidden row of each draft step `[8][3072]`.
+    hidden: DeviceBuffer<f32>,
+    /// The head rows a draft rescores, and their logits.
+    shortlist: DeviceIndices,
+    logits: DeviceBuffer<f32>,
+    ids: DeviceBuffer<i32>,
+    values: DeviceBuffer<f32>,
+    screen: DeviceBuffer<u8>,
+    /// Verified rows a sampler reads `[8][262144]`.
+    pub rows: PinnedBuffer<f32>,
+}
+
+impl Drafts {
+    pub fn new(stream: &Stream) -> Result<Self> {
+        let screen = sizes::screen_scratch_bytes(VOCAB, sizes::SCREEN_ROWS);
+        Ok(Self {
+            hidden: stream.alloc_persistent(MAX_VERIFY_ROWS * EMBD)?,
+            shortlist: indices(stream, SHORTLIST, VOCAB)?,
+            logits: stream.alloc_persistent(SHORTLIST)?,
+            ids: stream.alloc_persistent(MAX_DRAFT_TOP)?,
+            values: stream.alloc_persistent(MAX_DRAFT_TOP)?,
+            screen: stream.alloc_persistent(screen)?,
+            rows: PinnedBuffer::zeroed(MAX_VERIFY_ROWS * VOCAB)?,
+        })
+    }
+
+    pub fn bytes(&self) -> usize {
+        let words = self.hidden.len() + 2 * SHORTLIST + 2 * MAX_DRAFT_TOP;
+        words * size_of::<f32>() + self.screen.len()
+    }
+}
+
+/// A greedy draft and its probability under the shortlist's logits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftPick {
+    pub token: i32,
+    pub prob: f32,
+}
+
+impl Engine {
+    /// Draft step `step`'s best token (the lower ID on ties); waits
+    /// (`MtpDraftGreedy`).
+    ///
+    /// Step 0 runs the MTP row the session stands before from `token`, the
+    /// next token it will run; that row is exact and stays. Step i > 0
+    /// runs the row after it from step i - 1's hidden row and `token`, its
+    /// draft; the pass that verifies the drafts writes that row again.
+    pub fn draft_greedy(&mut self, s: &mut Session, token: i32, step: usize) -> Result<DraftPick> {
+        self.draft(s, token, step)?;
+        let (stream, Some(drafts)) = (&self.model.stream, &mut self.drafts) else {
+            return invalid("no MTP head loaded");
+        };
+        launched(k::shortlist_pick(
+            stream,
+            drafts.logits.as_slice(),
+            drafts.shortlist.view(),
+            SHORTLIST as u32,
+            drafts.ids.as_mut_slice(),
+            drafts.values.as_mut_slice(),
+            VOCAB,
+        ))?;
+        let (mut token, mut prob) = ([0], [0.0]);
+        stream.download(drafts.ids.slice(0..1), &mut token)?;
+        stream.download(drafts.values.slice(0..1), &mut prob)?;
+        Ok(DraftPick { token: token[0], prob: prob[0] })
+    }
+
+    /// Draft step `step`'s `count` best tokens and their logits, best first
+    /// (the lower ID on ties); waits (`MtpDraftTop`).
+    pub fn draft_top(
+        &mut self,
+        s: &mut Session,
+        token: i32,
+        step: usize,
+        count: usize,
+    ) -> Result<(Vec<i32>, Vec<f32>)> {
+        if !(1..=MAX_DRAFT_TOP).contains(&count) {
+            return invalid("draft top count out of range");
+        }
+        self.draft(s, token, step)?;
+        let (stream, Some(drafts)) = (&self.model.stream, &mut self.drafts) else {
+            return invalid("no MTP head loaded");
+        };
+        // Places in the shortlist, whose IDs ascend, then those IDs.
+        launched(k::top_row(
+            stream,
+            drafts.logits.as_slice(),
+            SHORTLIST as u32,
+            count as u32,
+            drafts.ids.as_mut_slice(),
+            drafts.values.as_mut_slice(),
+        ))?;
+        launched(k::map_ids(
+            stream,
+            drafts.shortlist.view(),
+            SHORTLIST as u32,
+            drafts.ids.as_mut_slice(),
+            count as u32,
+            VOCAB,
+        ))?;
+        let (mut ids, mut logits) = (vec![0; count], vec![0.0; count]);
+        stream.download(drafts.ids.slice(0..count), &mut ids)?;
+        stream.download(drafts.values.slice(0..count), &mut logits)?;
+        Ok((ids, logits))
+    }
+
+    /// Runs the MTP row of a draft step and rescores the shortlist of its
+    /// head (`MtpDraft`).
+    fn draft(&mut self, s: &mut Session, token: i32, step: usize) -> Result<()> {
+        self.check_free(s)?;
+        if self.steps.verifying() {
+            return invalid("a draft before the last verification was accepted");
+        }
+        let (m, Steps { rows: r, work: step_work, .. }) = (&self.model, &mut self.steps);
+        let (Some(head), Some(drafts), Some(state)) = (&m.mtp, &mut self.drafts, &mut s.mtp) else {
+            return invalid("no MTP head loaded");
+        };
+        if step >= MAX_VERIFY_ROWS || s.pos == 0 {
+            return invalid("MTP draft step out of range");
+        }
+        let pos = s.pos - 1 + step;
+        if pos >= m.max_context {
+            return fail("context full");
+        }
+        if step == 0 && state.rows != s.pos - 1 {
+            return invalid("MTP rows behind the session");
+        }
+        state.regions.back(pos, pos + 1)?;
+        r.upload_tokens(&m.stream, &[token])?;
+        let hidden = match step {
+            0 => state.h_last.as_slice(),
+            _ => drafts.hidden.slice((step - 1) * EMBD..step * EMBD),
+        };
+        let hidden = Hidden::Of(hidden);
+        head.enter(m, Kind::Step, r, MtpRows { pos, rows: 1, token: 0, hidden, input: &[] })?;
+        let lane = KeyLane { keys: &mut state.keys, row0: 0, rows: 1, pos0: pos, tree: 0 };
+        let out = drafts.hidden.slice_mut(step * EMBD..(step + 1) * EMBD);
+        head.row(m, r, step_work, lane, out)?;
+        if step == 0 {
+            state.rows = s.pos;
+        }
+        head.shortlist(m, drafts, step)
+    }
+}
+
+impl MtpHead {
+    /// The block of one entered row, and its normed output to `out`
+    /// (`MtpRows` past its input).
+    fn row(
+        &self,
+        m: &Model,
+        r: &mut Rows,
+        step_work: &mut StepWork,
+        lane: KeyLane<'_>,
+        out: DeviceSliceMut<'_, f32>,
+    ) -> Result<()> {
+        let (stream, arena, work): (_, &Arena, _) = (&m.stream, &self.block.arena, &mut r.work);
+        step::attention(m, arena, work, step_work, &self.block.mqa, &mut [lane], 1)?;
+        // The residual is `mixed`: the input `fed` and the mixer's output.
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), LD))?;
+        let norm = arena.floats(self.block.ffn_norm)?;
+        rms_norm(m, work.mixed.as_slice(), norm, work.xf.as_mut_slice(), 1)?;
+        let norm = arena.floats(self.block.moe.pre_exp_norm)?;
+        rms_norm(m, work.fed.as_slice(), norm, work.xs.as_mut_slice(), 1)?;
+        step::experts(m, arena, work, step_work, &self.block.moe, 1)?;
+        launched(k::add_in_place(stream, work.fed.as_slice(), work.mixed.as_mut_slice(), LD))?;
+        let norm = arena.floats(self.block.head_norm)?;
+        rms_norm(m, work.mixed.as_slice(), norm, out, 1)
+    }
+
+    /// The head rows the signs rank best for draft step `step`'s hidden
+    /// row, and their Q8 logits.
+    fn shortlist(&self, m: &Model, drafts: &mut Drafts, step: usize) -> Result<()> {
+        const PER_CHUNK: usize = SHORTLIST / (VOCAB / sizes::SHORTLIST_CHUNK);
+        let Drafts { hidden, shortlist, logits, .. } = drafts;
+        let hidden = hidden.slice(step * EMBD..(step + 1) * EMBD);
+        launched(k::sign_scores_chunk_top(
+            &m.stream,
+            self.signs.bits.view(),
+            self.signs.scale.view(),
+            VOCAB as u32,
+            hidden,
+            PER_CHUNK as u32,
+            shortlist.view_mut(),
+        ))?;
+        let head = m.trunk.arena.q8(m.trunk.output)?;
+        launched(k::gather_gemv_q8(
+            &m.stream,
+            head.qs,
+            head.d,
+            head.k as u32,
+            head.ldq as u32,
+            shortlist.view(),
+            SHORTLIST as u32,
+            hidden,
+            logits.as_mut_slice(),
+            VOCAB,
+        ))
+    }
+}

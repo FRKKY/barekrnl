@@ -1,0 +1,21 @@
+[package]
+name = "barekrnl-nemochonk-kernels"
+version = "0.1.0"
+description = "Mistral 5 (NemoChonk Nano 95B-A7B) HIP kernels behind generated, checked Rust launchers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p barekrnl-nemochonk-kernels --features gpu
+gpu = []
+
+[dependencies]
+barekrnl-hip.workspace = true
+
+[build-dependencies]
+barekrnl-kernel-build.workspace = true
+
+[lints]
+workspace = true
