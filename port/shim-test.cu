@@ -5,11 +5,11 @@ using v8f = float __attribute__((ext_vector_type(8)));
 __global__ void Test(int* bad) {
   const int l = threadIdx.x & 31;
   v16h a, b; v8f c = {};
-  for (int k = 0; k < 16; ++k) { a[k] = (l & 15) + k; b[k] = (l & 15) - 2 * k; }
+  for (int k = 0; k < 16; ++k) { a[k] = l + k; b[k] = 3 * l - 2 * k; }  // the halves differ
   c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
   for (int e = 0; e < 8; ++e) {
-    const int i = 2 * e + (l >> 4), j = l & 15; float s = 0;
-    for (int k = 0; k < 16; ++k) s += float((i + k) * (j - 2 * k));
+    const int half = l & 16, i = 2 * e + (l >> 4) + half, j = l; float s = 0;
+    for (int k = 0; k < 16; ++k) s += float((i + k) * (3 * j - 2 * k));
     if (c[e] != s) atomicAdd(bad, 1);
   }
   if (__builtin_amdgcn_perm(0x77665544u, 0x33221100u, 0x0C070401u) != 0x00774411u) atomicAdd(bad + 1, 1);

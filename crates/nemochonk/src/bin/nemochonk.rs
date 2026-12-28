@@ -69,8 +69,9 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
     };
     let start = Instant::now();
     loop {
-        let live: Vec<usize> =
-            (0..prompts.len()).filter(|&i| run.tokens[i].len() < count).collect();
+        let live: Vec<usize> = (0..prompts.len())
+            .filter(|&i| run.tokens[i].len() < count)
+            .collect();
         if live.is_empty() {
             break;
         }
@@ -92,8 +93,14 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
             continue;
         }
         let last: Vec<i32> = live.iter().map(|&i| next[i]).collect();
-        let most: Vec<usize> = live.iter().map(|&i| count - run.tokens[i].len() - 1).collect();
-        for (row, drafts) in rows.iter_mut().zip(engine.draft_planned(&mut lanes, &last, &most)?) {
+        let most: Vec<usize> = live
+            .iter()
+            .map(|&i| count - run.tokens[i].len() - 1)
+            .collect();
+        for (row, drafts) in rows
+            .iter_mut()
+            .zip(engine.draft_planned(&mut lanes, &last, &most)?)
+        {
             row.extend(drafts);
         }
         let slices: Vec<&[i32]> = rows.iter().map(Vec::as_slice).collect();
@@ -101,7 +108,9 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
         let best = engine.step_maxima(slices.iter().map(|row| row.len()).sum())?;
         let mut row0 = 0;
         for ((lane, row), &i) in lanes.iter_mut().zip(&rows).zip(&live) {
-            let kept = (1..row.len()).take_while(|&j| best[row0 + j - 1].0 == row[j]).count();
+            let kept = (1..row.len())
+                .take_while(|&j| best[row0 + j - 1].0 == row[j])
+                .count();
             engine.accept(lane, kept + 1)?;
             next[i] = best[row0 + kept].0;
             run.tokens[i].extend_from_slice(&row[1..=kept]);
@@ -118,7 +127,11 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
 
 /// Where two token lists part; `None` when they are equal.
 fn first_difference(a: &[i32], b: &[i32]) -> Option<usize> {
-    if a == b { None } else { Some(a.iter().zip(b).take_while(|(x, y)| x == y).count()) }
+    if a == b {
+        None
+    } else {
+        Some(a.iter().zip(b).take_while(|(x, y)| x == y).count())
+    }
 }
 
 /// A restored session must go on exactly as the one that was saved.
@@ -151,8 +164,18 @@ fn check(engine: &mut Engine, prompts: &[Vec<i32>], count: usize) -> Result<bool
     for (i, prompt) in prompts.iter().enumerate() {
         let one = std::slice::from_ref(prompt);
         let plain = generate(engine, one, count, false)?.tokens.remove(0);
-        report("repeat", i, &plain, &generate(engine, one, count, false)?.tokens[0]);
-        report("drafts", i, &plain, &generate(engine, one, count, true)?.tokens[0]);
+        report(
+            "repeat",
+            i,
+            &plain,
+            &generate(engine, one, count, false)?.tokens[0],
+        );
+        report(
+            "drafts",
+            i,
+            &plain,
+            &generate(engine, one, count, true)?.tokens[0],
+        );
         alone.push(plain);
     }
     for (what, drafts) in [("batch", false), ("batch with drafts", true)] {
@@ -202,10 +225,17 @@ fn main() -> Result<()> {
     let mut prompts = Vec::new();
     for path in &args.prompts {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let rendered = render_chat(&[Message::text("user", text)], &[], &RenderOptions::default())?;
+        let rendered = render_chat(
+            &[Message::text("user", text)],
+            &[],
+            &RenderOptions::default(),
+        )?;
         let ids = tokenize(&tokenizer, &rendered, &[])?.ids;
-        prompts
-            .push(ids.into_iter().map(i32::try_from).collect::<std::result::Result<Vec<_>, _>>()?);
+        prompts.push(
+            ids.into_iter()
+                .map(i32::try_from)
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        );
     }
     let start = Instant::now();
     let (trunk, mtp) = (GgufFiles::open(&args.model)?, GgufFiles::open(&args.mtp)?);

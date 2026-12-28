@@ -45,10 +45,17 @@ pub(crate) fn halves_mut(x: DeviceSliceMut<'_, F16>) -> Result<DeviceSliceMut<'_
 }
 
 /// An output a launch writes as F16 if `half`, else as F32.
-pub(crate) type Output<'a> = (Option<DeviceSliceMut<'a, f32>>, Option<DeviceSliceMut<'a, F16>>);
+pub(crate) type Output<'a> = (
+    Option<DeviceSliceMut<'a, f32>>,
+    Option<DeviceSliceMut<'a, F16>>,
+);
 
 pub(crate) fn output(x: DeviceSliceMut<'_, f32>, half: bool) -> Result<Output<'_>> {
-    Ok(if half { (None, Some(f16_mut(x)?)) } else { (Some(x), None) })
+    Ok(if half {
+        (None, Some(f16_mut(x)?))
+    } else {
+        (Some(x), None)
+    })
 }
 
 impl Q8<'_> {

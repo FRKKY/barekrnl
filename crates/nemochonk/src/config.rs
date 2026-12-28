@@ -89,7 +89,10 @@ impl Config {
 
     /// Trunk blocks with mixer `mixer` (`CountMixer`).
     pub fn count_mixer(&self, mixer: Mixer) -> u32 {
-        self.blocks.iter().map(|block| u32::from(block.mixer == mixer)).sum()
+        self.blocks
+            .iter()
+            .map(|block| u32::from(block.mixer == mixer))
+            .sum()
     }
 
     /// Reads and checks the trunk's metadata (`ReadConfig`). The error is the
@@ -101,15 +104,19 @@ impl Config {
             .ok_or("nemochonk: bad block_count")?;
         if gguf.u32("nemochonk.nextn_predict_layers").unwrap_or(0) != 0 {
             return Err(
-                "nemochonk: this GGUF carries MTP layers; pass it as --mtp-model".to_owned()
+                "nemochonk: this GGUF carries MTP layers; pass it as --mtp-model".to_owned(),
             );
         }
         let config = Self {
             n_layers,
             blocks: read_blocks(gguf, n_layers)?,
             context_length: gguf.u32("nemochonk.context_length").unwrap_or(0),
-            rms_eps: gguf.f32("nemochonk.attention.layer_norm_rms_epsilon").unwrap_or(1e-5),
-            ln_eps: gguf.f32("nemochonk.attention.layer_norm_epsilon").unwrap_or(1e-6),
+            rms_eps: gguf
+                .f32("nemochonk.attention.layer_norm_rms_epsilon")
+                .unwrap_or(1e-5),
+            ln_eps: gguf
+                .f32("nemochonk.attention.layer_norm_epsilon")
+                .unwrap_or(1e-6),
             expert_weights_scale: gguf.f32("nemochonk.expert_weights_scale").unwrap_or(0.0),
         };
         if !(config.expert_weights_scale > 0.0 && config.expert_weights_scale.is_finite()) {
@@ -137,7 +144,12 @@ impl Config {
         if trunk != self.blocks {
             return Err("nemochonk MTP: block pattern differs from the trunk".to_owned());
         }
-        if head != [BlockKind { mixer: Mixer::Mqa, ffn: Ffn::Moe }] {
+        if head
+            != [BlockKind {
+                mixer: Mixer::Mqa,
+                ffn: Ffn::Moe,
+            }]
+        {
             return Err("nemochonk MTP: the MTP block must be MQA + MoE".to_owned());
         }
         Ok(())

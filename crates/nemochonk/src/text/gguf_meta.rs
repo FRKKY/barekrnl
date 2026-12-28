@@ -37,7 +37,9 @@ fn read_id(gguf: &Gguf<'_>, key: &str) -> Result<Option<u32>, String> {
     if gguf.metadata(key).is_none() {
         return Ok(None);
     }
-    gguf.u32(key).map(Some).ok_or_else(|| format!("bad metadata value for {key}"))
+    gguf.u32(key)
+        .map(Some)
+        .ok_or_else(|| format!("bad metadata value for {key}"))
 }
 
 /// A string entry; absent keeps `default`.
@@ -114,7 +116,9 @@ pub fn with_tokenizer_data<T>(
     let files = GgufFiles::open(path).map_err(at_path)?;
     let shards = files.parse().map_err(at_path)?;
     // The metadata of a set are its first shard's.
-    let first = shards.first().ok_or_else(|| at_path("empty GGUF shard set".to_owned()))?;
+    let first = shards
+        .first()
+        .ok_or_else(|| at_path("empty GGUF shard set".to_owned()))?;
     let data = TokenizerData::from_gguf(first).map_err(at_path)?;
     take(&data)
 }

@@ -44,18 +44,19 @@ BK int bk_permlane16(int v, unsigned lo, unsigned hi, int flip) {
 #define __builtin_amdgcn_sched_barrier(n) ((void)0)
 #define __builtin_amdgcn_exp2f(x) exp2f(x)
 #define __builtin_amdgcn_rcpf(x) (1.0f / (x))
-// D[i][j] = C[i][j] + sum_k A[i][k] B[k][j]. A's row i is lane i's sixteen
-// halves (lanes 0-15), B's column j is lane j's, and element (i, j) of the
-// result is component i / 2 of lane j + 16 (i & 1).
+// D[i][j] = C[i][j] + sum_k A[i][k] B[k][j]. Lanes 0-15 compute the even rows
+// i, lanes 16-31 the odd ones, each half from its own copies of A and B: A's
+// row i is lane i's of the half, B's column j is lane j's, and element (i, j)
+// is component i / 2 of the half's lane j.
 template <class V8, class V16>
 BK V8 bk_wmma(V16 a, V16 b, V8 c) {
-  const int l = bk_lane(), j = l & 15, hi = l >> 4;
+  const int l = bk_lane(), half = l & 16, hi = l >> 4;
   float col[16];
-  for (int k = 0; k < 16; ++k) col[k] = __shfl_sync(0xFFFFFFFFu, static_cast<float>(b[k]), j);
+  for (int k = 0; k < 16; ++k) col[k] = static_cast<float>(b[k]);
   for (int i = 0; i < 16; ++i) {
     float s = 0.0f;
     for (int k = 0; k < 16; ++k)
-      s = fmaf(__shfl_sync(0xFFFFFFFFu, static_cast<float>(a[k]), i), col[k], s);
+      s = fmaf(__shfl_sync(0xFFFFFFFFu, static_cast<float>(a[k]), half | i), col[k], s);
     if ((i & 1) == hi) c[i / 2] += s;
   }
   return c;

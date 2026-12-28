@@ -96,7 +96,10 @@ impl Graph {
         check(status, "hipStreamBeginCapture")?;
         stream.set_capturing(true);
         stream.begin_recording(Recorder::capture(stream.id()));
-        let mut guard = RecordingGuard { stream, capturing: true };
+        let mut guard = RecordingGuard {
+            stream,
+            capturing: true,
+        };
         body(stream)?;
 
         guard.capturing = false;
@@ -139,14 +142,18 @@ impl Graph {
 
     /// Whether any captured allocation lost its owner since the capture.
     pub fn is_stale(&self) -> bool {
-        self.retained.iter().any(|allocation| !allocation.is_owned())
+        self.retained
+            .iter()
+            .any(|allocation| !allocation.is_owned())
     }
 
     /// Enqueues the graph on the stream it was captured on.
     pub fn launch(&self, stream: &Stream) -> Result<(), LaunchError> {
         stream.ensure_healthy()?;
         if stream.id() != self.stream_id {
-            return Err(HipError::refused("graph replay on another stream than its capture").into());
+            return Err(
+                HipError::refused("graph replay on another stream than its capture").into(),
+            );
         }
         if stream.is_recording() {
             return Err(HipError::capture_violation("graph replay").into());
@@ -166,7 +173,10 @@ impl Graph {
             return Err(HipError::capture_violation("nested graph validation").into());
         }
         stream.begin_recording(Recorder::validate(Arc::clone(&self.launches)));
-        let guard = RecordingGuard { stream, capturing: false };
+        let guard = RecordingGuard {
+            stream,
+            capturing: false,
+        };
         body(stream)?;
         let recorder = stream.take_recorder();
         drop(guard);
@@ -359,11 +369,20 @@ impl<K: Eq + Hash> GraphCache<K> {
         let action = self.action(stream, &key, &mut |s: &Stream| body(context, s))?;
         before_launch(context)?;
         match action {
-            Action::Capture { run, after_mismatch } => {
+            Action::Capture {
+                run,
+                after_mismatch,
+            } => {
                 let saved = save(context);
                 body(context, stream)?;
                 restore(context, saved);
-                self.record(stream, key, &mut |s: &Stream| body(context, s), run, after_mismatch)
+                self.record(
+                    stream,
+                    key,
+                    &mut |s: &Stream| body(context, s),
+                    run,
+                    after_mismatch,
+                )
             }
             action => self.perform(stream, key, action, &mut |s: &Stream| body(context, s)),
         }
@@ -378,7 +397,10 @@ impl<K: Eq + Hash> GraphCache<K> {
         Ok(match self.entries.get(key) {
             None => Action::FirstRun,
             Some(Entry::EagerOnly) => Action::Eager,
-            Some(Entry::Captured { graph, after_mismatch }) if !graph.is_stale() => {
+            Some(Entry::Captured {
+                graph,
+                after_mismatch,
+            }) if !graph.is_stale() => {
                 let verdict = if self.validate && self.policy == MismatchPolicy::Recapture {
                     graph.validate(stream, &mut *bound)
                 } else {
@@ -389,15 +411,22 @@ impl<K: Eq + Hash> GraphCache<K> {
                     Err(error @ LaunchError::GraphMismatch { .. })
                         if self.policy == MismatchPolicy::Recapture =>
                     {
-                        Action::Mismatch { error, repeated: *after_mismatch }
+                        Action::Mismatch {
+                            error,
+                            repeated: *after_mismatch,
+                        }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            Some(Entry::Captured { .. }) => {
-                Action::Capture { run: GraphRun::Recaptured, after_mismatch: false }
-            }
-            Some(Entry::Warm) => Action::Capture { run: GraphRun::Captured, after_mismatch: false },
+            Some(Entry::Captured { .. }) => Action::Capture {
+                run: GraphRun::Recaptured,
+                after_mismatch: false,
+            },
+            Some(Entry::Warm) => Action::Capture {
+                run: GraphRun::Captured,
+                after_mismatch: false,
+            },
         })
     }
 
@@ -424,7 +453,10 @@ impl<K: Eq + Hash> GraphCache<K> {
             Action::Replay => {
                 let validate_after = self.validate && self.policy == MismatchPolicy::Error;
                 let verdict = match self.entries.get_mut(&key) {
-                    Some(Entry::Captured { graph, after_mismatch }) if !graph.is_stale() => {
+                    Some(Entry::Captured {
+                        graph,
+                        after_mismatch,
+                    }) if !graph.is_stale() => {
                         graph.launch(stream)?;
                         *after_mismatch = false;
                         // The device runs the graph meanwhile.
@@ -451,9 +483,10 @@ impl<K: Eq + Hash> GraphCache<K> {
                     None => self.capture(stream, key, bound, GraphRun::Recaptured, false),
                 }
             }
-            Action::Capture { run, after_mismatch } => {
-                self.capture(stream, key, bound, run, after_mismatch)
-            }
+            Action::Capture {
+                run,
+                after_mismatch,
+            } => self.capture(stream, key, bound, run, after_mismatch),
             Action::Mismatch { error, repeated } => {
                 self.mismatches += 1;
                 self.last_mismatch = Some(error);
@@ -484,7 +517,13 @@ impl<K: Eq + Hash> GraphCache<K> {
         self.entries.remove(&key);
         match Graph::capture(stream, &mut *body) {
             Ok(graph) => {
-                self.entries.insert(key, Entry::Captured { graph, after_mismatch });
+                self.entries.insert(
+                    key,
+                    Entry::Captured {
+                        graph,
+                        after_mismatch,
+                    },
+                );
                 Ok(run)
             }
             Err(error) if capture_unsupported(&error) => {
@@ -511,7 +550,13 @@ impl<K: Eq + Hash> GraphCache<K> {
         match Graph::capture(stream, &mut *body) {
             Ok(graph) => {
                 graph.launch(stream)?;
-                self.entries.insert(key, Entry::Captured { graph, after_mismatch });
+                self.entries.insert(
+                    key,
+                    Entry::Captured {
+                        graph,
+                        after_mismatch,
+                    },
+                );
                 Ok(run)
             }
             Err(error) if capture_unsupported(&error) => {
@@ -567,7 +612,13 @@ impl<K: Eq + Hash> GraphCache<K> {
 fn capture_unsupported(error: &LaunchError) -> bool {
     matches!(
         error,
-        LaunchError::Hip(HipError { kind: ErrorKind::CaptureViolation, .. })
-            | LaunchError::Hip(HipError { code: 900..=908, kind: ErrorKind::Runtime, .. })
+        LaunchError::Hip(HipError {
+            kind: ErrorKind::CaptureViolation,
+            ..
+        }) | LaunchError::Hip(HipError {
+            code: 900..=908,
+            kind: ErrorKind::Runtime,
+            ..
+        })
     )
 }

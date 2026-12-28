@@ -170,11 +170,26 @@ impl Engine {
             .transpose()?;
         let drafts = mtp.is_some().then(|| Drafts::new(&stream)).transpose()?;
         let layout = StateLayout::new(&weights.config, max_context, mtp.is_some())?;
-        let model = Model { stream, config: weights.config, max_context, trunk: device, mtp };
+        let model = Model {
+            stream,
+            config: weights.config,
+            max_context,
+            trunk: device,
+            mtp,
+        };
         let (prompt, steps) = (Prompt::new(&model)?, Steps::new(&model)?);
         model.stream.synchronize()?;
-        code_objects.wait().map_err(|e| bound(format!("kernel code objects: {e}")))?;
-        Ok(Self { id: next_id(), model, layout, prompt, steps, drafts })
+        code_objects
+            .wait()
+            .map_err(|e| bound(format!("kernel code objects: {e}")))?;
+        Ok(Self {
+            id: next_id(),
+            model,
+            layout,
+            prompt,
+            steps,
+            drafts,
+        })
     }
 
     pub fn config(&self) -> &Config {
@@ -216,8 +231,14 @@ impl Engine {
 
     /// A session at position 0 (`NewSession`).
     pub fn new_session(&self) -> Result<Session> {
-        let Buffers { blocks, regions, logits, mtp, account, bytes } =
-            self.layout.create(&self.model.stream)?;
+        let Buffers {
+            blocks,
+            regions,
+            logits,
+            mtp,
+            account,
+            bytes,
+        } = self.layout.create(&self.model.stream)?;
         Ok(Session {
             id: next_id(),
             engine: self.id,
@@ -242,7 +263,9 @@ impl Engine {
         self.release_pass(s);
         for block in &mut s.blocks {
             if let BlockState::Gdp(state) = block {
-                self.model.stream.fill_bytes(state.state.as_mut_slice(), 0)?;
+                self.model
+                    .stream
+                    .fill_bytes(state.state.as_mut_slice(), 0)?;
                 self.model.stream.fill_bytes(state.conv.as_mut_slice(), 0)?;
             }
         }
@@ -299,12 +322,20 @@ impl Engine {
     }
 
     fn check_owner(&self, s: &Session) -> Result<()> {
-        if s.engine == self.id { Ok(()) } else { invalid("another engine's session") }
+        if s.engine == self.id {
+            Ok(())
+        } else {
+            invalid("another engine's session")
+        }
     }
 
     /// The session is this engine's and not inside a prompt pass.
     fn check_free(&self, s: &Session) -> Result<()> {
         self.check_owner(s)?;
-        if s.paused.is_some() { invalid("the session's prompt pass is paused") } else { Ok(()) }
+        if s.paused.is_some() {
+            invalid("the session's prompt pass is paused")
+        } else {
+            Ok(())
+        }
     }
 }

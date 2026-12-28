@@ -96,7 +96,10 @@ impl std::fmt::Debug for LendableView {
 fn base_page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    usize::try_from(page).ok().filter(|&page| page > 0).unwrap_or(4096)
+    usize::try_from(page)
+        .ok()
+        .filter(|&page| page > 0)
+        .unwrap_or(4096)
 }
 
 /// Exports `page` as a dma-buf file descriptor the caller owns.
@@ -124,7 +127,9 @@ fn export(page: &PhysicalPage) -> Result<OwnedFd, HipError> {
 /// Whether pages of `prop` export as file descriptors (`SupportsExport`):
 /// one page created, exported and released. The driver may refuse.
 pub(crate) fn supports_export(prop: &sys::HipMemAllocationProp) -> bool {
-    PhysicalPage::create_with(prop).ok().is_some_and(|page| export(&page).is_ok())
+    PhysicalPage::create_with(prop)
+        .ok()
+        .is_some_and(|page| export(&page).is_ok())
 }
 
 impl LendableView {
@@ -293,7 +298,10 @@ impl LendableView {
             return indices.iter().map(|_| ViewDecommit::Kept).collect();
         };
         let mut inner = self.lock();
-        indices.iter().map(|&index| self.decommit_one(&mut inner, index)).collect()
+        indices
+            .iter()
+            .map(|&index| self.decommit_one(&mut inner, index))
+            .collect()
     }
 
     fn decommit_one(&self, inner: &mut Inner, index: usize) -> ViewDecommit<PhysicalPage> {
@@ -386,8 +394,15 @@ impl LendableView {
     fn access(&self, offset: usize, len: usize, write: bool) -> Option<u64> {
         let end = offset.checked_add(len).filter(|&end| end <= self.bytes())?;
         let mut inner = self.lock();
-        let pages = if len == 0 { 0..0 } else { offset / PAGE_BYTES..end.div_ceil(PAGE_BYTES) };
-        if !inner.slots[pages].iter().all(|slot| matches!(slot, Slot::Mapped(_))) {
+        let pages = if len == 0 {
+            0..0
+        } else {
+            offset / PAGE_BYTES..end.div_ceil(PAGE_BYTES)
+        };
+        if !inner.slots[pages]
+            .iter()
+            .all(|slot| matches!(slot, Slot::Mapped(_)))
+        {
             return None;
         }
         inner.accesses.acquire(offset, end, write)
@@ -406,7 +421,10 @@ impl Accesses {
 
     #[allow(dead_code)]
     fn acquire(&mut self, start: usize, end: usize, write: bool) -> Option<u64> {
-        let conflict = self.list.iter().any(|&(s, e, w, _)| s < end && start < e && (w || write));
+        let conflict = self
+            .list
+            .iter()
+            .any(|&(s, e, w, _)| s < end && start < e && (w || write));
         if conflict {
             return None;
         }

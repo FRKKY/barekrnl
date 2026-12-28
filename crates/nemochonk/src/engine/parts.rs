@@ -130,8 +130,10 @@ impl Session {
             }
         }
         if self.mtp.is_some() {
-            let (keys, rows) =
-                ([Part::MtpKey, Part::MtpValue, Part::MtpIndexKey], rows.saturating_sub(1));
+            let (keys, rows) = (
+                [Part::MtpKey, Part::MtpValue, Part::MtpIndexKey],
+                rows.saturating_sub(1),
+            );
             parts.extend(keys.map(|p| (p, 0, rows * p.bytes())));
             parts.push((Part::MtpHidden, 0, Part::MtpHidden.bytes()));
         }
@@ -166,7 +168,10 @@ impl Engine {
             };
             self.model.stream.download_bytes(from.range(0..len), to)?;
         }
-        Ok(Saved { tokens: s.history.clone(), bytes })
+        Ok(Saved {
+            tokens: s.history.clone(),
+            bytes,
+        })
     }
 
     /// Puts the session where the saved one stood; waits. It has no logits

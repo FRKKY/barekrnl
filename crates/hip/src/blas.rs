@@ -245,7 +245,11 @@ mod ffi {
 }
 
 fn blas_check(status: i32, operation: &'static str) -> Result<(), HipError> {
-    if status == 0 { Ok(()) } else { Err(HipError::blas(status, operation)) }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(HipError::blas(status, operation))
+    }
 }
 
 /// Element types of BLAS operands.
@@ -385,7 +389,11 @@ pub struct RocblasStatus {
 
 impl RocblasStatus {
     fn check(code: i32, operation: &'static str) -> Result<(), Self> {
-        if code == 0 { Ok(()) } else { Err(Self { code, operation }) }
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(Self { code, operation })
+        }
     }
 }
 
@@ -472,7 +480,11 @@ impl RocBlas {
         // SAFETY: valid out-pointer and live stream.
         let status = unsafe { ffi::gufo_rocblas_create(&mut handle, stream.as_raw()) };
         blas_check(status, "rocblas_create_handle")?;
-        Ok(Self { handle, stream_id: stream.id(), _not_sync: PhantomData })
+        Ok(Self {
+            handle,
+            stream_id: stream.id(),
+            _not_sync: PhantomData,
+        })
     }
 
     /// The device memory rocBLAS holds for this handle now
@@ -519,7 +531,13 @@ impl RocBlas {
         c: DeviceSliceMut<'_, f32>,
         ldc: usize,
     ) -> Result<(), LaunchError> {
-        let problem = GemmProblem { trans_a, trans_b, m, n, k };
+        let problem = GemmProblem {
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+        };
         Ok(self.gemm_ex(
             stream,
             problem,
@@ -637,7 +655,11 @@ impl RocBlas {
         let count = to_i32(batch.count, "batch")?;
         let stride =
             |s: usize, param| i64::try_from(s).map_err(|_| LaunchError::ExtentOverflow { param });
-        let strides = [stride(batch.a, "a")?, stride(batch.b, "b")?, stride(batch.c, "c")?];
+        let strides = [
+            stride(batch.a, "a")?,
+            stride(batch.b, "b")?,
+            stride(batch.c, "c")?,
+        ];
         let beta = 0.0f32;
         // SAFETY: every operand belongs to this handle's stream and covers the
         // extent of all its problems; output problems are disjoint; dimensions
@@ -667,7 +689,10 @@ impl RocBlas {
                 count,
             )
         };
-        Ok(RocblasStatus::check(status, "rocblas_gemm_strided_batched_ex"))
+        Ok(RocblasStatus::check(
+            status,
+            "rocblas_gemm_strided_batched_ex",
+        ))
     }
 }
 
@@ -753,7 +778,11 @@ impl Blas {
             }
         };
         blas_check(status, "hipblasCreate")?;
-        Ok(Self { handle, stream_id: stream.id(), _not_sync: PhantomData })
+        Ok(Self {
+            handle,
+            stream_id: stream.id(),
+            _not_sync: PhantomData,
+        })
     }
 
     /// `C = op(A) · op(B)` with f32 compute (alpha 1, beta 0): `C` is
@@ -924,7 +953,11 @@ impl Blas {
         ];
         let stride =
             |s: usize, param| i64::try_from(s).map_err(|_| LaunchError::ExtentOverflow { param });
-        let strides = [stride(batch.a, "a")?, stride(batch.b, "b")?, stride(batch.c, "c")?];
+        let strides = [
+            stride(batch.a, "a")?,
+            stride(batch.b, "b")?,
+            stride(batch.c, "c")?,
+        ];
         if stream.is_recording()
             && l::record(stream, "hipblasGemmStridedBatchedEx", &{
                 let mut args = vec![
@@ -1013,7 +1046,9 @@ impl Blas {
         c: DeviceSliceMut<'_, f32>,
         ldc: usize,
     ) -> Result<(), LaunchError> {
-        self.sgemm_beta(stream, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, 0.0, c, ldc)
+        self.sgemm_beta(
+            stream, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, 0.0, c, ldc,
+        )
     }
 
     /// [`Blas::sgemm`] with `C = alpha · op(A) · op(B) + beta · C`: a
@@ -1172,7 +1207,11 @@ impl Blas {
         // SAFETY: live handle.
         let status = unsafe { ffi::gufo_blas_set_atomics(self.handle, 0) };
         blas_check(status, "hipblasSetAtomicsMode")?;
-        let mut restore = Restore { blas: self, allowed, armed: true };
+        let mut restore = Restore {
+            blas: self,
+            allowed,
+            armed: true,
+        };
         let result = calls(self);
         restore.armed = false;
         // SAFETY: live handle; `allowed` came from the handle.
@@ -1261,7 +1300,11 @@ impl Blas {
         ];
         let stride =
             |s: usize, param| i64::try_from(s).map_err(|_| LaunchError::ExtentOverflow { param });
-        let strides = [stride(batch.a, "a")?, stride(batch.b, "b")?, stride(batch.c, "c")?];
+        let strides = [
+            stride(batch.a, "a")?,
+            stride(batch.b, "b")?,
+            stride(batch.c, "c")?,
+        ];
         if stream.is_recording()
             && l::record(stream, "hipblasSgemmStridedBatched", &{
                 let mut args = vec![
@@ -1447,9 +1490,11 @@ impl MatmulShape {
     ) -> Result<usize, LaunchError> {
         let matrix = layout.extent(param)?;
         match &self.batch {
-            Some(batch) if batch.count > 1 && matrix > 0 => {
-                l::add(l::mul(batch.count - 1, stride(batch), param)?, matrix, param)
-            }
+            Some(batch) if batch.count > 1 && matrix > 0 => l::add(
+                l::mul(batch.count - 1, stride(batch), param)?,
+                matrix,
+                param,
+            ),
             _ => Ok(matrix),
         }
     }
@@ -1603,8 +1648,11 @@ unsafe impl Send for BlasLt {}
 impl BlasLt {
     pub fn new(stream: &Stream, workspace_bytes: usize) -> Result<Self, HipError> {
         stream.ensure_healthy()?;
-        let workspace =
-            if workspace_bytes > 0 { Some(stream.alloc::<u8>(workspace_bytes)?) } else { None };
+        let workspace = if workspace_bytes > 0 {
+            Some(stream.alloc::<u8>(workspace_bytes)?)
+        } else {
+            None
+        };
         let mut handle = std::ptr::null_mut();
         // hipblasLtCreate zeroes its flag buffers with a synchronous
         // hipMemset, which HIP refuses while any stream in the process
@@ -1766,7 +1814,17 @@ impl BlasLt {
         let Some(plan) = self.plans.get(&key).and_then(Option::as_ref) else {
             return Ok(Launch::Unsupported);
         };
-        launch_plan(self.handle, &mut self.workspace, plan, stream, shape, a, b, c, 0.0)
+        launch_plan(
+            self.handle,
+            &mut self.workspace,
+            plan,
+            stream,
+            shape,
+            a,
+            b,
+            c,
+            0.0,
+        )
     }
 
     /// Descriptors and hipBLASLt's ranked results for one shape; `None` for a
@@ -1810,7 +1868,17 @@ impl BlasLt {
         let Some(plan) = self.tuned_plans.get(&key).and_then(Option::as_ref) else {
             return Ok(Launch::Unsupported);
         };
-        launch_plan(self.handle, &mut self.workspace, plan, stream, shape, a, b, c, beta)
+        launch_plan(
+            self.handle,
+            &mut self.workspace,
+            plan,
+            stream,
+            shape,
+            a,
+            b,
+            c,
+            beta,
+        )
     }
 
     /// Plans `shape` as [`BlasLt::matmul_tuned`] would on its first call,
@@ -1885,7 +1953,12 @@ impl BlasLt {
         stream.fill_bytes(scratch_a.as_mut_slice(), 0)?;
         stream.fill_bytes(scratch_b.as_mut_slice(), 0)?;
         stream.fill_bytes(scratch_c.as_mut_slice(), 0)?;
-        let Draft { plan, raw, ranked, capacity } = draft;
+        let Draft {
+            plan,
+            raw,
+            ranked,
+            capacity,
+        } = draft;
         let workspace_ptr = self
             .workspace
             .as_mut()
@@ -2046,8 +2119,9 @@ impl BlasLt {
 
     /// hipBLASLt's ranked results for `plan`'s descriptors under `policy`.
     fn heuristics(&self, plan: Plan, policy: &dyn AlgoPolicy) -> Option<Draft> {
-        let capacity =
-            policy.workspace_limit().min(self.workspace.as_ref().map_or(0, DeviceBuffer::len));
+        let capacity = policy
+            .workspace_limit()
+            .min(self.workspace.as_ref().map_or(0, DeviceBuffer::len));
         let requested = policy.requested().clamp(1, 64);
         let mut raw = vec![
             ffi::Heuristic {
@@ -2087,12 +2161,22 @@ impl BlasLt {
                 waves: h.waves,
             })
             .collect();
-        Some(Draft { plan, raw, ranked, capacity })
+        Some(Draft {
+            plan,
+            raw,
+            ranked,
+            capacity,
+        })
     }
 
     /// The policy's choice from a shape's ranked results, installed unlaunched.
     fn choose_plan(&self, draft: Draft, policy: &dyn AlgoPolicy) -> Option<Plan> {
-        let Draft { plan, raw, ranked, capacity } = draft;
+        let Draft {
+            plan,
+            raw,
+            ranked,
+            capacity,
+        } = draft;
         let chosen = if policy.verify_supported() {
             ranked.iter().zip(&raw).position(|(h, result)| {
                 if h.state != 0 || h.workspace_bytes != 0 {
@@ -2149,7 +2233,12 @@ impl BlasLt {
         b: DeviceSlice<'_, B>,
         mut c: DeviceSliceMut<'_, C>,
     ) -> Option<Plan> {
-        let Draft { plan, raw, ranked, capacity } = draft;
+        let Draft {
+            plan,
+            raw,
+            ranked,
+            capacity,
+        } = draft;
         let workspace_ptr = self
             .workspace
             .as_mut()
@@ -2202,7 +2291,12 @@ impl BlasLt {
         b: DeviceSlice<'_, B>,
         mut c: DeviceSliceMut<'_, C>,
     ) -> Option<Plan> {
-        let Draft { plan, raw, ranked, capacity } = draft;
+        let Draft {
+            plan,
+            raw,
+            ranked,
+            capacity,
+        } = draft;
         let workspace_ptr = self
             .workspace
             .as_mut()
@@ -2293,9 +2387,12 @@ fn launch_plan<A: BlasElement, B: BlasElement, C: BlasElement>(
     }
     if stream.is_recording() {
         let workspace_arg = match &*workspace {
-            Some(w) => {
-                Arg::buffer("workspace", Some(w.allocation()), w.as_slice().address(), w.len())
-            }
+            Some(w) => Arg::buffer(
+                "workspace",
+                Some(w.allocation()),
+                w.as_slice().address(),
+                w.len(),
+            ),
             None => Arg::buffer("workspace", None, 0, 0),
         };
         let [ar, ac, ald] = shape.a.args("a_layout");

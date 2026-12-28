@@ -80,7 +80,10 @@ pub(crate) fn pointer_attributes(pointer: *const c_void) -> Result<PointerAttrib
         5 => MemoryType::Unified,
         _ => MemoryType::Unknown,
     };
-    Ok(PointerAttributes { memory_type, managed: managed != 0 })
+    Ok(PointerAttributes {
+        memory_type,
+        managed: managed != 0,
+    })
 }
 
 /// The fields of `hipDeviceProp_t` gufo reports.
@@ -148,19 +151,25 @@ pub fn device_pci_bus_id(device: i32) -> Result<String, HipError> {
         unsafe { sys::hipDeviceGetPCIBusId(bus_id.as_mut_ptr(), bus_id.len() as i32, device) };
     check(status, "hipDeviceGetPCIBusId")?;
     // SAFETY: HIP wrote a NUL-terminated string into the zeroed buffer.
-    Ok(unsafe { CStr::from_ptr(bus_id.as_ptr()) }.to_string_lossy().into_owned())
+    Ok(unsafe { CStr::from_ptr(bus_id.as_ptr()) }
+        .to_string_lossy()
+        .into_owned())
 }
 
 /// `hipGetErrorString` of a HIP status code, e.g. "out of memory".
 pub fn error_string(code: i32) -> String {
     // SAFETY: hipGetErrorString returns a static NUL-terminated string for
     // every code, including unknown ones.
-    unsafe { CStr::from_ptr(sys::hipGetErrorString(code)) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(sys::hipGetErrorString(code)) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// `hipGetErrorName` of a HIP status code, e.g. `hipErrorNoDevice`.
 pub fn error_name(code: i32) -> String {
     // SAFETY: hipGetErrorName returns a static NUL-terminated string for
     // every code, including unknown ones.
-    unsafe { CStr::from_ptr(sys::hipGetErrorName(code)) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(sys::hipGetErrorName(code)) }
+        .to_string_lossy()
+        .into_owned()
 }

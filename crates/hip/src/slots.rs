@@ -58,7 +58,10 @@ pub struct SlotCaches<K: DeviceCopy> {
 /// holds `each` elements of every slot in slot order.
 enum Histories<H: DeviceCopy> {
     PerSlot(Vec<DeviceBuffer<H>>),
-    Shared { buffer: DeviceBuffer<H>, each: usize },
+    Shared {
+        buffer: DeviceBuffer<H>,
+        each: usize,
+    },
 }
 
 impl<H: DeviceCopy> Histories<H> {
@@ -103,7 +106,10 @@ impl SlotExtents {
             if rows == 0 || i32::try_from(rows).is_err() {
                 return Err(HipError::refused("slot rows must lie in 1..=i32::MAX"));
             }
-            let slot = Self { row_bytes: k.min(v) / rows as usize, history_bytes: history };
+            let slot = Self {
+                row_bytes: k.min(v) / rows as usize,
+                history_bytes: history,
+            };
             least = Some(least.map_or(slot, |least| least.least(slot)));
         }
         least.ok_or(HipError::refused("a slot table needs at least one slot"))
@@ -118,11 +124,16 @@ impl SlotExtents {
 
     /// `needed` fits within these extents, else the error naming `param`.
     fn require(self, param: &'static str, needed: Self) -> Result<(), LaunchError> {
-        for (required, actual) in
-            [(needed.row_bytes, self.row_bytes), (needed.history_bytes, self.history_bytes)]
-        {
+        for (required, actual) in [
+            (needed.row_bytes, self.row_bytes),
+            (needed.history_bytes, self.history_bytes),
+        ] {
             if actual < required {
-                return Err(LaunchError::ExtentTooShort { param, required, actual });
+                return Err(LaunchError::ExtentTooShort {
+                    param,
+                    required,
+                    actual,
+                });
             }
         }
         Ok(())
@@ -169,7 +180,14 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
     ) -> Result<Self, HipError> {
         let (caches, histories) = slots
             .into_iter()
-            .map(|Slot { k, v, history, rows }| (SlotCaches { k, v, rows }, history))
+            .map(
+                |Slot {
+                     k,
+                     v,
+                     history,
+                     rows,
+                 }| (SlotCaches { k, v, rows }, history),
+            )
             .unzip();
         Self::build(stream, storage, caches, Histories::PerSlot(histories))
     }
@@ -188,7 +206,15 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
             return Err(HipError::refused("histories do not divide among the slots"));
         }
         let each = histories.len() / n;
-        Self::build(stream, storage, caches, Histories::Shared { buffer: histories, each })
+        Self::build(
+            stream,
+            storage,
+            caches,
+            Histories::Shared {
+                buffer: histories,
+                each,
+            },
+        )
     }
 
     fn build(
@@ -200,7 +226,9 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
         let mut storage = storage.reinterpret::<u64>()?;
         let foreign = !on_stream(&storage, stream)
             || !histories.on_stream(stream)
-            || caches.iter().any(|c| !on_stream(&c.k, stream) || !on_stream(&c.v, stream));
+            || caches
+                .iter()
+                .any(|c| !on_stream(&c.k, stream) || !on_stream(&c.v, stream));
         if foreign {
             return Err(HipError::refused("slot table of buffers of another stream"));
         }
@@ -222,10 +250,18 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
             .collect();
         let len = words.len() * ENTRY_WORDS;
         if storage.len() < len {
-            return Err(HipError::refused("slot table storage holds too few entries"));
+            return Err(HipError::refused(
+                "slot table storage holds too few entries",
+            ));
         }
         stream.upload(words.as_flattened(), storage.slice_mut(0..len))?;
-        Ok(Self { storage, caches, histories, words, extents })
+        Ok(Self {
+            storage,
+            caches,
+            histories,
+            words,
+            extents,
+        })
     }
 
     /// Slots of the table.
@@ -291,9 +327,10 @@ impl<K: DeviceCopy, H: DeviceCopy> SlotTable<K, H> {
     /// that fill several slots at once.
     pub fn histories_mut(&mut self) -> Vec<DeviceSliceMut<'_, H>> {
         match &mut self.histories {
-            Histories::PerSlot(histories) => {
-                histories.iter_mut().map(DeviceBuffer::as_mut_slice).collect()
-            }
+            Histories::PerSlot(histories) => histories
+                .iter_mut()
+                .map(DeviceBuffer::as_mut_slice)
+                .collect(),
             Histories::Shared { buffer, each } => {
                 let mut rest = buffer.as_mut_slice();
                 let mut out = Vec::with_capacity(self.caches.len());
@@ -365,7 +402,11 @@ impl SlotEntries<'_> {
             return Err(LaunchError::ForeignStream { param });
         }
         if self.len < entries {
-            return Err(LaunchError::ExtentTooShort { param, required: entries, actual: self.len });
+            return Err(LaunchError::ExtentTooShort {
+                param,
+                required: entries,
+                actual: self.len,
+            });
         }
         self.extents.require(param, needed)
     }
@@ -440,10 +481,16 @@ impl StepShape {
                 reason: "entry beyond a row of the slot batch",
             });
         }
-        let end =
-            needs.first.checked_add(needs.rows).ok_or(LaunchError::ExtentOverflow { param })?;
+        let end = needs
+            .first
+            .checked_add(needs.rows)
+            .ok_or(LaunchError::ExtentOverflow { param })?;
         if end > self.rows {
-            return Err(LaunchError::ExtentTooShort { param, required: end, actual: self.rows });
+            return Err(LaunchError::ExtentTooShort {
+                param,
+                required: end,
+                actual: self.rows,
+            });
         }
         self.extents.require(param, needs.extents)?;
         let sessions = match needs.sessions {
@@ -501,7 +548,9 @@ impl SlotBatch {
     /// A batch of `rows` rows of `stride` entries on `stream`, zeroed.
     pub fn new(stream: &Stream, rows: usize, stride: usize) -> Result<Self, HipError> {
         if rows == 0 || stride == 0 || i32::try_from(rows).is_err() {
-            return Err(HipError::refused("slot batch needs rows (at most i32::MAX) and entries"));
+            return Err(HipError::refused(
+                "slot batch needs rows (at most i32::MAX) and entries",
+            ));
         }
         let words = rows
             .checked_mul(stride)
@@ -511,7 +560,12 @@ impl SlotBatch {
         let mut device = stream.alloc_persistent::<u64>(words)?;
         stream.fill_bytes(device.as_mut_slice(), 0)?;
         let shadow = PinnedBuffer::zeroed(words)?;
-        Ok(Self { device, shadow, rows, stride })
+        Ok(Self {
+            device,
+            shadow,
+            rows,
+            stride,
+        })
     }
 
     /// Most rows of a step.
@@ -543,7 +597,9 @@ impl SlotBatch {
         let mut row = 0usize;
         for (table, count) in sessions {
             if count == 0 || table.len() != self.stride {
-                return Err(HipError::refused("a session of no rows, or of another table width"));
+                return Err(HipError::refused(
+                    "a session of no rows, or of another table width",
+                ));
             }
             let foreign = !on_stream(&table.storage, stream)
                 || !table.histories.on_stream(stream)
@@ -576,7 +632,12 @@ impl SlotBatch {
         Ok(SlotStep {
             table: self.device.as_slice(),
             indices,
-            shape: StepShape { rows: row, stride: self.stride, sessions: counts.len(), extents },
+            shape: StepShape {
+                rows: row,
+                stride: self.stride,
+                sessions: counts.len(),
+                extents,
+            },
             _sessions: PhantomData,
         })
     }
@@ -666,13 +727,19 @@ impl SlotStep<'_> {
 mod tests {
     use super::*;
 
-    const NONE: SlotExtents = SlotExtents { row_bytes: 0, history_bytes: 0 };
+    const NONE: SlotExtents = SlotExtents {
+        row_bytes: 0,
+        history_bytes: 0,
+    };
 
     #[test]
     fn entries_follow_the_slot_entry_layout() {
         // k, v, history, then rows in the low half of the last word (the
         // pad above it zero).
-        assert_eq!(entry_words(0x1000, 0x2000, 0x3000, 7), [0x1000, 0x2000, 0x3000, 7]);
+        assert_eq!(
+            entry_words(0x1000, 0x2000, 0x3000, 7),
+            [0x1000, 0x2000, 0x3000, 7]
+        );
         assert_eq!(entry_words(1, 2, 3, i32::MAX as u32)[3], 0x7FFF_FFFF);
     }
 
@@ -682,7 +749,13 @@ mod tests {
             SlotExtents::covered([(4096 * 10, 4096 * 12, 500, 2), (2048 * 3, 2048 * 3, 800, 3)])
                 .unwrap();
         // 40960 / 2 and 6144 / 3 bytes per row; histories of 500 and 800.
-        assert_eq!(extents, SlotExtents { row_bytes: 2048, history_bytes: 500 });
+        assert_eq!(
+            extents,
+            SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 500
+            }
+        );
         // A cache that is no whole number of rows rounds its row down.
         let ragged = SlotExtents::covered([(2049, 4000, 1, 2)]).unwrap();
         assert_eq!(ragged.row_bytes, 1024);
@@ -705,7 +778,10 @@ mod tests {
             rows,
             stride: 48,
             sessions,
-            extents: SlotExtents { row_bytes: 2048, history_bytes: 79_872 },
+            extents: SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 79_872,
+            },
         }
     }
 
@@ -715,7 +791,10 @@ mod tests {
             entry: 47,
             first,
             rows,
-            extents: SlotExtents { row_bytes: 2048, history_bytes: 79_872 },
+            extents: SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 79_872,
+            },
             sessions,
         }
     }
@@ -723,11 +802,21 @@ mod tests {
     #[test]
     fn steps_admit_the_rows_entries_and_extents_they_hold() {
         let step = shape(4, 2);
-        assert!(step.require("slots", &needs(0, 4, SlotSessions::Any)).is_ok());
-        assert!(step.require("slots", &needs(3, 1, SlotSessions::Any)).is_ok());
+        assert!(
+            step.require("slots", &needs(0, 4, SlotSessions::Any))
+                .is_ok()
+        );
+        assert!(
+            step.require("slots", &needs(3, 1, SlotSessions::Any))
+                .is_ok()
+        );
         assert_eq!(
             step.require("slots", &needs(2, 3, SlotSessions::Any)),
-            Err(LaunchError::ExtentTooShort { param: "slots", required: 5, actual: 4 })
+            Err(LaunchError::ExtentTooShort {
+                param: "slots",
+                required: 5,
+                actual: 4
+            })
         );
         assert!(matches!(
             step.require("slots", &needs(usize::MAX, 2, SlotSessions::Any)),
@@ -735,15 +824,25 @@ mod tests {
         ));
         let mut wide = needs(0, 1, SlotSessions::Any);
         wide.stride = 64;
-        assert!(matches!(step.require("slots", &wide), Err(LaunchError::InvalidArgument { .. })));
+        assert!(matches!(
+            step.require("slots", &wide),
+            Err(LaunchError::InvalidArgument { .. })
+        ));
         let mut past = needs(0, 1, SlotSessions::Any);
         past.entry = 48;
-        assert!(matches!(step.require("slots", &past), Err(LaunchError::InvalidArgument { .. })));
+        assert!(matches!(
+            step.require("slots", &past),
+            Err(LaunchError::InvalidArgument { .. })
+        ));
         let mut deep = needs(0, 1, SlotSessions::Any);
         deep.extents.history_bytes = 79_876;
         assert_eq!(
             step.require("slots", &deep),
-            Err(LaunchError::ExtentTooShort { param: "slots", required: 79_876, actual: 79_872 })
+            Err(LaunchError::ExtentTooShort {
+                param: "slots",
+                required: 79_876,
+                actual: 79_872
+            })
         );
         let mut rows = needs(0, 1, SlotSessions::Any);
         rows.extents = NONE;
@@ -752,12 +851,32 @@ mod tests {
 
     #[test]
     fn steps_check_how_rows_map_to_sessions() {
-        assert!(shape(3, 3).require("slots", &needs(0, 3, SlotSessions::Distinct)).is_ok());
-        assert!(shape(3, 2).require("slots", &needs(0, 1, SlotSessions::Distinct)).is_err());
-        assert!(shape(3, 1).require("slots", &needs(0, 3, SlotSessions::One)).is_ok());
-        assert!(shape(3, 2).require("slots", &needs(0, 3, SlotSessions::One)).is_err());
+        assert!(
+            shape(3, 3)
+                .require("slots", &needs(0, 3, SlotSessions::Distinct))
+                .is_ok()
+        );
+        assert!(
+            shape(3, 2)
+                .require("slots", &needs(0, 1, SlotSessions::Distinct))
+                .is_err()
+        );
+        assert!(
+            shape(3, 1)
+                .require("slots", &needs(0, 3, SlotSessions::One))
+                .is_ok()
+        );
+        assert!(
+            shape(3, 2)
+                .require("slots", &needs(0, 3, SlotSessions::One))
+                .is_err()
+        );
         // One row is its own session either way.
-        assert!(shape(1, 1).require("slots", &needs(0, 1, SlotSessions::Distinct)).is_ok());
+        assert!(
+            shape(1, 1)
+                .require("slots", &needs(0, 1, SlotSessions::Distinct))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -799,7 +918,13 @@ mod gpu_tests {
     fn a_table_names_its_buffers_and_extents() {
         let stream = Stream::new().unwrap();
         let mut table = table(&stream, 3, 5);
-        assert_eq!(table.extents(), SlotExtents { row_bytes: 2048, history_bytes: 79_872 });
+        assert_eq!(
+            table.extents(),
+            SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 79_872
+            }
+        );
         let words = download(&stream, table.storage.slice(0..3 * ENTRY_WORDS));
         for slot in 0..3 {
             let expected = entry_words(
@@ -808,10 +933,16 @@ mod gpu_tests {
                 table.history(slot).address(),
                 5,
             );
-            assert_eq!(words[slot * ENTRY_WORDS..(slot + 1) * ENTRY_WORDS], expected);
+            assert_eq!(
+                words[slot * ENTRY_WORDS..(slot + 1) * ENTRY_WORDS],
+                expected
+            );
         }
         let entries = table.entries();
-        let needed = SlotExtents { row_bytes: 2048, history_bytes: 79_872 };
+        let needed = SlotExtents {
+            row_bytes: 2048,
+            history_bytes: 79_872,
+        };
         assert!(entries.require(&stream, "table", 3, needed).is_ok());
         assert!(entries.require(&stream, "table", 4, needed).is_err());
         let other = Stream::new().unwrap();
@@ -834,7 +965,13 @@ mod gpu_tests {
         let histories = stream.alloc::<f32>(3 * 19_968).unwrap();
         let storage = stream.alloc::<u8>(3 * SLOT_ENTRY_BYTES).unwrap();
         let mut table = SlotTable::with_histories(&stream, storage, caches, histories).unwrap();
-        assert_eq!(table.extents(), SlotExtents { row_bytes: 2048, history_bytes: 79_872 });
+        assert_eq!(
+            table.extents(),
+            SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 79_872
+            }
+        );
         let base = table.shared_histories().unwrap().address();
         let words = download(&stream, table.storage.slice(0..3 * ENTRY_WORDS));
         for slot in 0..3 {
@@ -873,10 +1010,14 @@ mod gpu_tests {
         let stream = Stream::new().unwrap();
         let mut first = table(&stream, 2, 4);
         let mut second = table(&stream, 2, 4);
-        let expected: Vec<Vec<u64>> =
-            [&first, &second].iter().map(|t| t.words.as_flattened().to_vec()).collect();
+        let expected: Vec<Vec<u64>> = [&first, &second]
+            .iter()
+            .map(|t| t.words.as_flattened().to_vec())
+            .collect();
         let mut batch = SlotBatch::new(&stream, 5, 2).unwrap();
-        let step = batch.fill(&stream, [(&mut first, 1), (&mut second, 3)]).unwrap();
+        let step = batch
+            .fill(&stream, [(&mut first, 1), (&mut second, 3)])
+            .unwrap();
         assert_eq!((step.rows(), step.sessions(), step.stride()), (4, 2, 2));
         let words = download(&stream, step.table);
         // Row indices 0 | 0, 1 | 2, (none): three words for five rows.
@@ -886,14 +1027,20 @@ mod gpu_tests {
         for r in 1..4 {
             assert_eq!(row(r), expected[1]);
         }
-        assert_eq!(step.entries_address(1, 1) - step.table.address(), 3 * 8 + 3 * 32);
+        assert_eq!(
+            step.entries_address(1, 1) - step.table.address(),
+            3 * 8 + 3 * 32
+        );
         assert_eq!(step.row_index_address(3) - step.table.address(), 12);
         let needs = SlotNeeds {
             stride: 2,
             entry: 1,
             first: 0,
             rows: 4,
-            extents: SlotExtents { row_bytes: 2048, history_bytes: 0 },
+            extents: SlotExtents {
+                row_bytes: 2048,
+                history_bytes: 0,
+            },
             sessions: SlotSessions::Any,
         };
         assert!(step.require(&stream, "slots", &needs).is_ok());
@@ -901,7 +1048,10 @@ mod gpu_tests {
             step.require(
                 &stream,
                 "slots",
-                &SlotNeeds { sessions: SlotSessions::Distinct, ..needs }
+                &SlotNeeds {
+                    sessions: SlotSessions::Distinct,
+                    ..needs
+                }
             )
             .is_err()
         );

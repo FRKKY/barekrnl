@@ -59,7 +59,10 @@ fn page_prop_of(exportable: bool) -> sys::HipMemAllocationProp {
         } else {
             sys::HIP_MEM_HANDLE_TYPE_NONE
         },
-        location: sys::HipMemLocation { kind: sys::HIP_MEM_LOCATION_TYPE_DEVICE, id: DEVICE },
+        location: sys::HipMemLocation {
+            kind: sys::HIP_MEM_LOCATION_TYPE_DEVICE,
+            id: DEVICE,
+        },
         win32_handle_meta_data: std::ptr::null_mut(),
         alloc_flags: sys::HipMemAllocFlags::default(),
     }
@@ -73,7 +76,10 @@ pub(crate) fn page_prop() -> sys::HipMemAllocationProp {
 /// Read-write access for device 0.
 pub(crate) fn access() -> sys::HipMemAccessDesc {
     sys::HipMemAccessDesc {
-        location: sys::HipMemLocation { kind: sys::HIP_MEM_LOCATION_TYPE_DEVICE, id: DEVICE },
+        location: sys::HipMemLocation {
+            kind: sys::HIP_MEM_LOCATION_TYPE_DEVICE,
+            id: DEVICE,
+        },
         flags: sys::HIP_MEM_ACCESS_FLAGS_PROT_READ_WRITE,
     }
 }
@@ -139,7 +145,9 @@ impl PhysicalPage {
         let status = unsafe { sys::hipMemCreate(&mut handle, PAGE_BYTES, prop, 0) };
         check(status, "hipMemCreate")?;
         let handle = NonNull::new(handle).ok_or(HipError::refused("hipMemCreate returned null"))?;
-        Ok(Self { handle: Arc::new(PageHandle(handle)) })
+        Ok(Self {
+            handle: Arc::new(PageHandle(handle)),
+        })
     }
 
     fn create() -> Result<Self, HipError> {
@@ -154,7 +162,9 @@ impl PhysicalPage {
     /// The same page for a second address; the page is released when both
     /// handles are gone.
     pub(crate) fn share(&self) -> Self {
-        Self { handle: self.handle.clone() }
+        Self {
+            handle: self.handle.clone(),
+        }
     }
 
     /// Whether `other` is a handle of the same page.
@@ -195,9 +205,7 @@ enum Slot {
     },
     /// The address lost its page: dirty until the remap barrier ran after
     /// `at`, [`RemapBarrier::stamp`] taken once the unmap returned.
-    Unmapped {
-        at: u64,
-    },
+    Unmapped { at: u64 },
 }
 
 /// Reserved device addresses of whole pages, and the pages mapped into
@@ -229,7 +237,10 @@ impl VirtualRange {
         check(status, "hipMemAddressReserve")?;
         let base =
             NonNull::new(base).ok_or(HipError::refused("hipMemAddressReserve returned null"))?;
-        Ok(Self { base, slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()) })
+        Ok(Self {
+            base,
+            slots: Mutex::new((0..pages).map(|_| Slot::Never).collect()),
+        })
     }
 
     fn slots(&self) -> MutexGuard<'_, Vec<Slot>> {
@@ -247,7 +258,10 @@ impl VirtualRange {
 
     /// Pages mapped now.
     pub fn mapped_pages(&self) -> usize {
-        self.slots().iter().filter(|slot| matches!(slot, Slot::Mapped { .. })).count()
+        self.slots()
+            .iter()
+            .filter(|slot| matches!(slot, Slot::Mapped { .. }))
+            .count()
     }
 
     /// The device address of page `index`; inside the reservation for
@@ -271,13 +285,19 @@ impl VirtualRange {
         if check(status, "hipMemMap").is_err() {
             return Err(page);
         }
-        slots[index] = Slot::Mapped { page, accessible: false };
+        slots[index] = Slot::Mapped {
+            page,
+            accessible: false,
+        };
         Ok(())
     }
 
     fn set_access(&self, first: usize, count: usize) -> bool {
         let mut slots = self.slots();
-        let Some(run) = first.checked_add(count).and_then(|end| slots.get_mut(first..end)) else {
+        let Some(run) = first
+            .checked_add(count)
+            .and_then(|end| slots.get_mut(first..end))
+        else {
             return false;
         };
         if count == 0 || !run.iter().all(|slot| matches!(slot, Slot::Mapped { .. })) {
@@ -312,7 +332,10 @@ impl VirtualRange {
         first: usize,
         count: usize,
     ) -> Vec<PhysicalPage> {
-        let Some(run) = first.checked_add(count).and_then(|end| slots.get_mut(first..end)) else {
+        let Some(run) = first
+            .checked_add(count)
+            .and_then(|end| slots.get_mut(first..end))
+        else {
             return Vec::new();
         };
         if count == 0 || !run.iter().all(|slot| matches!(slot, Slot::Mapped { .. })) {
@@ -331,10 +354,12 @@ impl VirtualRange {
         }
         let at = RemapBarrier::stamp();
         run.iter_mut()
-            .filter_map(|slot| match std::mem::replace(slot, Slot::Unmapped { at }) {
-                Slot::Mapped { page, .. } => Some(page),
-                _ => None,
-            })
+            .filter_map(
+                |slot| match std::mem::replace(slot, Slot::Unmapped { at }) {
+                    Slot::Mapped { page, .. } => Some(page),
+                    _ => None,
+                },
+            )
             .collect()
     }
 
@@ -373,7 +398,12 @@ impl VirtualRange {
                 _ => return None,
             }
         }
-        match std::mem::replace(slot, Slot::Unmapped { at: RemapBarrier::stamp() }) {
+        match std::mem::replace(
+            slot,
+            Slot::Unmapped {
+                at: RemapBarrier::stamp(),
+            },
+        ) {
             Slot::Mapped { page, .. } => Some(page),
             _ => None,
         }
@@ -403,9 +433,19 @@ impl VirtualRange {
         if len == 0 {
             return offset <= slots.len() * PAGE_BYTES;
         }
-        slots.get(offset / PAGE_BYTES..end.div_ceil(PAGE_BYTES)).is_some_and(|pages| {
-            pages.iter().all(|slot| matches!(slot, Slot::Mapped { accessible: true, .. }))
-        })
+        slots
+            .get(offset / PAGE_BYTES..end.div_ceil(PAGE_BYTES))
+            .is_some_and(|pages| {
+                pages.iter().all(|slot| {
+                    matches!(
+                        slot,
+                        Slot::Mapped {
+                            accessible: true,
+                            ..
+                        }
+                    )
+                })
+            })
     }
 }
 
@@ -445,7 +485,10 @@ impl Drop for VirtualRange {
         // reservation may get them: the stamp of ranges given back rises
         // first to this range's last unmap (`FreeAddresses`), and whoever
         // maps pages there runs the remap barrier first unless one ran since.
-        if slots.iter().all(|slot| !matches!(slot, Slot::Mapped { .. })) {
+        if slots
+            .iter()
+            .all(|slot| !matches!(slot, Slot::Mapped { .. }))
+        {
             let unmapped_at = slots
                 .iter()
                 .filter_map(|slot| match slot {
@@ -476,14 +519,20 @@ pub struct HipStateBackend {
 
 impl std::fmt::Debug for HipStateBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HipStateBackend").field("stream", &self.stream.id).finish()
+        f.debug_struct("HipStateBackend")
+            .field("stream", &self.stream.id)
+            .finish()
     }
 }
 
 impl HipStateBackend {
     fn new() -> Result<Self, HipError> {
         let stream = Stream::new()?;
-        Ok(Self { stream: stream.inner().clone(), copies: Mutex::new(()), fixing: Mutex::new(()) })
+        Ok(Self {
+            stream: stream.inner().clone(),
+            copies: Mutex::new(()),
+            fixing: Mutex::new(()),
+        })
     }
 
     fn copies(&self) -> MutexGuard<'_, ()> {
@@ -552,7 +601,10 @@ impl HipStateBackend {
 
     fn synchronize(&self) -> Result<(), HipError> {
         // SAFETY: a live stream of this backend.
-        check(unsafe { sys::hipStreamSynchronize(self.stream.raw) }, "hipStreamSynchronize")
+        check(
+            unsafe { sys::hipStreamSynchronize(self.stream.raw) },
+            "hipStreamSynchronize",
+        )
     }
 }
 
@@ -581,7 +633,9 @@ impl StateBackend for HipStateBackend {
     type Home = Stream;
 
     fn create_page(&self) -> Option<PhysicalPage> {
-        PhysicalPage::create().ok()
+        PhysicalPage::create()
+            .inspect_err(|e| eprintln!("no state page: {e}"))
+            .ok()
     }
 
     fn page_key(&self, page: &PhysicalPage) -> Option<usize> {
@@ -686,7 +740,11 @@ impl StateBackend for HipStateBackend {
         let mut ranges: Vec<&VirtualRange> = Vec::new();
         for fixup in fixups {
             let (destination, source) = match *fixup {
-                PageFixup::Copy { destination, source, .. } => (destination, Some(source)),
+                PageFixup::Copy {
+                    destination,
+                    source,
+                    ..
+                } => (destination, Some(source)),
                 PageFixup::Clear { destination, .. } => (destination, None),
             };
             for range in std::iter::once(destination).chain(source) {
@@ -709,7 +767,12 @@ impl StateBackend for HipStateBackend {
         let mut ok = true;
         for fixup in fixups {
             let status = match *fixup {
-                PageFixup::Copy { destination, page, source, source_page } => {
+                PageFixup::Copy {
+                    destination,
+                    page,
+                    source,
+                    source_page,
+                } => {
                     if !reaches(destination, page) || !reaches(source, source_page) {
                         ok = false;
                         break;
@@ -1074,7 +1137,14 @@ pub fn create_state_region(
     tokens_per_row: usize,
 ) -> Result<Arc<StateRegion>, RegionError> {
     let backend = state_backend().map_err(|_| RegionError::AllocationFailed)?;
-    Region::create(state_pool().as_ref(), &backend, home, shape, account, tokens_per_row)
+    Region::create(
+        state_pool().as_ref(),
+        &backend,
+        home,
+        shape,
+        account,
+        tokens_per_row,
+    )
 }
 
 /// The memory of one session's declared state ([`StateDeclaration`],
@@ -1139,7 +1209,8 @@ impl SessionState {
                 let mut fixed = home
                     .alloc_persistent::<u8>(bytes)
                     .map_err(|_| RegionError::AllocationFailed)?;
-                home.fill_bytes(fixed.as_mut_slice(), 0).map_err(|_| RegionError::ClearFailed)?;
+                home.fill_bytes(fixed.as_mut_slice(), 0)
+                    .map_err(|_| RegionError::ClearFailed)?;
                 cleared = true;
                 allocated_bytes = allocated_bytes.saturating_add(bytes);
                 fixed
@@ -1167,7 +1238,11 @@ impl SessionState {
         if cleared {
             home.synchronize().map_err(|_| RegionError::ClearFailed)?;
         }
-        Ok(Self { account, buffers, allocated_bytes })
+        Ok(Self {
+            account,
+            buffers,
+            allocated_bytes,
+        })
     }
 
     /// Buffer `id` as `T` values, once; refused for a buffer taken already,
@@ -1185,10 +1260,11 @@ impl SessionState {
     /// false when one could not reserve its addresses and allocated its
     /// whole size instead.
     pub fn demand_mapped(&self) -> bool {
-        self.buffers
-            .iter()
-            .flatten()
-            .all(|buffer| buffer.state_region().is_none_or(|region| region.demand_mapped()))
+        self.buffers.iter().flatten().all(|buffer| {
+            buffer
+                .state_region()
+                .is_none_or(|region| region.demand_mapped())
+        })
     }
 
     /// Charges the context regions' pages; `None` without context buffers

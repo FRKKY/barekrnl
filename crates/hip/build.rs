@@ -33,7 +33,12 @@ fn main() {
     let version = fs::read_to_string(&header)
         .ok()
         .and_then(|text| hip_version(&text))
-        .unwrap_or_else(|| panic!("barekrnl-hip: cannot read HIP version from {}", header.display()));
+        .unwrap_or_else(|| {
+            panic!(
+                "barekrnl-hip: cannot read HIP version from {}",
+                header.display()
+            )
+        });
 
     let lib = library_dir(&root);
     println!("cargo:rustc-link-search=native={}", lib.display());

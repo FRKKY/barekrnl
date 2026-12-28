@@ -100,9 +100,15 @@ pub struct Decoded {
 pub fn decode_utf8(s: &[u8], pos: usize) -> Decoded {
     let b0 = s[pos];
     if b0 < 0x80 {
-        return Decoded { cp: u32::from(b0), len: 1 };
+        return Decoded {
+            cp: u32::from(b0),
+            len: 1,
+        };
     }
-    let bad = Decoded { cp: 0x11_0000 + u32::from(b0), len: 1 };
+    let bad = Decoded {
+        cp: 0x11_0000 + u32::from(b0),
+        len: 1,
+    };
     let (need, mut cp, min) = if b0 & 0xE0 == 0xC0 {
         (1, u32::from(b0 & 0x1F), 0x80)
     } else if b0 & 0xF0 == 0xE0 {
@@ -124,7 +130,10 @@ pub fn decode_utf8(s: &[u8], pos: usize) -> Decoded {
     if cp < min || cp > 0x10_FFFF || (0xD800..=0xDFFF).contains(&cp) {
         return bad;
     }
-    Decoded { cp, len: need as u8 + 1 }
+    Decoded {
+        cp,
+        len: need as u8 + 1,
+    }
 }
 
 #[cfg(test)]
@@ -155,12 +164,48 @@ mod tests {
     fn decoding() {
         let d = |s: &[u8]| decode_utf8(s, 0);
         assert_eq!(d("é".as_bytes()), Decoded { cp: 0xE9, len: 2 });
-        assert_eq!(d("😀".as_bytes()), Decoded { cp: 0x1F600, len: 4 });
+        assert_eq!(
+            d("😀".as_bytes()),
+            Decoded {
+                cp: 0x1F600,
+                len: 4
+            }
+        );
         // Overlong, surrogate, truncated, stray continuation, invalid lead.
-        assert_eq!(d(b"\xC0\x80"), Decoded { cp: 0x11_00C0, len: 1 });
-        assert_eq!(d(b"\xED\xA0\x80"), Decoded { cp: 0x11_00ED, len: 1 });
-        assert_eq!(d(b"\xE4\xB8"), Decoded { cp: 0x11_00E4, len: 1 });
-        assert_eq!(d(b"\x80"), Decoded { cp: 0x11_0080, len: 1 });
-        assert_eq!(d(b"\xFF"), Decoded { cp: 0x11_00FF, len: 1 });
+        assert_eq!(
+            d(b"\xC0\x80"),
+            Decoded {
+                cp: 0x11_00C0,
+                len: 1
+            }
+        );
+        assert_eq!(
+            d(b"\xED\xA0\x80"),
+            Decoded {
+                cp: 0x11_00ED,
+                len: 1
+            }
+        );
+        assert_eq!(
+            d(b"\xE4\xB8"),
+            Decoded {
+                cp: 0x11_00E4,
+                len: 1
+            }
+        );
+        assert_eq!(
+            d(b"\x80"),
+            Decoded {
+                cp: 0x11_0080,
+                len: 1
+            }
+        );
+        assert_eq!(
+            d(b"\xFF"),
+            Decoded {
+                cp: 0x11_00FF,
+                len: 1
+            }
+        );
     }
 }

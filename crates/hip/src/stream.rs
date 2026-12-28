@@ -220,7 +220,11 @@ impl Stream {
         check(status, "hipStreamCreateWithFlags")?;
         let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            inner: Arc::new(StreamInner { raw, id, capturing: AtomicBool::new(false) }),
+            inner: Arc::new(StreamInner {
+                raw,
+                id,
+                capturing: AtomicBool::new(false),
+            }),
             poison: Poison(Cell::new(None)),
             recorder: RefCell::new(None),
             _not_sync: PhantomData,
@@ -249,7 +253,10 @@ impl Stream {
     pub fn ensure_healthy(&self) -> Result<(), HipError> {
         match self.poison.0.get() {
             None => Ok(()),
-            Some(cause) => Err(HipError { kind: ErrorKind::Poisoned, ..cause }),
+            Some(cause) => Err(HipError {
+                kind: ErrorKind::Poisoned,
+                ..cause
+            }),
         }
     }
 
@@ -278,7 +285,8 @@ impl Stream {
     /// anew what the replay already ran (a cancellation, say, belongs to the
     /// next step). False during a capture, whose body runs for real.
     pub fn is_validating(&self) -> bool {
-        self.with_recorder(|recorder| recorder.validates()).unwrap_or(false)
+        self.with_recorder(|recorder| recorder.validates())
+            .unwrap_or(false)
     }
 
     /// Whether HIP captures the work queued on this stream
@@ -305,18 +313,22 @@ impl Stream {
     pub(crate) fn take_recorder(&self) -> Option<Recorder> {
         match self.recorder.borrow_mut().take()? {
             RecorderSlot::Own(recorder) => Some(recorder),
-            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => Arc::try_unwrap(shared)
-                .ok()
-                .map(|recorder| recorder.into_inner().unwrap_or_else(PoisonError::into_inner)),
+            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => {
+                Arc::try_unwrap(shared).ok().map(|recorder| {
+                    recorder
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                })
+            }
         }
     }
 
     pub(crate) fn with_recorder<R>(&self, f: impl FnOnce(&mut Recorder) -> R) -> Option<R> {
         match self.recorder.borrow_mut().as_mut()? {
             RecorderSlot::Own(recorder) => Some(f(recorder)),
-            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => {
-                Some(f(&mut shared.lock().unwrap_or_else(PoisonError::into_inner)))
-            }
+            RecorderSlot::Shared(shared) | RecorderSlot::Side(shared) => Some(f(&mut shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner))),
         }
     }
 
@@ -404,7 +416,9 @@ impl Stream {
     ) -> Result<(), HipError> {
         self.check_copy(source.len(), destination.len(), source.home_stream())?;
         if source.home_stream().is_none() || destination.home_stream() != self.id() {
-            return Err(HipError::refused("host-view copy with a buffer of another stream"));
+            return Err(HipError::refused(
+                "host-view copy with a buffer of another stream",
+            ));
         }
         let host = source
             .allocation()
@@ -435,7 +449,9 @@ impl Stream {
     ) -> Result<(), HipError> {
         self.check_copy(source.len(), destination.len(), source.home_stream())?;
         if destination.home_stream() != self.id() {
-            return Err(HipError::refused("host-view copy into a buffer of another stream"));
+            return Err(HipError::refused(
+                "host-view copy into a buffer of another stream",
+            ));
         }
         let host = destination
             .allocation()
@@ -542,11 +558,16 @@ impl Stream {
             && !(capturing
                 && self
                     .with_recorder(|recorder| {
-                        recorder.joined().iter().any(|joined| Arc::ptr_eq(joined, side.inner()))
+                        recorder
+                            .joined()
+                            .iter()
+                            .any(|joined| Arc::ptr_eq(joined, side.inner()))
                     })
                     .unwrap_or(false))
         {
-            return Err(HipError::capture_violation("fork onto a stream of another capture"));
+            return Err(HipError::capture_violation(
+                "fork onto a stream of another capture",
+            ));
         }
         {
             let mut slot = self.recorder.borrow_mut();
@@ -611,7 +632,9 @@ impl Stream {
             Some(RecorderSlot::Shared(shared)) => {
                 *slot = Some(match Arc::try_unwrap(shared) {
                     Ok(recorder) => RecorderSlot::Own(
-                        recorder.into_inner().unwrap_or_else(PoisonError::into_inner),
+                        recorder
+                            .into_inner()
+                            .unwrap_or_else(PoisonError::into_inner),
                     ),
                     Err(shared) => RecorderSlot::Shared(shared),
                 });
@@ -723,7 +746,9 @@ impl Stream {
         self.ensure_healthy()?;
         self.deny_while_recording("hipMemsetAsync")?;
         if device.home_stream() != self.id() {
-            return Err(HipError::refused("fill of a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "fill of a buffer that belongs to another stream",
+            ));
         }
         // SAFETY: the view covers `len` elements of a live allocation of this
         // stream; any byte pattern is a valid `DeviceCopy` value.
@@ -745,7 +770,11 @@ impl Stream {
         device: DeviceSlice<'_, T>,
         host: &mut [u8],
     ) -> Result<(), HipError> {
-        self.check_copy(host.len(), device.len() * size_of::<T>(), device.home_stream())?;
+        self.check_copy(
+            host.len(),
+            device.len() * size_of::<T>(),
+            device.home_stream(),
+        )?;
         // SAFETY: both ranges hold `host.len()` bytes, and `host` stays
         // mutably borrowed until the synchronisation below returns.
         let status = unsafe {
@@ -769,7 +798,11 @@ impl Stream {
         host: &[u8],
         mut device: DeviceSliceMut<'_, T>,
     ) -> Result<(), HipError> {
-        self.check_copy(host.len(), device.len() * size_of::<T>(), Some(device.home_stream()))?;
+        self.check_copy(
+            host.len(),
+            device.len() * size_of::<T>(),
+            Some(device.home_stream()),
+        )?;
         if host.is_empty() {
             return Ok(());
         }
@@ -807,7 +840,9 @@ impl Stream {
         if source.home_stream().is_some_and(|home| home != self.id())
             || destination.home_stream() != self.id()
         {
-            return Err(LaunchError::ForeignStream { param: "graph_copy" });
+            return Err(LaunchError::ForeignStream {
+                param: "graph_copy",
+            });
         }
         let bytes = source.len() * size_of::<T>();
         let recorded = crate::launch::record(
@@ -864,10 +899,18 @@ impl Stream {
         if source.home_stream().is_some_and(|home| home != self.id())
             || target.home_stream() != self.id()
         {
-            return Err(LaunchError::ForeignStream { param: "graph_copy_2d" });
+            return Err(LaunchError::ForeignStream {
+                param: "graph_copy_2d",
+            });
         }
         let bytes = size_of::<T>();
-        let span = |pitch: usize| if rows == 0 { 0 } else { ((rows - 1) * pitch + width) * bytes };
+        let span = |pitch: usize| {
+            if rows == 0 {
+                0
+            } else {
+                ((rows - 1) * pitch + width) * bytes
+            }
+        };
         let recorded = crate::launch::record(
             self,
             "hipMemcpy2DAsync D2D",
@@ -932,7 +975,9 @@ impl Stream {
         if source.home_stream().is_some_and(|home| home != self.id())
             || target.home_stream() != self.id()
         {
-            return Err(HipError::refused("2D copy of a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "2D copy of a buffer that belongs to another stream",
+            ));
         }
         if rows == 0 || width == 0 {
             return Ok(());
@@ -971,7 +1016,9 @@ impl Stream {
         check_2d(source.len(), source_pitch, width, rows)?;
         check_2d(host.len(), host_pitch, width, rows)?;
         if source.home_stream().is_some_and(|home| home != self.id()) {
-            return Err(HipError::refused("copy of a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy of a buffer that belongs to another stream",
+            ));
         }
         if rows == 0 || width == 0 {
             return Ok(());
@@ -1012,7 +1059,9 @@ impl Stream {
         check_2d(host.len(), host_pitch, width, rows)?;
         check_2d(target.len(), target_pitch, width, rows)?;
         if target.home_stream() != self.id() {
-            return Err(HipError::refused("copy into a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy into a buffer that belongs to another stream",
+            ));
         }
         if rows == 0 || width == 0 {
             return Ok(());
@@ -1104,7 +1153,11 @@ impl Stream {
         mut device: DeviceSliceMut<'_, T>,
         staging: &mut [PinnedBuffer<u8>; 2],
     ) -> Result<(), HipError> {
-        self.check_copy(host.len(), device.len() * size_of::<T>(), Some(device.home_stream()))?;
+        self.check_copy(
+            host.len(),
+            device.len() * size_of::<T>(),
+            Some(device.home_stream()),
+        )?;
         let piece = staging[0].len().min(staging[1].len());
         if piece == 0 && !host.is_empty() {
             return Err(HipError::refused("empty staging buffer"));
@@ -1193,7 +1246,13 @@ impl Stream {
         self.ensure_healthy()?;
         self.deny_while_recording("hipMemcpy2DAsync")?;
         let (base, event) = host.begin_transfer()?;
-        Ok(PinnedDownload { stream: self, host, base, event: Some(event), enqueued: false })
+        Ok(PinnedDownload {
+            stream: self,
+            host,
+            base,
+            event: Some(event),
+            enqueued: false,
+        })
     }
 
     /// Copies device memory to device memory in stream order, without
@@ -1205,7 +1264,9 @@ impl Stream {
     ) -> Result<(), HipError> {
         self.check_copy(source.len(), destination.len(), source.home_stream())?;
         if destination.home_stream() != self.id() {
-            return Err(HipError::refused("copy into a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy into a buffer that belongs to another stream",
+            ));
         }
         // SAFETY: both views cover `len` elements of live allocations used in
         // this stream's order; the borrows keep them alive until the call
@@ -1253,7 +1314,9 @@ impl Stream {
                 return Err(HipError::refused("device copy length mismatch"));
             }
             if target.home_stream() != self.id() {
-                return Err(HipError::refused("copy into a buffer that belongs to another stream"));
+                return Err(HipError::refused(
+                    "copy into a buffer that belongs to another stream",
+                ));
             }
         }
         let mut enqueued = Ok(());
@@ -1302,7 +1365,9 @@ impl Stream {
         check_2d(source.len(), source_pitch, width, rows)?;
         check_2d(target.len(), target_pitch, width, rows)?;
         if target.home_stream() != self.id() {
-            return Err(HipError::refused("copy into a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy into a buffer that belongs to another stream",
+            ));
         }
         if rows == 0 || width == 0 {
             return Ok(());
@@ -1512,7 +1577,9 @@ impl Stream {
         offset: usize,
     ) -> Result<(), HipError> {
         if !destination.spec().covers(&source.spec()) {
-            return Err(HipError::refused("index copy into a buffer of a narrower spec"));
+            return Err(HipError::refused(
+                "index copy into a buffer of a narrower spec",
+            ));
         }
         let len = source.len();
         if offset > destination.len() || len > destination.len() - offset {
@@ -1552,7 +1619,9 @@ impl Stream {
         let (len, split, [first, second]) = (pair.len(), pair.split(), pair.specs());
         let values = host.host()?;
         if len > values.len() {
-            return Err(HipError::refused("index pair longer than its pinned buffer"));
+            return Err(HipError::refused(
+                "index pair longer than its pinned buffer",
+            ));
         }
         let admitted = values[..split].iter().all(|&value| first.admits(value))
             && values[split..len].iter().all(|&value| second.admits(value));
@@ -1603,7 +1672,9 @@ impl Stream {
             return Err(HipError::refused("host/device copy length mismatch"));
         }
         if home.is_some_and(|home| home != self.id()) {
-            return Err(HipError::refused("copy of a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy of a buffer that belongs to another stream",
+            ));
         }
         Ok(())
     }
@@ -1648,10 +1719,14 @@ impl<T: DeviceCopy> PinnedDownload<'_, T> {
             .host
             .len()
             .checked_sub(offset)
-            .ok_or(HipError::refused("download past the end of its pinned buffer"))?;
+            .ok_or(HipError::refused(
+                "download past the end of its pinned buffer",
+            ))?;
         check_2d(room, host_pitch, width, rows)?;
         if source.home_stream().is_some_and(|home| home != s.id()) {
-            return Err(HipError::refused("copy of a buffer that belongs to another stream"));
+            return Err(HipError::refused(
+                "copy of a buffer that belongs to another stream",
+            ));
         }
         if rows == 0 || width == 0 || self.event.is_none() {
             return Ok(());
@@ -1724,7 +1799,9 @@ fn check_2d(len: usize, pitch: usize, width: usize, rows: usize) -> Result<(), H
     if rows == 0 || width == 0 {
         return Ok(());
     }
-    let end = (rows - 1).checked_mul(pitch).and_then(|start| start.checked_add(width));
+    let end = (rows - 1)
+        .checked_mul(pitch)
+        .and_then(|start| start.checked_add(width));
     if width > pitch || end.is_none_or(|end| end > len) {
         return Err(HipError::refused("2D copy rows lie outside the buffer"));
     }
@@ -1765,7 +1842,9 @@ impl<'f> Fork<'f> {
     /// read and write it while the parent cannot touch it.
     pub fn hand_over(&self, memory: &Arc<Allocation>) -> Result<(), HipError> {
         if memory.home_stream() != Some(self.parent.id()) {
-            return Err(HipError::refused("only buffers of the forking stream can be handed over"));
+            return Err(HipError::refused(
+                "only buffers of the forking stream can be handed over",
+            ));
         }
         if !memory.hand_over(self.side.id()) {
             return Err(HipError::refused("hand-over of a buffer that is lent"));
@@ -1782,7 +1861,9 @@ impl<'f> Fork<'f> {
             None => return Ok(()),
             Some(home) if home == self.parent.id() => {}
             Some(_) => {
-                return Err(HipError::refused("only buffers of the forking stream can be lent"));
+                return Err(HipError::refused(
+                    "only buffers of the forking stream can be lent",
+                ));
             }
         }
         if !memory.lend_reads() {
@@ -1848,7 +1929,10 @@ impl<'f> Fork<'f> {
             }
             return joined;
         }
-        let joined = self.side.record(self.done).and_then(|()| self.parent.wait_event(self.done));
+        let joined = self
+            .side
+            .record(self.done)
+            .and_then(|()| self.parent.wait_event(self.done));
         let lent = std::mem::take(&mut *self.lent.borrow_mut());
         // Nothing to join: wait for the whole side stream instead. If that
         // fails too, the side may still use the memory: it stays claimed and
@@ -1896,7 +1980,10 @@ impl Event {
 
     pub fn synchronize(&self) -> Result<(), HipError> {
         // SAFETY: live handle.
-        check(unsafe { sys::hipEventSynchronize(self.raw) }, "hipEventSynchronize")
+        check(
+            unsafe { sys::hipEventSynchronize(self.raw) },
+            "hipEventSynchronize",
+        )
     }
 
     /// Whether all work before the recording has completed, without blocking.
@@ -1946,7 +2033,10 @@ unsafe impl Sync for StreamFence {}
 
 impl StreamFence {
     pub fn new() -> Result<Self, HipError> {
-        Ok(Self { event: Event::new()?, stream: None })
+        Ok(Self {
+            event: Event::new()?,
+            stream: None,
+        })
     }
 
     /// Fences the work queued on `stream` so far.
@@ -1981,7 +2071,9 @@ impl StreamFence {
 
 impl std::fmt::Debug for StreamFence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StreamFence").field("stream", &self.stream).finish_non_exhaustive()
+        f.debug_struct("StreamFence")
+            .field("stream", &self.stream)
+            .finish_non_exhaustive()
     }
 }
 
@@ -2020,7 +2112,10 @@ mod tests {
         let stream = Stream::new().unwrap();
         // In use beside the reserve: the threshold bounds free memory only.
         let live = stream.alloc::<u8>(3 << 30).unwrap();
-        assert_eq!(pool_attribute(sys::HIP_MEM_POOL_ATTR_RELEASE_THRESHOLD), POOL_RETAINED_BYTES);
+        assert_eq!(
+            pool_attribute(sys::HIP_MEM_POOL_ATTR_RELEASE_THRESHOLD),
+            POOL_RETAINED_BYTES
+        );
         let bytes = 256 << 20;
         drop(stream.alloc::<u8>(bytes).unwrap());
         stream.synchronize().unwrap();
@@ -2044,18 +2139,33 @@ mod tests {
         let (stream, device, mut pinned) = setup();
         fault::inject("hipEventCreateWithFlags", 2);
         fault::inject("hipStreamSynchronize", 700);
-        assert!(stream.download_async(device.as_slice(), &mut pinned).is_err());
+        assert!(
+            stream
+                .download_async(device.as_slice(), &mut pinned)
+                .is_err()
+        );
         assert!(pinned.is_ready().unwrap());
         assert_eq!(pinned.host().unwrap(), &[0; LEN][..], "nothing was copied");
-        assert!(fault::take("hipStreamSynchronize").is_some(), "no synchronisation was needed");
+        assert!(
+            fault::take("hipStreamSynchronize").is_some(),
+            "no synchronisation was needed"
+        );
     }
 
     #[test]
     fn a_failed_record_is_covered_by_a_stream_synchronisation() {
         let (stream, device, mut pinned) = setup();
         fault::inject("hipEventRecord", 2);
-        assert!(stream.download_async(device.as_slice(), &mut pinned).is_err());
-        assert_eq!(pinned.host().unwrap(), &[7; LEN][..], "the enqueued copy completed");
+        assert!(
+            stream
+                .download_async(device.as_slice(), &mut pinned)
+                .is_err()
+        );
+        assert_eq!(
+            pinned.host().unwrap(),
+            &[7; LEN][..],
+            "the enqueued copy completed"
+        );
     }
 
     #[test]
@@ -2064,11 +2174,21 @@ mod tests {
         let (stream, device, mut pinned) = setup();
         fault::inject("hipEventRecord", 2);
         fault::inject("hipStreamSynchronize", 700);
-        assert!(stream.download_async(device.as_slice(), &mut pinned).is_err());
+        assert!(
+            stream
+                .download_async(device.as_slice(), &mut pinned)
+                .is_err()
+        );
         assert!(pinned.is_ready().is_err());
         assert!(pinned.host_mut().is_err());
-        assert!(pinned.host().is_err(), "still locked without further faults");
-        assert!(stream.poisoned().is_some(), "the device fault poisons the stream");
+        assert!(
+            pinned.host().is_err(),
+            "still locked without further faults"
+        );
+        assert!(
+            stream.poisoned().is_some(),
+            "the device fault poisons the stream"
+        );
         drop(pinned); // leaked, not freed
     }
 
@@ -2076,7 +2196,9 @@ mod tests {
     fn a_failed_wait_locks_the_buffer_for_good() {
         let _faults = fault::sticky();
         let (stream, device, mut pinned) = setup();
-        stream.download_async(device.as_slice(), &mut pinned).unwrap();
+        stream
+            .download_async(device.as_slice(), &mut pinned)
+            .unwrap();
         fault::inject("hipEventSynchronize", 700);
         assert!(pinned.host().is_err());
         assert!(pinned.host().is_err(), "a later wait does not unlock it");
@@ -2086,7 +2208,14 @@ mod tests {
     fn a_rejected_upload_leaves_the_buffer_usable() {
         let (stream, mut device, mut pinned) = setup();
         fault::inject("hipMemcpyAsync H2D", 1);
-        assert!(stream.upload_async(&mut pinned, device.as_mut_slice()).is_err());
-        assert!(pinned.host_mut().is_ok(), "an invalid copy was never enqueued");
+        assert!(
+            stream
+                .upload_async(&mut pinned, device.as_mut_slice())
+                .is_err()
+        );
+        assert!(
+            pinned.host_mut().is_ok(),
+            "an invalid copy was never enqueued"
+        );
     }
 }

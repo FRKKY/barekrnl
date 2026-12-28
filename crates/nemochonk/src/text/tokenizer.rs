@@ -234,7 +234,8 @@ impl Tokenizer {
             return Err(format!("vocabulary lacks single-byte token {b}"));
         }
         // Stable: equal lengths keep id order.
-        t.specials.sort_by_key(|(spelling, _)| Reverse(spelling.len()));
+        t.specials
+            .sort_by_key(|(spelling, _)| Reverse(spelling.len()));
 
         let (slots, pair_shift) = table_size(d.merges.len());
         t.pair_keys = vec![NO_PAIR; slots];
@@ -243,7 +244,10 @@ impl Tokenizer {
         let (mut l, mut r, mut lr) = (Vec::new(), Vec::new(), Vec::new());
         for (i, m) in d.merges.iter().enumerate() {
             // A token may not start with a space; 'Ġ' stands for it.
-            let space = m.get(1..).and_then(|rest| rest.iter().position(|&b| b == b' ')).map(|p| p + 1);
+            let space = m
+                .get(1..)
+                .and_then(|rest| rest.iter().position(|&b| b == b' '))
+                .map(|p| p + 1);
             let Some(sp) = space else {
                 return Err(format!("malformed merge {i}"));
             };
@@ -257,7 +261,13 @@ impl Tokenizer {
                 continue;
             };
             // The first (lowest rank) wins.
-            t.insert_pair(pair_key(a, b), Merge { rank: i as u32, result: c });
+            t.insert_pair(
+                pair_key(a, b),
+                Merge {
+                    rank: i as u32,
+                    result: c,
+                },
+            );
         }
         t.eos = d.eos_id.or(d.eot_id);
         t.pad = d.pad_id;
@@ -353,11 +363,13 @@ impl Tokenizer {
         }
         let n = piece.len();
         s.sym.clear();
-        s.sym.extend(piece.iter().map(|&b| self.byte_token[usize::from(b)]));
+        s.sym
+            .extend(piece.iter().map(|&b| self.byte_token[usize::from(b)]));
         s.prev.clear();
         s.prev.extend((0..n).map(|i| i as i32 - 1));
         s.next.clear();
-        s.next.extend((0..n).map(|i| if i + 1 < n { i as i32 + 1 } else { -1 }));
+        s.next
+            .extend((0..n).map(|i| if i + 1 < n { i as i32 + 1 } else { -1 }));
         s.dead.clear();
         s.dead.resize(n, false);
         s.heap.clear();
@@ -438,8 +450,10 @@ impl Tokenizer {
             }
             // Longest first: leftmost-longest.
             let rest = &text[i..];
-            let Some((spelling, id)) =
-                self.specials.iter().find(|(spelling, _)| rest.starts_with(spelling))
+            let Some((spelling, id)) = self
+                .specials
+                .iter()
+                .find(|(spelling, _)| rest.starts_with(spelling))
             else {
                 i += 1;
                 continue;
@@ -498,7 +512,10 @@ impl Tokenizer {
 
     /// The control token spelled `text` (`FindSpecial`).
     pub fn find_special(&self, text: &[u8]) -> Option<TokenId> {
-        self.specials.iter().find(|(spelling, _)| spelling == text).map(|&(_, id)| id)
+        self.specials
+            .iter()
+            .find(|(spelling, _)| spelling == text)
+            .map(|&(_, id)| id)
     }
 
     /// The normal token of `bytes`, else the control token spelled so
@@ -561,7 +578,10 @@ pub struct StreamDecoder<'t> {
 
 impl<'t> StreamDecoder<'t> {
     pub fn new(tok: &'t Tokenizer) -> Self {
-        Self { tok, pending: Vec::new() }
+        Self {
+            tok,
+            pending: Vec::new(),
+        }
     }
 
     /// Appends one token; returns the newly complete text, possibly empty
@@ -593,7 +613,10 @@ mod tests {
         bytes
             .iter()
             .map(|&b| {
-                let cp = FROM_CP.iter().position(|&x| x == i16::from(b)).expect("mapped");
+                let cp = FROM_CP
+                    .iter()
+                    .position(|&x| x == i16::from(b))
+                    .expect("mapped");
                 char::from_u32(cp as u32).expect("char")
             })
             .collect()

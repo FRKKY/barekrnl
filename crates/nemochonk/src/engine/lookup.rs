@@ -54,7 +54,14 @@ mod tests {
         assert!(lookup(&phrase, 3, 7).is_empty());
         let twice = with(&[&phrase, &[1, 2, 3, 4], &phrase, &[5, 6, 7, 8], &phrase]);
         assert_eq!(lookup(&twice, 3, 7), [5, 6, 7]);
-        let longer = with(&[&[9], &phrase, &[1, 2, 3, 4], &phrase, &[5, 6, 7, 8, 9], &phrase]);
+        let longer = with(&[
+            &[9],
+            &phrase,
+            &[1, 2, 3, 4],
+            &phrase,
+            &[5, 6, 7, 8, 9],
+            &phrase,
+        ]);
         assert_eq!(lookup(&longer, 3, 7), [1, 2, 3]);
         // A long match drafts more, up to the context's end.
         let long: Vec<i32> = (20..36).collect();
