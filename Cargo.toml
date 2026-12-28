@@ -7,6 +7,7 @@ members = [
   "crates/bin",
   "crates/formats",
   "crates/gguf",
+  "crates/glimmer",
   "crates/glimmer/kernels",
   "crates/hip",
   "crates/json",
@@ -31,6 +32,7 @@ barekrnl-amd = { path = "crates/amd" }
 barekrnl-decode = { path = "crates/decode" }
 barekrnl-formats = { path = "crates/formats" }
 barekrnl-gguf = { path = "crates/gguf" }
+barekrnl-glimmer-kernels = { path = "crates/glimmer/kernels" }
 barekrnl-hip = { path = "crates/hip" }
 barekrnl-json = { path = "crates/json" }
 barekrnl-kernel-build = { path = "crates/kernel-build" }

@@ -175,6 +175,17 @@ name = "barekrnl-gguf"
 version = "0.1.0"
 
 [[package]]
+name = "barekrnl-glimmer"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-glimmer-kernels",
+ "barekrnl-hip",
+ "barekrnl-kernel-build",
+ "memmap2",
+ "serde_json",
+]
+
+[[package]]
 name = "barekrnl-glimmer-kernels"
 version = "0.1.0"
 dependencies = [
