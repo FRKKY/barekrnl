@@ -16,6 +16,7 @@ use crate::state_layout::MtpState;
 
 use super::block::{InputRows, KeyLane, Model, store_keys};
 use super::ops::{Kind, STORE};
+use super::planner::{BatchPlanner, acceptance};
 use super::scratch::{EMBD, LD, LD_HID, MAX_BATCH, MAX_VERIFY_ROWS, Rows, VOCAB, indices};
 use super::step::{self, StepWork, Steps};
 use super::{Engine, Session};
@@ -31,6 +32,9 @@ pub const LOOKUP_DEPTH: usize = MAX_VERIFY_ROWS - 1;
 pub const SHORTLIST: usize = 2048;
 /// Most candidates [`Engine::draft_top`] returns.
 pub const MAX_DRAFT_TOP: usize = sizes::TOP_ROW;
+/// Candidates a greedy draft's probabilities are taken over
+/// (`kCoupledDraftTop`).
+const PICK_TOP: usize = 8;
 
 /// The MTP head's weights and the two small copies of the output head that
 /// come with it.
@@ -335,8 +339,8 @@ impl Drafts {
             input: stream.alloc_persistent(MAX_BATCH * EMBD)?,
             shortlist: indices(stream, MAX_BATCH * SHORTLIST, VOCAB)?,
             logits: stream.alloc_persistent(MAX_BATCH * SHORTLIST)?,
-            ids: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH))?,
-            values: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH))?,
+            ids: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH * PICK_TOP))?,
+            values: stream.alloc_persistent(MAX_DRAFT_TOP.max(MAX_BATCH * PICK_TOP))?,
             screen: stream.alloc_persistent(screen)?,
             rows: PinnedBuffer::zeroed(MAX_VERIFY_ROWS * VOCAB)?,
         })
@@ -349,11 +353,21 @@ impl Drafts {
     }
 }
 
-/// A greedy draft and its probability under the shortlist's logits.
+/// A greedy draft and the probabilities of it and of the second-best token
+/// among the best [`PICK_TOP`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DraftPick {
     pub token: i32,
     pub prob: f32,
+    pub second: f32,
+}
+
+/// The pick of a draft row's best tokens and logits, best first
+/// (`GreedyDraftPick`).
+fn pick(ids: &[i32], logits: &[f32]) -> DraftPick {
+    let weight = |logit: f32| (logit - logits[0]).exp();
+    let sum: f32 = logits.iter().map(|&logit| weight(logit)).sum();
+    DraftPick { token: ids[0], prob: 1.0 / sum, second: weight(logits[1]) / sum }
 }
 
 impl Engine {
@@ -380,21 +394,69 @@ impl Engine {
         let (stream, Some(drafts)) = (&self.model.stream, &mut self.drafts) else {
             return invalid("no MTP head loaded");
         };
-        let n = sessions.len();
-        launched(k::shortlist_pick_lanes(
-            stream,
-            drafts.logits.as_slice(),
-            drafts.shortlist.view(),
-            SHORTLIST as u32,
-            n as u32,
-            drafts.ids.as_mut_slice(),
-            drafts.values.as_mut_slice(),
-            VOCAB,
-        ))?;
-        let (mut ids, mut probs) = (vec![0; n], vec![0.0; n]);
+        for lane in 0..sessions.len() {
+            let (list, to) = (lane * SHORTLIST, lane * PICK_TOP);
+            launched(k::top_row(
+                stream,
+                drafts.logits.slice(list..list + SHORTLIST),
+                SHORTLIST as u32,
+                PICK_TOP as u32,
+                drafts.ids.slice_mut(to..to + PICK_TOP),
+                drafts.values.slice_mut(to..to + PICK_TOP),
+            ))?;
+            launched(k::map_ids(
+                stream,
+                drafts.shortlist.slice(list..list + SHORTLIST),
+                SHORTLIST as u32,
+                drafts.ids.slice_mut(to..to + PICK_TOP),
+                PICK_TOP as u32,
+                VOCAB,
+            ))?;
+        }
+        let n = sessions.len() * PICK_TOP;
+        let (mut ids, mut logits) = (vec![0; n], vec![0.0; n]);
         stream.download(drafts.ids.slice(0..n), &mut ids)?;
-        stream.download(drafts.values.slice(0..n), &mut probs)?;
-        Ok(ids.into_iter().zip(probs).map(|(token, prob)| DraftPick { token, prob }).collect())
+        stream.download(drafts.values.slice(0..n), &mut logits)?;
+        Ok(ids.chunks(PICK_TOP).zip(logits.chunks(PICK_TOP)).map(|(i, l)| pick(i, l)).collect())
+    }
+
+    /// Greedy drafts of each session, which stands before `tokens[i]` and
+    /// may verify `most[i]` of them: those worth their rows in one pass
+    /// ([`BatchPlanner`]).
+    pub fn draft_planned(
+        &mut self,
+        sessions: &mut [&mut Session],
+        tokens: &[i32],
+        most: &[usize],
+    ) -> Result<Vec<Vec<i32>>> {
+        let n = sessions.len();
+        if n == 0 || n > MAX_BATCH || tokens.len() != n || most.len() != n {
+            return invalid("draft batch size");
+        }
+        let (mut planner, mut drafts) = (BatchPlanner::new(most), vec![Vec::new(); n]);
+        for step in 0.. {
+            let next = planner.next();
+            if next.is_empty() {
+                break;
+            }
+            let last: Vec<i32> =
+                next.iter().map(|&l| drafts[l].last().copied().unwrap_or(tokens[l])).collect();
+            let mut live: Vec<&mut Session> = sessions
+                .iter_mut()
+                .enumerate()
+                .filter(|(l, _)| next.contains(l))
+                .map(|(_, s)| &mut **s)
+                .collect();
+            let picks = self.draft_greedy_batch(&mut live, &last, step)?;
+            for (&l, pick) in next.iter().zip(picks) {
+                drafts[l].push(pick.token);
+                planner.add(l, acceptance(pick.prob, pick.second, step > 0));
+            }
+        }
+        for (drafts, keep) in drafts.iter_mut().zip(planner.choose()) {
+            drafts.truncate(keep);
+        }
+        Ok(drafts)
     }
 
     /// Draft step `step`'s `count` best tokens and their logits, best first
@@ -587,7 +649,14 @@ impl MtpHead {
 
 #[cfg(test)]
 mod tests {
-    use super::{sizes, strongest};
+    use super::{pick, sizes, strongest};
+
+    #[test]
+    fn picks_the_best_token_with_its_share() {
+        let p = pick(&[7, 3], &[1.0, 1.0 - 3.0_f32.ln()]);
+        assert_eq!(p.token, 7);
+        assert!((p.prob - 0.75).abs() < 1e-6 && (p.second - 0.25).abs() < 1e-6);
+    }
 
     #[test]
     fn keeps_the_strongest_columns_in_order() {

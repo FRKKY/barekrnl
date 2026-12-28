@@ -130,15 +130,6 @@ bool GatherGemvQ8Lanes(const void* qs, const void* d, std::uint32_t k,
   return true;
 }
 
-bool ShortlistPickLanes(const float* logits, const std::int32_t* ids,
-                        std::uint32_t m, std::uint32_t lanes,
-                        std::int32_t* token, float* prob, hipStream_t stream) {
-  if (m == 0 || lanes == 0 || lanes > 16 || !Fit({std::size_t{m} * lanes}))
-    return false;
-  hipk::ShortlistPickLanes(stream, logits, ids, I(m), I(lanes), token, prob);
-  return true;
-}
-
 bool MapIds(const std::int32_t* table, std::uint32_t m, std::int32_t* idx,
             std::uint32_t k, hipStream_t stream) {
   if (m == 0 || k == 0 || !Fit({std::size_t{k} + 63}))

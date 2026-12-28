@@ -6,9 +6,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use barekrnl_nemochonk::engine::{
-    DRAFT_DEPTH, DRAFT_GATE, Engine, MAX_BATCH, MAX_BATCH_ROWS, Session, Tree,
-};
+use barekrnl_nemochonk::engine::{Engine, MAX_BATCH, Session, Tree};
 use barekrnl_nemochonk::gguf_files::GgufFiles;
 use barekrnl_nemochonk::text::chat_template::{Message, RenderOptions, render_chat, tokenize};
 use barekrnl_nemochonk::text::tokenizer::Tokenizer;
@@ -50,18 +48,6 @@ struct Run {
     accepted: usize,
 }
 
-/// Drafts of `row[0]`, the token the session runs next, appended to `row`.
-fn draft(engine: &mut Engine, s: &mut Session, row: &mut Vec<i32>, most: usize) -> Result<()> {
-    for step in 0..most.min(DRAFT_DEPTH) {
-        let pick = engine.draft_greedy(s, row[step], step)?;
-        row.push(pick.token);
-        if pick.prob < DRAFT_GATE {
-            break;
-        }
-    }
-    Ok(())
-}
-
 /// Greedy generation of `count` tokens a prompt, all sessions in one batch.
 fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: bool) -> Result<Run> {
     let start = Instant::now();
@@ -88,14 +74,7 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
         if live.is_empty() {
             break;
         }
-        let width = MAX_BATCH_ROWS / live.len();
         let mut rows: Vec<Vec<i32>> = live.iter().map(|&i| vec![next[i]]).collect();
-        if drafts {
-            for (row, &i) in rows.iter_mut().zip(&live) {
-                let left = count - run.tokens[i].len();
-                draft(engine, &mut sessions[i], row, (width - 1).min(left - 1))?;
-            }
-        }
         let mut lanes: Vec<&mut Session> = sessions
             .iter_mut()
             .enumerate()
@@ -111,6 +90,11 @@ fn generate(engine: &mut Engine, prompts: &[Vec<i32>], count: usize, drafts: boo
                 run.tokens[i].push(next[i]);
             }
             continue;
+        }
+        let last: Vec<i32> = live.iter().map(|&i| next[i]).collect();
+        let most: Vec<usize> = live.iter().map(|&i| count - run.tokens[i].len() - 1).collect();
+        for (row, drafts) in rows.iter_mut().zip(engine.draft_planned(&mut lanes, &last, &most)?) {
+            row.extend(drafts);
         }
         let slices: Vec<&[i32]> = rows.iter().map(Vec::as_slice).collect();
         engine.verify(&mut lanes, &slices, Some(0.0), Tree::Chain)?;

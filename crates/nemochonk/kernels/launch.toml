@@ -1429,23 +1429,6 @@ requires = ["n >= 1", "k >= 32", "k % 32 == 0", "ldq >= k", "ldx >= k", "m >= 1"
 probes = [{ k = 3072, ldq = 3328, rows = 8, m = 2048, ldx = 3072, lanes = 3, n = 9 }]
 
 [[launcher]]
-name = "shortlist_pick_lanes"
-cpp = "flat::ShortlistPickLanes"
-returns = "supported"
-doc = "shortlist_pick of each of `lanes` rows of m logits and ids."
-params = [
-  { name = "logits", kind = "in", elem = "f32", len = "lanes * m" },
-  { name = "ids", kind = "indices", signed = true, len = "lanes * m", below = "n" },
-  { name = "m", kind = "scalar", type = "u32" },
-  { name = "lanes", kind = "scalar", type = "u32" },
-  { name = "token", kind = "out", elem = "i32", len = "lanes" },
-  { name = "prob", kind = "out", elem = "f32", len = "lanes" },
-  { name = "n", kind = "scalar", type = "usize", contract_only = true },
-]
-requires = ["m >= 1", "n >= 1", "lanes >= 1", "lanes <= 16"]
-probes = [{ ids = 5, m = 2048, lanes = 3, n = 9 }]
-
-[[launcher]]
 name = "argmax_rows"
 cpp = "flat::ArgmaxRows"
 returns = "supported"

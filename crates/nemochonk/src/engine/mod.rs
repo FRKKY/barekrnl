@@ -8,6 +8,7 @@ mod block;
 mod mtp;
 mod ops;
 mod parts;
+mod planner;
 mod prefill;
 mod scratch;
 mod step;
