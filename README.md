@@ -9,7 +9,7 @@ Pure-Rust + AMDGPU HIP (`gfx1151` / Strix Halo) LLM inference engine with native
 
 ```bash
 # Build kernels (requires ROCm / hipcc targeting gfx1151)
-HIPCC=/opt/rocm/bin/hipcc ./scripts/sync-bosgame.sh build-kernels
+ROCM_ROOT=/opt/rocm ./scripts/build-kernels.sh
 
 # Build engine & run unit suite
 cargo build --release --bin barekrnl
