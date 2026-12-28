@@ -4,6 +4,8 @@
 //! reference's 200 likeliest tokens and one bucket for the rest, its
 //! `top200_tail_kl`.
 
+pub mod client;
+
 use std::path::Path;
 
 use serde_json::Value;

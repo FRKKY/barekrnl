@@ -55,6 +55,7 @@ images and a forced tool choice are refused for now.
 | `nemochonk bench` | Prompt reading and writing speed of the engine itself |
 | `accuracy` | Distance to the original model on [strix-benchmarks](https://github.com/JohannesBertens/strix-benchmarks)' reference rows |
 | `barekrnl-score` | Speed of a running server, one prompt at a time and all together |
+| `barekrnl-replay` | Request times of a running server under the shape of recorded traffic, with filler text |
 
 ## Credits and license
 

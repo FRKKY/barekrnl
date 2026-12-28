@@ -44,4 +44,5 @@ jobs:
             target/release/glimmer-accuracy
             target/release/barekrnl-serve
             target/release/barekrnl-score
+            target/release/barekrnl-replay
           if-no-files-found: error
