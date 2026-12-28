@@ -12,6 +12,9 @@ use crate::schedule::Result;
 /// Marks a token that is not text (`TokTrie::SPECIAL_TOKEN_MARKER`).
 const SPECIAL: u8 = 0xFF;
 
+/// Any text.
+const TEXT: &str = "TEXT: /(.|\\n)+/\n";
+
 /// The control tokens of a reply.
 #[derive(Clone, Copy)]
 struct Marks {
@@ -55,8 +58,11 @@ impl Constraints {
 fn grammar(request: &Value, marks: Marks) -> Result<Option<String>> {
     let answer = answer_schema(&request["response_format"])?;
     let tools = request["tools"].as_array().map_or(&[][..], Vec::as_slice);
+    let none = request["tool_choice"] == "none" && !tools.is_empty();
+    let tools = if none { &[][..] } else { tools };
     let (forced, only) = match &request["tool_choice"] {
         Value::Null => (false, None),
+        Value::String(choice) if choice == "none" => (false, None),
         Value::String(choice) if choice == "auto" => (false, None),
         Value::String(choice) if choice == "required" => (true, None),
         Value::Object(choice) => {
@@ -66,7 +72,10 @@ fn grammar(request: &Value, marks: Marks) -> Result<Option<String>> {
         other => return Err(format!("tool_choice {other} is not supported")),
     };
     if !forced && answer.is_none() {
-        return Ok(None);
+        // Text holds no control token, so no call can begin.
+        let (open, close) = (marks.think, marks.think_end);
+        let text = format!("start: think? TEXT?\nthink: <[{open}]> TEXT? <[{close}]>\n{TEXT}");
+        return Ok(none.then_some(text));
     }
     let mut calls = Vec::new();
     for tool in tools {
@@ -101,7 +110,7 @@ fn grammar(request: &Value, marks: Marks) -> Result<Option<String>> {
         rules += &format!("call: {}\n", calls.join("\n  | "));
     }
     Ok(Some(format!(
-        "start: think? reply\nthink: <[{}]> TEXT? <[{}]>\nTEXT: /(.|\\n)+/\nreply: {}\n{rules}",
+        "start: think? reply\nthink: <[{}]> TEXT? <[{}]>\n{TEXT}reply: {}\n{rules}",
         marks.think,
         marks.think_end,
         replies.join(" | "),
@@ -213,6 +222,15 @@ mod tests {
     }
 
     #[test]
+    fn tool_choice_none_allows_no_call() {
+        let mut none = json!({ "tools": tools(), "tool_choice": "none" });
+        assert!(allows(&none, "<T>x\n</T>any text") && allows(&none, "plain"));
+        assert!(!allows(&none, "<C>done<A>{}") && !allows(&none, "so <C>done<A>{}"));
+        none["response_format"] = json!({ "type": "json_object" });
+        assert!(allows(&none, "{}") && !allows(&none, "<C>done<A>{}"));
+    }
+
+    #[test]
     fn a_json_answer_may_be_a_tool_call_instead() {
         let format = json!({ "type": "json_object" });
         let both = json!({ "tools": tools(), "response_format": format });
@@ -226,13 +244,14 @@ mod tests {
         for free in [
             json!({}),
             json!({ "tools": tools(), "tool_choice": "auto" }),
+            json!({ "tool_choice": "none" }),
             json!({ "response_format": { "type": "text" } }),
         ] {
             assert!(all.of(&free).unwrap().is_none(), "{free}");
         }
         for bad in [
             json!({ "tool_choice": "required" }),
-            json!({ "tools": tools(), "tool_choice": "none" }),
+            json!({ "tools": tools(), "tool_choice": "maybe" }),
             json!({ "tools": tools(), "tool_choice": { "function": { "name": "write" } } }),
             json!({ "response_format": { "type": "xml" } }),
             json!({ "response_format": { "type": "json_schema" } }),

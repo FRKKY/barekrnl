@@ -26,6 +26,7 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::constraint::Constraints;
 use crate::schedule::{Event, Finish, Request, Result};
+use crate::stop::Stops;
 
 const BODY_BYTES: usize = 32 << 20;
 
@@ -63,6 +64,7 @@ struct Ask {
     options: RenderOptions,
     sampling: SamplingParams,
     max_tokens: Option<usize>,
+    stops: Vec<String>,
     stream: bool,
     usage: bool,
 }
@@ -115,6 +117,17 @@ fn message(v: &Value) -> Result<Message> {
     })
 }
 
+/// The strings that end an answer: one, a list or none.
+fn stops(v: &Value) -> Result<Vec<String>> {
+    let list = match v {
+        Value::Null => &[][..],
+        Value::Array(list) => list,
+        one => std::slice::from_ref(one),
+    };
+    let stop = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    list.iter().map(stop).collect::<Option<_>>().ok_or_else(|| "stop must be text".into())
+}
+
 /// Whether a client's field asks for nothing.
 fn unset(v: &Value) -> bool {
     match v {
@@ -135,7 +148,7 @@ fn number(v: &Value, key: &str, or: f64, allowed: std::ops::RangeInclusive<f64>)
 }
 
 fn ask(v: &Value) -> Result<Ask> {
-    for key in ["stop", "logprobs", "logit_bias", "frequency_penalty", "presence_penalty"] {
+    for key in ["logprobs", "logit_bias", "frequency_penalty", "presence_penalty"] {
         if !unset(&v[key]) {
             return Err(format!("{key} is not supported"));
         }
@@ -195,6 +208,7 @@ fn ask(v: &Value) -> Result<Ask> {
         },
         sampling,
         max_tokens,
+        stops: stops(&v["stop"])?,
         stream: v["stream"].as_bool().unwrap_or(false),
         usage: v["stream_options"]["include_usage"].as_bool().unwrap_or(false),
     })
@@ -204,6 +218,7 @@ fn ask(v: &Value) -> Result<Ask> {
 struct Answer {
     app: Arc<App>,
     reply: Reply,
+    stops: Stops,
     id: String,
     created: u64,
     prompt: usize,
@@ -213,17 +228,25 @@ struct Answer {
 }
 
 impl Answer {
-    fn new(app: Arc<App>, prompt: usize) -> Self {
+    fn new(app: Arc<App>, prompt: usize, stops: Vec<String>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let id = format!("chatcmpl-{created:x}{:06x}", NEXT.fetch_add(1, Ordering::Relaxed));
         let reply = Reply::new(&app.tokenizer);
-        Self { app, reply, id, created, prompt, cached: 0, wrote: 0, calls: 0 }
+        let stops = Stops::new(stops);
+        Self { app, reply, stops, id, created, prompt, cached: 0, wrote: 0, calls: 0 }
     }
 
     fn token(&mut self, token: u32) -> Vec<Part> {
         self.wrote += 1;
-        self.reply.push(&self.app.tokenizer, token)
+        self.stops.filter(self.reply.push(&self.app.tokenizer, token))
+    }
+
+    /// The last parts of a reply that ended by itself.
+    fn rest(&mut self) -> Vec<Part> {
+        let mut parts = self.stops.filter(self.reply.finish());
+        parts.extend(self.stops.release());
+        parts
     }
 
     fn delta(&mut self, part: Part) -> Value {
@@ -284,22 +307,31 @@ impl Answer {
             }
             Event::Token(token) => {
                 let parts = self.token(token);
-                self.chunks(parts)
+                let mut out = self.chunks(parts);
+                if self.stops.found {
+                    out.extend(self.ending(Finish::Stop, usage));
+                }
+                out
             }
             Event::Done(finish) => {
-                let parts = self.reply.finish();
+                let parts = self.rest();
                 let mut out = self.chunks(parts);
-                out.push(self.chunk(json!({}), Some(self.reason(finish))));
-                if usage {
-                    let mut last = self.body("chat.completion.chunk", json!([]));
-                    last["usage"] = self.usage();
-                    out.push(last.to_string());
-                }
-                out.push("[DONE]".to_owned());
+                out.extend(self.ending(finish, usage));
                 out
             }
             Event::Failed(why) => vec![json!({ "error": { "message": why } }).to_string()],
         }
+    }
+
+    fn ending(&self, finish: Finish, usage: bool) -> Vec<String> {
+        let mut out = vec![self.chunk(json!({}), Some(self.reason(finish)))];
+        if usage {
+            let mut last = self.body("chat.completion.chunk", json!([]));
+            last["usage"] = self.usage();
+            out.push(last.to_string());
+        }
+        out.push("[DONE]".to_owned());
+        out
     }
 
     fn chunks(&mut self, parts: Vec<Part>) -> Vec<String> {
@@ -319,8 +351,10 @@ impl Answer {
                     self.cached = cached;
                     continue;
                 }
-                Event::Token(token) => (self.token(token), None),
-                Event::Done(finish) => (self.reply.finish(), Some(finish)),
+                Event::Token(token) => {
+                    (self.token(token), self.stops.found.then_some(Finish::Stop))
+                }
+                Event::Done(finish) => (self.rest(), Some(finish)),
                 Event::Failed(why) => return error(StatusCode::INTERNAL_SERVER_ERROR, &why),
             };
             for part in parts {
@@ -371,7 +405,7 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
         let why = format!("the prompt has {} tokens, the context {}", prompt.len(), app.context);
         return error(StatusCode::BAD_REQUEST, &why);
     }
-    let mut answer = Answer::new(Arc::clone(&app), prompt.len());
+    let mut answer = Answer::new(Arc::clone(&app), prompt.len(), ask.stops);
     let (events, mut reply) = unbounded_channel();
     let max_tokens = ask.max_tokens.unwrap_or(app.context);
     if app
@@ -393,6 +427,9 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
         } {
             for data in answer.stream(event, ask.usage) {
                 let _ = out.send(Ok::<_, Infallible>(sse::Event::default().data(data)));
+            }
+            if answer.stops.found {
+                break;
             }
         }
     });

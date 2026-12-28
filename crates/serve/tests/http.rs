@@ -132,8 +132,21 @@ async fn chat_over_http() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 1);
 
+    // A stop string ends the answer before it, and with it the reply.
+    let (_, body) = post(&base, &with(json!({ "stop": "하세" })));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let choice = &v["choices"][0];
+    assert_eq!(
+        (&choice["message"]["content"], &choice["finish_reason"]),
+        (&json!("안녕"), &json!("stop"))
+    );
+    assert!(choice["message"]["tool_calls"].is_null());
+    let (_, body) = post(&base, &with(json!({ "stop": ["하세"], "stream": true })));
+    assert!(body.trim_end().ends_with("data: [DONE]") && !body.contains("tool_calls"), "{body}");
+
     for refused in [
-        json!({ "stop": ["x"] }),
+        json!({ "stop": [""] }),
+        json!({ "logprobs": true }),
         json!({ "response_format": { "type": "xml" } }),
         json!({ "tool_choice": "required" }),
         json!({ "temperature": 9 }),
