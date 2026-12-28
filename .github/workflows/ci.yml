@@ -33,13 +33,14 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets
       - run: python3 scripts/check-licenses.py
       # What the gfx1151 host runs, so that it never compiles.
-      - run: cargo build --locked --release -p barekrnl-nemochonk -p barekrnl-serve -p barekrnl-score
+      - run: cargo build --locked --release -p barekrnl-nemochonk -p barekrnl-glimmer -p barekrnl-serve -p barekrnl-score
       - uses: actions/upload-artifact@v4
         with:
           name: barekrnl-linux-x86_64
           path: |
             target/release/nemochonk
             target/release/accuracy
+            target/release/glimmer-accuracy
             target/release/barekrnl-serve
             target/release/barekrnl-score
           if-no-files-found: error

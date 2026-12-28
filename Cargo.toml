@@ -39,6 +39,7 @@ barekrnl-kernel-build = { path = "crates/kernel-build" }
 barekrnl-mem = { path = "crates/mem" }
 barekrnl-nemochonk = { path = "crates/nemochonk" }
 barekrnl-nemochonk-kernels = { path = "crates/nemochonk/kernels" }
+barekrnl-score = { path = "crates/score" }
 
 # Direct permissive workspace dependencies (capped <= 25 total)
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

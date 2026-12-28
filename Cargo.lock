@@ -181,6 +181,8 @@ dependencies = [
  "barekrnl-glimmer-kernels",
  "barekrnl-hip",
  "barekrnl-kernel-build",
+ "barekrnl-score",
+ "clap",
  "memmap2",
  "serde_json",
 ]
@@ -234,6 +236,7 @@ dependencies = [
  "barekrnl-kernel-build",
  "barekrnl-mem",
  "barekrnl-nemochonk-kernels",
+ "barekrnl-score",
  "clap",
 ]
 
