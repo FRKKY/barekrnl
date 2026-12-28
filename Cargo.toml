@@ -14,6 +14,7 @@ members = [
   "crates/nemochonk",
   "crates/nemochonk/kernels",
   "crates/score",
+  "crates/serve",
 ]
 
 [workspace.package]
