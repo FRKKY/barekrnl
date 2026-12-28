@@ -1,0 +1,274 @@
+# Kernel contract for Muse Glimmer 1.5 INT4: the kernels of crates/glimmer/hip
+# through the flat adapters of adapters.hpp.
+# Extents are element counts (bytes for `bytes`). Trusted base: a wrong extent
+# compiles and lets a kernel overrun its buffer. Review changes like unsafe
+# code; every launcher needs probes (tests/extents.rs).
+#
+# Recurring layouts:
+# - INT4 matrices of m rows: codes [m][cols / 8] words, binary16 scale and
+#   offset [m][cols / 256]. `project` takes them in GroupRows order, `embed`
+#   in the file's order.
+# - INT8 activations of a row: codes [cols / 4] words, sums [cols / 256], one
+#   scale.
+# - Keys and values are tiles of 16 positions, `tiles` of them used as a ring:
+#   binary16 [tiles][kv_heads][16 x 128], or packed INT4 codes
+#   [tiles][kv_heads][16][16] words and [tiles][kv_heads][16][4] words of
+#   scale and offset. 16 query heads share a KV head.
+# - Attention partials: 2080 floats a row, KV head and key segment.
+
+[library]
+name = "muse_glimmer"
+root = "../../.."
+namespace = "gufo::models::muse_glimmer"
+headers = ["crates/glimmer/kernels/adapters.hpp"]
+
+[[source]]
+path = "crates/glimmer/kernels/adapters.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/glimmer/hip/packed_gemv.hip.cpp"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/glimmer/hip/packed_gemm.hip.cpp"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/glimmer/hip/layers.hip.cpp"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/glimmer/hip/attention.hip.cpp"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+
+[[launcher]]
+name = "quantize"
+cpp = "flat::Quantize"
+returns = "supported"
+doc = "Rows of x on the trained per-row INT8 grid."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
+  { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
+  { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
+probes = [{ rows = 3, cols = 512 }]
+
+[[launcher]]
+name = "project"
+cpp = "flat::Project"
+returns = "supported"
+doc = "`y[i] = x W[i]^T` for up to four INT4 matrices of m[i] rows and the same activations, reading the weights once. A row of y does not depend on the other rows."
+params = [
+  { name = "codes", kind = "in", elem = "u32", list = "count", len = "m * (cols / 8)" },
+  { name = "scale", kind = "in", elem = "f16", list = "count", len = "m * (cols / 256)" },
+  { name = "offset", kind = "in", elem = "f16", list = "count", len = "m * (cols / 256)" },
+  { name = "m", kind = "scalar", type = "u32", list = "count" },
+  { name = "y", kind = "out", elem = "f32", list = "count", len = "rows * m" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "act_codes", kind = "in", elem = "u32", len = "rows * (cols / 4)" },
+  { name = "act_sums", kind = "in", elem = "f32", len = "rows * (cols / 256)" },
+  { name = "act_scale", kind = "in", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["count >= 1", "count <= 4", "m >= 1", "rows >= 1", "cols >= 256", "cols % 256 == 0"]
+probes = [
+  { m = [130, 64], count = 2, rows = 3, cols = 512 },
+  { m = [130, 64], count = 2, rows = 131, cols = 512 },
+]
+
+[[launcher]]
+name = "embed"
+cpp = "flat::Embed"
+returns = "supported"
+doc = "The rows `tokens` of an INT4 table of `table` rows, divided by their root mean square if `normalize`."
+params = [
+  { name = "codes", kind = "in", elem = "u32", len = "table * (cols / 8)" },
+  { name = "scale", kind = "in", elem = "f16", len = "table * (cols / 256)" },
+  { name = "offset", kind = "in", elem = "f16", len = "table * (cols / 256)" },
+  { name = "tokens", kind = "indices", signed = true, len = "rows", below = "table" },
+  { name = "x", kind = "out", elem = "f32", len = "rows * cols" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "normalize", kind = "scalar", type = "bool" },
+  { name = "table", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["table >= 1", "rows >= 1", "cols >= 256", "cols % 256 == 0", "cols <= 8192"]
+probes = [{ tokens = 8, rows = 3, cols = 512, eps = 1e-5, normalize = true, table = 9 }]
+
+[[launcher]]
+name = "add_norm"
+cpp = "flat::AddNorm"
+returns = "supported"
+doc = "`x += rms(add) * add_gain` (without `add` and `add_gain`: nothing), then `rms(x) * gain` as INT8 activations."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "rows * cols" },
+  { name = "add", kind = "in", elem = "f32", optional = true, len = "rows * cols" },
+  { name = "add_gain", kind = "in", elem = "f32", optional = true, len = "cols" },
+  { name = "add_eps", kind = "scalar", type = "f32" },
+  { name = "gain", kind = "in", elem = "f32", len = "cols" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
+  { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
+  { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0", "cols <= 8192"]
+probes = [
+  { add_eps = 1e-8, eps = 1e-5, rows = 3, cols = 512 },
+  { add_eps = 1e-8, eps = 1e-5, rows = 3, cols = 512, with = ["add", "add_gain"] },
+]
+
+[[launcher]]
+name = "swiglu"
+cpp = "flat::SwiGlu"
+returns = "supported"
+doc = "`silu(gate) * up` as INT8 activations."
+params = [
+  { name = "gate", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "up", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
+  { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
+  { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
+probes = [{ rows = 3, cols = 512 }]
+
+[[launcher]]
+name = "cap_logits"
+cpp = "flat::CapLogits"
+returns = "supported"
+doc = "`cap * tanh(logits * multiplier / cap)` in place."
+params = [
+  { name = "logits", kind = "inout", elem = "f32", len = "rows * cols" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "cap", kind = "scalar", type = "f32" },
+]
+requires = ["rows >= 1", "cols >= 1"]
+probes = [{ rows = 3, cols = 500, multiplier = 0.2, cap = 20.0 }]
+
+[[launcher]]
+name = "argmax"
+cpp = "flat::Argmax"
+returns = "supported"
+doc = "The index of each row's largest value, the lowest among equals."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "rows * cols" },
+  { name = "best", kind = "out", elem = "i32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "cols", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "cols >= 1"]
+probes = [{ rows = 3, cols = 500 }]
+
+[[launcher]]
+name = "prepare_half"
+cpp = "flat::PrepareHalf"
+returns = "supported"
+doc = "Norms, scales and rotates rows at consecutive positions: queries to `q_out`, keys and values to a binary16 ring. `turns` is 64 doubles, the turns per position of each rotary pair. Without queries `heads` is 0."
+params = [
+  { name = "q", kind = "in", elem = "f32", optional = true, len = "rows * heads * 128" },
+  { name = "k", kind = "in", elem = "f32", len = "rows * kv_heads * 128" },
+  { name = "v", kind = "in", elem = "f32", len = "rows * kv_heads * 128" },
+  { name = "q_out", kind = "out", elem = "f16", optional = true, len = "rows * heads * 128" },
+  { name = "k_cache", kind = "inout", elem = "f16", len = "tiles * kv_heads * 2048" },
+  { name = "v_cache", kind = "inout", elem = "f16", len = "tiles * kv_heads * 2048" },
+  { name = "tiles", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "first_position", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qk_scale", kind = "scalar", type = "f32" },
+  { name = "q_gain", kind = "in", elem = "f32", optional = true, len = "128" },
+  { name = "k_gain", kind = "in", elem = "f32", optional = true, len = "128" },
+  { name = "turns", kind = "in", elem = "bytes", optional = true, len = "512" },
+]
+requires = ["tiles >= 1", "rows >= 1", "rows <= tiles * 16", "kv_heads >= 1"]
+probes = [
+  { tiles = 3, rows = 5, heads = 32, kv_heads = 2, first_position = 45, eps = 1e-5, qk_scale = 3.87, with = ["q", "q_out", "turns"] },
+  { tiles = 3, rows = 5, heads = 0, kv_heads = 8, first_position = 45, eps = 1e-5, qk_scale = 1.0, with = ["k_gain", "turns"] },
+]
+
+[[launcher]]
+name = "prepare_packed"
+cpp = "flat::PreparePacked"
+returns = "supported"
+doc = "prepare_half without rotation, keys and values rounded to INT4 as trained."
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "rows * heads * 128" },
+  { name = "k", kind = "in", elem = "f32", len = "rows * kv_heads * 128" },
+  { name = "v", kind = "in", elem = "f32", len = "rows * kv_heads * 128" },
+  { name = "q_out", kind = "out", elem = "f16", len = "rows * heads * 128" },
+  { name = "k_cache", kind = "inout", elem = "u32", len = "tiles * kv_heads * 256" },
+  { name = "v_cache", kind = "inout", elem = "u32", len = "tiles * kv_heads * 256" },
+  { name = "k_meta", kind = "inout", elem = "u32", len = "tiles * kv_heads * 64" },
+  { name = "v_meta", kind = "inout", elem = "u32", len = "tiles * kv_heads * 64" },
+  { name = "tiles", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "first_position", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "qk_scale", kind = "scalar", type = "f32" },
+]
+requires = ["tiles >= 1", "rows >= 1", "rows <= tiles * 16", "heads >= 1", "kv_heads >= 1"]
+probes = [{ tiles = 3, rows = 5, heads = 32, kv_heads = 2, first_position = 43, eps = 1e-5, qk_scale = 3.87 }]
+
+[[launcher]]
+name = "attend_window"
+cpp = "flat::AttendWindow"
+returns = "supported"
+doc = "Attention of each row over the last `window` positions up to its own, times `sigmoid(gate)`. The ring must still hold them. Up to 16 rows, a row does not depend on the others."
+params = [
+  { name = "q", kind = "in", elem = "f16", len = "rows * kv_heads * 2048" },
+  { name = "gate", kind = "in", elem = "f32", len = "rows * kv_heads * 2048" },
+  { name = "k_cache", kind = "in", elem = "f16", len = "tiles * kv_heads * 2048" },
+  { name = "v_cache", kind = "in", elem = "f16", len = "tiles * kv_heads * 2048" },
+  { name = "tiles", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * kv_heads * 2048" },
+  { name = "partials", kind = "out", elem = "f32", len = "16 * kv_heads * ((window + 16) / 256 + 2) * 2080" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "first_position", kind = "scalar", type = "u32" },
+  { name = "window", kind = "scalar", type = "u32" },
+]
+requires = ["tiles >= 1", "rows >= 1", "rows <= tiles * 16", "kv_heads >= 1", "window >= 1"]
+probes = [
+  { tiles = 40, rows = 1, kv_heads = 2, first_position = 1000, window = 512 },
+  { tiles = 40, rows = 16, kv_heads = 2, first_position = 1000, window = 512 },
+  { tiles = 40, rows = 20, kv_heads = 2, first_position = 1000, window = 512 },
+]
+
+[[launcher]]
+name = "attend_all"
+cpp = "flat::AttendAll"
+returns = "supported"
+doc = "attend_window over every position so far, in a packed cache that holds them all."
+params = [
+  { name = "q", kind = "in", elem = "f16", len = "rows * kv_heads * 2048" },
+  { name = "gate", kind = "in", elem = "f32", len = "rows * kv_heads * 2048" },
+  { name = "k_cache", kind = "in", elem = "u32", len = "tiles * kv_heads * 256" },
+  { name = "v_cache", kind = "in", elem = "u32", len = "tiles * kv_heads * 256" },
+  { name = "k_meta", kind = "in", elem = "u32", len = "tiles * kv_heads * 64" },
+  { name = "v_meta", kind = "in", elem = "u32", len = "tiles * kv_heads * 64" },
+  { name = "tiles", kind = "scalar", type = "u32" },
+  { name = "out", kind = "out", elem = "f32", len = "rows * kv_heads * 2048" },
+  { name = "partials", kind = "out", elem = "f32", len = "16 * kv_heads * (tiles / 64 + 34) * 2080" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "first_position", kind = "scalar", type = "u32" },
+]
+requires = ["tiles >= 1", "rows >= 1", "first_position + rows <= tiles * 16", "kv_heads >= 1"]
+probes = [
+  { tiles = 640, rows = 1, kv_heads = 2, first_position = 10239 },
+  { tiles = 640, rows = 16, kv_heads = 2, first_position = 10224 },
+  { tiles = 640, rows = 20, kv_heads = 2, first_position = 10220 },
+]
