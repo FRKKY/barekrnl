@@ -92,3 +92,16 @@ template <class T> BK T bk_shfl_down(T v, int n, int w = 32) { return __shfl_dow
 #define __ballot(p) __ballot_sync(__activemask(), p)
 #define __any(p) __any_sync(__activemask(), p)
 #define __all(p) __all_sync(__activemask(), p)
+// Shared memory beyond NVIDIA's 48 KiB a block lives in device memory: a place
+// for each warp a core can hold, the block's by its first warp.
+constexpr unsigned kBkCores = 192, kBkWarps = 64, kBkBytes = 65536;
+static __device__ __align__(16) unsigned char bk_places[kBkCores * kBkWarps][kBkBytes];
+template <class T> BK T& bk_big() {
+  static_assert(sizeof(T) <= kBkBytes);
+  __shared__ unsigned place;
+  if (threadIdx.x == 0)
+    place = __nvvm_read_ptx_sreg_smid() * kBkWarps + __nvvm_read_ptx_sreg_warpid();
+  __syncthreads();
+  if (place >= kBkCores * kBkWarps) __trap();
+  return *reinterpret_cast<T*>(bk_places[place]);
+}

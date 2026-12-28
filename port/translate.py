@@ -17,6 +17,23 @@ STATEMENTS = [
     ("prefill", 'asm("s_delay_alu instid0(VALU_DEP_1)\\n\\t"\n      "v_add_f32_dpp', ";", "y = bk_xor(x, N) + x;"),
     ("head_screen", 'asm("v_and_b32_e32', ";", "both = x & plane;\n  n += __popc(both);"),
     ("prefill", "static_cast<_Float16>(__ushort_as_half(w.s))", "", "__builtin_bit_cast(_Float16, w.s)"),
+    # More shared memory than an NVIDIA block has (bk_big).
+    ("prefill", "__shared__ __attribute__((aligned(16))) _Float16 lds[C::kLds]", ";", "auto& lds = bk_big<_Float16[C::kLds]>();"),
+    ("prefill", "__shared__ __attribute__((aligned(16))) AttnLds<Split> L", ";", "auto& L = bk_big<AttnLds<Split>>();"),
+    ("mega_batch", "__shared__ __align__(16) float lut[kR * kSlice * 128]", ";", "auto& lut = bk_big<float[kR * kSlice * 128]>();"),
+    ("kernels", "__shared__ union {\n    std::uint32_t hist12[4096];", "} u;", """\
+union Lists {
+    std::uint32_t hist12[4096];
+    struct {
+      std::uint32_t lkey[kTopKList];
+      std::int32_t lidx[kTopKList];
+    } list;
+  };
+  Lists& u = bk_big<Lists>();"""),
+    ("kernels", "__shared__ std::uint32_t scan[64];\n  __shared__ std::uint32_t lkey[kTopKList];\n  __shared__ std::int32_t lidx[kTopKList]", ";",
+     "__shared__ std::uint32_t scan[64];\n  __shared__ std::uint32_t lkey[kTopKList];\n  auto& lidx = bk_big<std::int32_t[kTopKList]>();"),
+    ("kernels", "__shared__ int scnt[kSplits];\n  __shared__ std::uint32_t lkey[kTopKList];\n  __shared__ std::int32_t lidx[kTopKList]", ";",
+     "__shared__ int scnt[kSplits];\n  __shared__ std::uint32_t lkey[kTopKList];\n  auto& lidx = bk_big<std::int32_t[kTopKList]>();"),
     # The assembly of a stage, in its order of operations: fused products,
     # each dot over a lane's keys in order, then over the eight lanes.
     ("gdp_prefill", "unsigned keys = LdsAddr(", ': "memory", "scc");', """\
