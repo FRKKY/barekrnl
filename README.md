@@ -44,8 +44,9 @@ N=NemoChonk-Nano-95B-A7B-Preview
 ```
 
 The server has no authentication: keep it on a trusted address. It streams
-reasoning, answers and tool calls. Stop strings, JSON output, log probabilities,
-images and a forced tool choice are refused for now.
+reasoning, answers and tool calls, and can hold a reply to a JSON schema or to a
+tool call. Stop strings, log probabilities, images and `tool_choice: none` are
+refused for now.
 
 ## Check and measure
 

@@ -1,7 +1,7 @@
 use crate::tokenizer::Tokenizer;
 use barekrnl_core::traits::GrammarMask;
 use llguidance::api::TopLevelGrammar;
-use llguidance::toktrie::{ApproximateTokEnv, TokEnv, TokRxInfo, TokTrie};
+use llguidance::toktrie::{ApproximateTokEnv, SimpleVob, TokEnv, TokRxInfo, TokTrie};
 use llguidance::{Matcher, ParserFactory};
 use std::sync::Arc;
 
@@ -17,8 +17,14 @@ impl GrammarEngine {
         let words: Vec<Vec<u8>> = (0..vocab_size)
             .map(|id| tok.decode_tokens_raw_bytes(&[id as u32]))
             .collect();
+        Self::from_words(&words, eos_id)
+    }
+
+    /// `words`: the bytes of every token, after 0xFF for one that is not text.
+    pub fn from_words(words: &[Vec<u8>], eos_id: u32) -> Result<Self, String> {
+        let vocab_size = words.len();
         let info = TokRxInfo::new(vocab_size as u32, eos_id);
-        let trie = TokTrie::from(&info, &words);
+        let trie = TokTrie::from(&info, words);
         let env: TokEnv = Arc::new(ApproximateTokEnv::new(trie));
         let factory = ParserFactory::new_simple(&env).map_err(|e| format!("llguidance init: {e}"))?;
         Ok(Self { factory, vocab_size })
@@ -32,8 +38,19 @@ impl GrammarEngine {
     }
 
     pub fn compile_json_schema(&self, schema: serde_json::Value) -> Result<GrammarSession, String> {
-        let top = TopLevelGrammar::from_json_schema(schema);
+        self.compile(TopLevelGrammar::from_json_schema(schema))
+    }
+
+    pub fn compile_lark(&self, grammar: String) -> Result<GrammarSession, String> {
+        self.compile(TopLevelGrammar::from_lark(grammar))
+    }
+
+    fn compile(&self, top: TopLevelGrammar) -> Result<GrammarSession, String> {
         let matcher = Matcher::new(self.factory.create_parser(top));
+        // The matcher keeps a grammar's error for its first use.
+        if let Some(e) = matcher.get_error() {
+            return Err(format!("grammar: {e}"));
+        }
         Ok(GrammarSession {
             matcher,
             vocab_size: self.vocab_size,
@@ -52,13 +69,19 @@ pub struct GrammarSession {
 
 impl GrammarSession {
     pub fn next_mask(&mut self) -> Result<GrammarMask, String> {
-        let vob = self
-            .matcher
-            .compute_mask()
-            .map_err(|e| format!("llguidance compute_mask: {e}"))?;
-        let words: Vec<u32> = vob.as_slice().to_vec();
+        let mask = self.matcher.compute_mask();
+        self.mask(mask.map_err(|e| format!("llguidance compute_mask: {e}"))?)
+    }
+
+    /// The same, or only the end token once the grammar is complete.
+    pub fn next_mask_or_eos(&mut self) -> Result<GrammarMask, String> {
+        let mask = self.matcher.compute_mask_or_eos();
+        self.mask(mask.map_err(|e| format!("llguidance compute_mask: {e}"))?)
+    }
+
+    fn mask(&self, allowed: SimpleVob) -> Result<GrammarMask, String> {
         Ok(GrammarMask {
-            allowed_bitset: words,
+            allowed_bitset: allowed.as_slice().to_vec(),
             vocab_size: self.vocab_size,
         })
     }

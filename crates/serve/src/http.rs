@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::constraint::Constraints;
 use crate::schedule::{Event, Finish, Request, Result};
 
 const BODY_BYTES: usize = 32 << 20;
@@ -32,6 +33,7 @@ pub struct App {
     pub name: String,
     pub context: usize,
     pub tokenizer: Arc<Tokenizer>,
+    pub constraints: Constraints,
     pub requests: Sender<Request>,
 }
 
@@ -138,12 +140,6 @@ fn ask(v: &Value) -> Result<Ask> {
             return Err(format!("{key} is not supported"));
         }
     }
-    if !matches!(v["response_format"]["type"].as_str(), None | Some("text")) {
-        return Err("response_format is not supported".into());
-    }
-    if !matches!(v["tool_choice"].as_str(), None | Some("auto")) || v["tool_choice"].is_object() {
-        return Err("only tool_choice auto is supported".into());
-    }
     if number(v, "n", 1.0, 1.0..=1.0).is_err() {
         return Err("only one choice is supported".into());
     }
@@ -192,7 +188,10 @@ fn ask(v: &Value) -> Result<Ask> {
             .collect::<Result<_>>()?,
         options: RenderOptions {
             reasoning_effort: effort.map(str::to_owned),
-            response_format: None,
+            response_format: match &v["response_format"] {
+                Value::Null => None,
+                format => Some(template_value(format)?),
+            },
         },
         sampling,
         max_tokens,
@@ -361,9 +360,9 @@ impl Answer {
 async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
     let prepared = ask(&body).and_then(|ask| {
         let rendered = render_chat(&ask.messages, &ask.tools, &ask.options)?;
-        Ok((tokenize(&app.tokenizer, &rendered, &[])?, ask))
+        Ok((tokenize(&app.tokenizer, &rendered, &[])?, app.constraints.of(&body)?, ask))
     });
-    let (prompt, ask) = match prepared {
+    let (prompt, grammar, ask) = match prepared {
         Ok(prepared) => prepared,
         Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
@@ -377,7 +376,7 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
     let max_tokens = ask.max_tokens.unwrap_or(app.context);
     if app
         .requests
-        .send(Request { prompt, shared, max_tokens, sampling: ask.sampling, events })
+        .send(Request { prompt, shared, max_tokens, sampling: ask.sampling, grammar, events })
         .is_err()
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, "the model stopped");

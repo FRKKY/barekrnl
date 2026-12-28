@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use barekrnl_decode::{SamplingParams, canonical_sample};
+use barekrnl_decode::{GrammarSession, SamplingParams, canonical_sample};
 use barekrnl_nemochonk::engine::{
     Engine, MAX_VERIFY_ROWS, PassCall, Prefill, Progress, Saved, Session, Tree,
 };
@@ -14,6 +14,9 @@ use crate::schedule::{Lane, Model, Result};
 
 /// Values of a logits row on the device.
 const ROW: usize = 262_144;
+
+/// Tokens a session has written, its sampling and its grammar.
+type Draw<'a> = (usize, &'a SamplingParams, Option<&'a mut GrammarSession>);
 
 pub struct NemoChonk {
     engine: Engine,
@@ -33,10 +36,23 @@ fn done(progress: std::result::Result<Progress, impl std::fmt::Display>) -> Resu
     Ok(matches!(progress.map_err(text)?, Progress::Done(_)))
 }
 
-/// Draw number `number` of a reply. It depends on nothing else, so a drafted
-/// token is drawn as it would be without drafts.
-fn draw(row: &[f32], sampling: &SamplingParams, number: usize) -> u32 {
-    canonical_sample(row, &[], sampling, None, number as u64, 0).token_id
+/// Draw number `number` of a reply, among the tokens `grammar` allows. It
+/// depends on nothing else, so a drafted token is drawn as it would be
+/// without drafts.
+fn draw(
+    row: &[f32],
+    sampling: &SamplingParams,
+    number: usize,
+    grammar: Option<&mut GrammarSession>,
+    stop: Option<u32>,
+) -> Result<u32> {
+    let pick = |mask| canonical_sample(row, &[], sampling, mask, number as u64, 0).token_id;
+    let Some(grammar) = grammar else { return Ok(pick(None)) };
+    let token = pick(Some(&grammar.next_mask_or_eos()?));
+    if stop != Some(token) {
+        grammar.commit_token(token)?;
+    }
+    Ok(token)
 }
 
 /// How many drafts of `row`, which follow its first token, equal the picks.
@@ -56,53 +72,62 @@ impl NemoChonk {
     fn step(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Vec<u32>>> {
         let next = ids(&lanes.iter().map(|lane| lane.next).collect::<Vec<_>>())?;
         let most: Vec<usize> = lanes.iter().map(|lane| lane.most - 1).collect();
-        let greedy = lanes.iter().all(|lane| lane.sampling.temperature <= 0.0);
-        let (mut sessions, draws): (Vec<&mut Session>, Vec<_>) =
-            lanes.iter_mut().map(|l| (&mut *l.session, (l.wrote, l.sampling))).unzip();
+        // Only greedy picks among all tokens can do without the other logits.
+        let greedy = |l: &Lane<'_, Session>| l.sampling.temperature <= 0.0 && l.grammar.is_none();
+        let greedy = lanes.iter().all(greedy);
+        let (mut sessions, mut draws): (Vec<&mut Session>, Vec<_>) = lanes
+            .iter_mut()
+            .map(|l| (&mut *l.session, (l.wrote, l.sampling, l.grammar.as_deref_mut())))
+            .unzip();
         let drafts = self.engine.draft_planned(&mut sessions, &next, &most).map_err(text)?;
         let rows: Vec<Vec<i32>> =
             next.iter().zip(drafts).map(|(&t, drafts)| [vec![t], drafts].concat()).collect();
         let slices: Vec<&[i32]> = rows.iter().map(Vec::as_slice).collect();
-        // Only greedy picks can do without the other logits.
         let screen = greedy.then_some(0.0);
         self.engine.verify(&mut sessions, &slices, screen, Tree::Chain).map_err(text)?;
-        let picks = if greedy { self.maxima(&rows)? } else { self.draws(&rows, &draws)? };
-        let (mut written, mut row0) = (Vec::with_capacity(rows.len()), 0);
-        for (session, row) in sessions.into_iter().zip(&rows) {
-            let picks = &picks[row0..row0 + row.len()];
-            let kept = kept(row, picks);
-            self.engine.accept(session, kept + 1).map_err(text)?;
-            written.push(picks[..=kept].to_vec());
-            row0 += row.len();
+        let written = if greedy { self.maxima(&rows)? } else { self.draws(&rows, &mut draws)? };
+        for (session, written) in sessions.into_iter().zip(&written) {
+            self.engine.accept(session, written.len()).map_err(text)?;
         }
         Ok(written)
     }
 
-    fn maxima(&mut self, rows: &[Vec<i32>]) -> Result<Vec<u32>> {
+    /// The picks after each session's rows, up to the first that is not the
+    /// next draft.
+    fn maxima(&mut self, rows: &[Vec<i32>]) -> Result<Vec<Vec<u32>>> {
         let best = self.engine.step_maxima(rows.iter().map(Vec::len).sum()).map_err(text)?;
-        best.into_iter().map(|(token, _)| u32::try_from(token).map_err(text)).collect()
+        let (mut best, mut written) = (best.into_iter(), Vec::with_capacity(rows.len()));
+        for row in rows {
+            let picks = best.by_ref().take(row.len());
+            let mut picks: Vec<u32> =
+                picks.map(|(t, _)| u32::try_from(t).map_err(text)).collect::<Result<_>>()?;
+            picks.truncate(kept(row, &picks) + 1);
+            written.push(picks);
+        }
+        Ok(written)
     }
 
-    fn draws(&mut self, rows: &[Vec<i32>], draws: &[(usize, &SamplingParams)]) -> Result<Vec<u32>> {
-        let numbered: Vec<(usize, &SamplingParams)> = rows
-            .iter()
-            .zip(draws)
-            .flat_map(|(row, &(wrote, sampling))| {
-                (0..row.len()).map(move |j| (wrote + j, sampling))
-            })
-            .collect();
-        let vocab = self.tokenizer.vocab_size().min(ROW);
-        let mut picks = Vec::with_capacity(numbered.len());
-        for (part, numbered) in numbered.chunks(MAX_VERIFY_ROWS).enumerate() {
-            self.engine.download_rows(part * MAX_VERIFY_ROWS, numbered.len()).map_err(text)?;
+    /// [`Self::maxima`] with the sessions' own sampling and grammars.
+    fn draws(&mut self, rows: &[Vec<i32>], draws: &mut [Draw<'_>]) -> Result<Vec<Vec<u32>>> {
+        let places =
+            rows.iter().enumerate().flat_map(|(l, row)| (0..row.len()).map(move |j| (l, j)));
+        let places: Vec<(usize, usize)> = places.collect();
+        let (vocab, stop) = (self.tokenizer.vocab_size().min(ROW), self.tokenizer.eos_id());
+        let mut written: Vec<Vec<u32>> = vec![Vec::new(); rows.len()];
+        for (part, places) in places.chunks(MAX_VERIFY_ROWS).enumerate() {
+            self.engine.download_rows(part * MAX_VERIFY_ROWS, places.len()).map_err(text)?;
             let host = self.engine.host_rows().map_err(text)?;
-            picks.extend(
-                host.chunks(ROW)
-                    .zip(numbered)
-                    .map(|(row, &(number, sampling))| draw(&row[..vocab], sampling, number)),
-            );
+            for (logits, &(l, j)) in host.chunks(ROW).zip(places) {
+                // A row counts only if every draft before it was picked.
+                if kept(&rows[l][..=j], &written[l]) < j {
+                    continue;
+                }
+                let (wrote, sampling, grammar) = &mut draws[l];
+                let grammar = grammar.as_deref_mut();
+                written[l].push(draw(&logits[..vocab], sampling, *wrote + j, grammar, stop)?);
+            }
         }
-        Ok(picks)
+        Ok(written)
     }
 }
 
@@ -148,13 +173,19 @@ impl Model for NemoChonk {
         done(self.engine.resume_prefill(s, PassCall::default()))
     }
 
-    fn first(&mut self, s: &mut Session, sampling: &SamplingParams) -> Result<u32> {
-        if sampling.temperature <= 0.0 {
+    fn first(
+        &mut self,
+        s: &mut Session,
+        sampling: &SamplingParams,
+        grammar: Option<&mut GrammarSession>,
+    ) -> Result<u32> {
+        if sampling.temperature <= 0.0 && grammar.is_none() {
             let (token, _) = self.engine.argmax(s).map_err(text)?;
             return u32::try_from(token).map_err(text);
         }
         self.engine.read_logits(s, &mut self.row).map_err(text)?;
-        Ok(draw(&self.row[..self.tokenizer.vocab_size().min(ROW)], sampling, 0))
+        let row = &self.row[..self.tokenizer.vocab_size().min(ROW)];
+        draw(row, sampling, 0, grammar, self.tokenizer.eos_id())
     }
 
     fn write(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Vec<u32>>> {
@@ -182,8 +213,9 @@ mod tests {
     fn a_draw_depends_only_on_its_number() {
         let sampling = SamplingParams { temperature: 1.0, seed: 7, ..SamplingParams::default() };
         let row: Vec<f32> = (0..64).map(|i| (i % 7) as f32 * 0.1).collect();
-        let draws: Vec<u32> = (0..32).map(|n| draw(&row, &sampling, n)).collect();
-        assert_eq!(draws, (0..32).map(|n| draw(&row, &sampling, n)).collect::<Vec<_>>());
+        let draw = |n| draw(&row, &sampling, n, None, None).unwrap();
+        let draws: Vec<u32> = (0..32).map(draw).collect();
+        assert_eq!(draws, (0..32).map(draw).collect::<Vec<_>>());
         assert!(draws.iter().any(|&t| t != draws[0]));
     }
 }
