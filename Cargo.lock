@@ -152,7 +152,6 @@ dependencies = [
 name = "barekrnl-decode"
 version = "0.1.0"
 dependencies = [
- "barekrnl-amd",
  "barekrnl-core",
  "half",
  "llguidance",
@@ -162,6 +161,114 @@ dependencies = [
  "sha2",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "barekrnl-formats"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-gguf",
+]
+
+[[package]]
+name = "barekrnl-gguf"
+version = "0.1.0"
+
+[[package]]
+name = "barekrnl-glimmer"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-glimmer-kernels",
+ "barekrnl-hip",
+ "barekrnl-kernel-build",
+ "barekrnl-score",
+ "clap",
+ "memmap2",
+ "serde_json",
+]
+
+[[package]]
+name = "barekrnl-glimmer-kernels"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-hip",
+ "barekrnl-kernel-build",
+]
+
+[[package]]
+name = "barekrnl-hip"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-formats",
+ "barekrnl-kernel-build",
+ "barekrnl-mem",
+ "libc",
+]
+
+[[package]]
+name = "barekrnl-json"
+version = "0.1.0"
+
+[[package]]
+name = "barekrnl-kernel-build"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-formats",
+ "jobserver",
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "barekrnl-mem"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+]
+
+[[package]]
+name = "barekrnl-nemochonk"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-formats",
+ "barekrnl-hip",
+ "barekrnl-json",
+ "barekrnl-kernel-build",
+ "barekrnl-mem",
+ "barekrnl-nemochonk-kernels",
+ "barekrnl-score",
+ "clap",
+]
+
+[[package]]
+name = "barekrnl-nemochonk-kernels"
+version = "0.1.0"
+dependencies = [
+ "barekrnl-hip",
+ "barekrnl-kernel-build",
+]
+
+[[package]]
+name = "barekrnl-score"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde_json",
+]
+
+[[package]]
+name = "barekrnl-serve"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "barekrnl-decode",
+ "barekrnl-hip",
+ "barekrnl-kernel-build",
+ "barekrnl-nemochonk",
+ "clap",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
@@ -606,6 +713,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jobserver"
+version = "0.1.36"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
+dependencies = [
+ "getrandom",
+ "libc",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -617,9 +734,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -630,6 +747,12 @@ dependencies = [
  "cfg-if",
  "windows-link",
 ]
+
+[[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "llguidance"
@@ -831,6 +954,19 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
 
 [[package]]
 name = "rustversion"

@@ -1,0 +1,15 @@
+[package]
+name = "barekrnl-score"
+version = "0.1.0"
+description = "Times any OpenAI-compatible server the same way"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

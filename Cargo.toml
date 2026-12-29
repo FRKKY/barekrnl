@@ -5,17 +5,41 @@ members = [
   "crates/amd",
   "crates/decode",
   "crates/bin",
+  "crates/formats",
+  "crates/gguf",
+  "crates/glimmer",
+  "crates/glimmer/kernels",
+  "crates/hip",
+  "crates/json",
+  "crates/kernel-build",
+  "crates/mem",
+  "crates/nemochonk",
+  "crates/nemochonk/kernels",
+  "crates/score",
+  "crates/serve",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+rust-version = "1.98"
+publish = false
 
 [workspace.dependencies]
 barekrnl-core = { path = "crates/core" }
 barekrnl-amd = { path = "crates/amd" }
 barekrnl-decode = { path = "crates/decode" }
+barekrnl-formats = { path = "crates/formats" }
+barekrnl-gguf = { path = "crates/gguf" }
+barekrnl-glimmer-kernels = { path = "crates/glimmer/kernels" }
+barekrnl-hip = { path = "crates/hip" }
+barekrnl-json = { path = "crates/json" }
+barekrnl-kernel-build = { path = "crates/kernel-build" }
+barekrnl-mem = { path = "crates/mem" }
+barekrnl-nemochonk = { path = "crates/nemochonk" }
+barekrnl-nemochonk-kernels = { path = "crates/nemochonk/kernels" }
+barekrnl-score = { path = "crates/score" }
 
 # Direct permissive workspace dependencies (capped <= 25 total)
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
@@ -24,12 +48,14 @@ bytes = "1"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 half = { version = "2", default-features = false, features = ["std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+jobserver = "0.1"
 libc = "0.2"
 libloading = "0.8"
 llguidance = { version = "1.9", default-features = false, features = ["lark", "ahash"] }
 memmap2 = "0.9"
 minijinja = { version = "2.12", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "std_collections", "serde"] }
 rayon = "1.10"
+rustix = { version = "1", features = ["event", "fs", "param", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: tool schemas must reach the prompt in the order the client sent them.
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -38,6 +64,13 @@ thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros", "time"] }
 tokio-stream = { version = "0.1", default-features = false }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
 
 [profile.release]
 opt-level = 3
