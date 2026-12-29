@@ -169,14 +169,17 @@ __global__ void __launch_bounds__(kThreads) AddNormKernel(AddNormArgs a) {
   }
   const float step = ActivationScale(BlockMax(top, scratch));
   if (threadIdx.x == 0)
-    a.out.scale[row] = step;
+    a.out.scale[row] = a.out.blocks != nullptr ? 1.0F : step;
 #pragma unroll
   for (std::uint32_t n = 0; n < kGroupsPerWave; ++n) {
     const std::uint32_t g = wave + n * kWaves;
     if (g < groups)
       StoreActivationGroup(value[n], step, g,
                            a.out.codes + std::size_t{row} * (a.cols / 4),
-                           a.out.sums + std::size_t{row} * groups);
+                           a.out.sums + std::size_t{row} * groups,
+                           a.out.blocks != nullptr
+                               ? a.out.blocks + std::size_t{row} * (a.cols / 32)
+                               : nullptr);
   }
 }
 
@@ -203,7 +206,7 @@ __global__ void __launch_bounds__(kThreads)
   }
   const float step = ActivationScale(BlockMax(top, scratch));
   if (threadIdx.x == 0)
-    out.scale[row] = step;
+    out.scale[row] = out.blocks != nullptr ? 1.0F : step;
   for (std::uint32_t g = threadIdx.x / kLanes; g < groups; g += kWaves) {
     float value[8];
 #pragma unroll
@@ -213,7 +216,10 @@ __global__ void __launch_bounds__(kThreads)
     }
     StoreActivationGroup(value, step, g,
                          out.codes + std::size_t{row} * (cols / 4),
-                         out.sums + std::size_t{row} * groups);
+                         out.sums + std::size_t{row} * groups,
+                         out.blocks != nullptr
+                             ? out.blocks + std::size_t{row} * (cols / 32)
+                             : nullptr);
   }
 }
 

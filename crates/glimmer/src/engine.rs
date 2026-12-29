@@ -126,6 +126,8 @@ struct Activations {
     codes: DeviceBuffer<u32>,
     sums: DeviceBuffer<f32>,
     scale: DeviceBuffer<f32>,
+    /// One scale per 32 values, for fine rounding; `None` is one per row.
+    blocks: Option<DeviceBuffer<f32>>,
 }
 
 /// Buffers every forward overwrites.
@@ -263,6 +265,16 @@ impl Engine {
         })
     }
 
+    /// Rounds the language model's activations to INT8 with one scale per 32
+    /// values instead of one per token. The drafter keeps one per token.
+    pub fn use_fine_rounding(&mut self) -> Result<()> {
+        let act = &mut self.scratch.act;
+        // As many rows as `scale`, each as wide as `codes` allows.
+        let len = act.codes.len() / 8;
+        act.blocks = Some(self.stream.alloc_persistent(len).map_err(text)?);
+        Ok(())
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -327,6 +339,7 @@ impl Engine {
                 w.act.codes.as_mut_slice(),
                 w.act.sums.as_mut_slice(),
                 w.act.scale.as_mut_slice(),
+                w.act.blocks.as_mut().map(|b| b.as_mut_slice()),
                 n,
                 c.ffn as u32,
             ))?;
@@ -405,6 +418,7 @@ fn project<const N: usize>(
         x.codes.slice(part(width / 4)),
         x.sums.slice(part(width / GROUP)),
         x.scale.slice(part(1)),
+        x.blocks.as_ref().map(|b| b.slice(part(width / 32))),
         rows,
         cols,
     ))
@@ -435,6 +449,7 @@ impl Scratch {
                 codes: s.alloc_persistent(rows * widest / 4).map_err(text)?,
                 sums: floats(rows * widest / GROUP)?,
                 scale: floats(rows)?,
+                blocks: None,
             },
             logits: floats(LOGIT_ROWS * c.vocab)?,
             best: s.alloc_persistent(LOGIT_ROWS).map_err(text)?,
@@ -462,6 +477,7 @@ impl Scratch {
             self.act.codes.as_mut_slice(),
             self.act.sums.as_mut_slice(),
             self.act.scale.as_mut_slice(),
+            self.act.blocks.as_mut().map(|b| b.as_mut_slice()),
             rows,
             c.hidden as u32,
         ))
@@ -567,6 +583,7 @@ impl Scratch {
             self.act.codes.as_mut_slice(),
             self.act.sums.as_mut_slice(),
             self.act.scale.as_mut_slice(),
+            self.act.blocks.as_mut().map(|b| b.as_mut_slice()),
             rows,
             q_dim,
         ))?;
@@ -592,6 +609,40 @@ mod tests {
     fn the_ring_holds_the_window_behind_every_row_of_a_pass() {
         assert!(ring_tiles(2048, 1 << 20) * TILE >= 2048 + PASS);
         assert!(ring_tiles(2048, 100) * TILE >= 100);
+    }
+
+    /// The kernels' own rounding rule (`hip/block_round.hpp`), on the host.
+    #[test]
+    fn fine_rounding_scales_every_32_values_by_their_own_maximum() {
+        let dir = std::env::temp_dir().join(format!("glimmer-round-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (source, binary) = (dir.join("t.cpp"), dir.join("t"));
+        std::fs::write(
+            &source,
+            r#"#include <cassert>
+#include "hip/block_round.hpp"
+using namespace gufo::models::muse_glimmer::rocm;
+int main() {
+  const float small = BlockStep(0.5F), large = BlockStep(254.0F);
+  assert(small == 0.5F / 127.0F && large == 2.0F);
+  assert(ActivationCode(0.5F, small) == 127 && ActivationCode(-0.25F, small) == -64);
+  // The same value is lost next to a large one.
+  assert(ActivationCode(0.5F, large) == 0 && ActivationCode(-254.0F, large) == -127);
+  assert(ActivationCode(0.0F, BlockStep(0.0F)) == 0);
+}
+"#,
+        )
+        .unwrap();
+        let built = std::process::Command::new("c++")
+            .args(["-std=c++17", "-I", env!("CARGO_MANIFEST_DIR")])
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status()
+            .unwrap();
+        assert!(built.success());
+        assert!(std::process::Command::new(&binary).status().unwrap().success());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

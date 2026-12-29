@@ -154,6 +154,7 @@ impl Drafter {
                 codes: s.alloc_persistent(rows * hidden / 4).map_err(text)?,
                 sums: floats(rows * hidden / GROUP)?,
                 scale: floats(rows)?,
+                blocks: None,
             },
             h: floats(BLOCK * hidden)?,
             dynamic: floats(BLOCK * hidden / 4)?,
@@ -186,7 +187,9 @@ impl Drafter {
         [rows, first, hidden]: [u32; 3],
     ) -> Result<()> {
         let taps = &self.config.taps;
-        let Some(part) = taps.iter().position(|&tap| tap == index) else { return Ok(()) };
+        let Some(part) = taps.iter().position(|&tap| tap == index) else {
+            return Ok(());
+        };
         let last = part + 1 == taps.len();
         let act = &mut self.act;
         launched(k::quantize(
@@ -195,6 +198,7 @@ impl Drafter {
             act.codes.as_mut_slice(),
             act.sums.as_mut_slice(),
             act.scale.as_mut_slice(),
+            None,
             rows,
             hidden,
         ))?;
@@ -218,6 +222,7 @@ impl Drafter {
             act.codes.as_mut_slice(),
             act.sums.as_mut_slice(),
             act.scale.as_mut_slice(),
+            None,
             rows,
             hidden,
         ))?;
@@ -343,6 +348,7 @@ impl Drafter {
             w.act.codes.as_mut_slice(),
             w.act.sums.as_mut_slice(),
             w.act.scale.as_mut_slice(),
+            None,
             rows,
             q_dim,
         ))?;
@@ -358,6 +364,7 @@ impl Drafter {
             w.act.codes.as_mut_slice(),
             w.act.sums.as_mut_slice(),
             w.act.scale.as_mut_slice(),
+            None,
             rows,
             ffn,
         ))?;
@@ -374,7 +381,9 @@ impl Engine {
     /// forward's logits are gone afterwards.
     pub fn draft(&mut self, s: &mut Session, next: u32) -> Result<Vec<(u32, f32)>> {
         let Self { stream, config, scratch: w, drafter, .. } = self;
-        let Some(d) = drafter else { return Err("glimmer: no drafter is loaded".into()) };
+        let Some(d) = drafter else {
+            return Err("glimmer: no drafter is loaded".into());
+        };
         self.logit_rows = 0;
         let (rows, drafts) = (BLOCK as u32, DRAFTS as u32);
         let (width, hidden, vocab) = (config.hidden, config.hidden as u32, config.vocab as u32);
@@ -419,6 +428,7 @@ impl Engine {
             w.act.codes.as_mut_slice(),
             w.act.sums.as_mut_slice(),
             w.act.scale.as_mut_slice(),
+            None,
             drafts,
             hidden,
         ))?;

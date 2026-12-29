@@ -11,13 +11,13 @@
 namespace gufo::models::muse_glimmer::flat {
 
 /// QuantizeActivationRows.
-bool Quantize(const float* x, std::uint32_t* codes, float* sums, float* scale,
+bool Quantize(const float* x, std::uint32_t* codes, float* sums, float* scale, float* blocks,
               std::uint32_t rows, std::uint32_t cols, hipStream_t stream);
 /// Project: `count` matrices of m[i] rows by the same activation rows.
 bool Project(const std::uint32_t* const* codes, const void* const* scale,
              const void* const* offset, const std::uint32_t* m,
              float* const* y, std::uint32_t count, const std::uint32_t* x_codes,
-             const float* x_sums, const float* x_scale, std::uint32_t rows,
+             const float* x_sums, const float* x_scale, const float* x_blocks, std::uint32_t rows,
              std::uint32_t cols, hipStream_t stream);
 /// EmbedTokens; `table` is the number of rows of the table.
 bool Embed(const std::uint32_t* codes, const void* scale, const void* offset,
@@ -26,11 +26,11 @@ bool Embed(const std::uint32_t* codes, const void* scale, const void* offset,
 /// AddNormQuantize to INT8 activations; `add` and `add_gain` come together.
 bool AddNorm(float* x, const float* add, const float* add_gain, float add_eps,
              const float* gain, float eps, std::uint32_t* codes, float* sums,
-             float* scale, std::uint32_t rows, std::uint32_t cols,
+             float* scale, float* blocks, std::uint32_t rows, std::uint32_t cols,
              hipStream_t stream);
 /// SwiGluQuantize.
 bool SwiGlu(const float* gate, const float* up, std::uint32_t* codes,
-            float* sums, float* scale, std::uint32_t rows, std::uint32_t cols,
+            float* sums, float* scale, float* blocks, std::uint32_t rows, std::uint32_t cols,
             hipStream_t stream);
 bool CapLogits(float* logits, std::uint32_t rows, std::uint32_t cols,
                float multiplier, float cap, hipStream_t stream);

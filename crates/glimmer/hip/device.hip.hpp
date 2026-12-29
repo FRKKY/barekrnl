@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "crates/glimmer/hip/block_round.hpp"
 #include "crates/glimmer/hip/packed_gemv.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
@@ -82,24 +83,45 @@ __device__ __forceinline__ float ActivationScale(float top) {
 }
 
 /// Called by a whole wave: lane l holds columns 8 l .. 8 l + 7 of group `g`.
-/// `codes` and `sums` are the row's (DeviceActivations).
+/// `codes`, `sums` and `blocks` are the row's (DeviceActivations). With
+/// `blocks`, every 32 columns round on their own scale and `scale` is unused.
 __device__ __forceinline__ void StoreActivationGroup(const float (&values)[8],
                                                      float scale,
                                                      std::uint32_t g,
                                                      std::uint32_t* codes,
-                                                     float* sums) {
+                                                     float* sums,
+                                                     float* blocks = nullptr) {
   const std::uint32_t lane = threadIdx.x % kLanes;
+  if (blocks != nullptr) {  // 32 columns are lanes 4 b .. 4 b + 3
+    float top = 0.0F;
+#pragma unroll
+    for (std::uint32_t i = 0; i < 8; ++i)
+      top = fmaxf(top, fabsf(values[i]));
+    top = fmaxf(top, __shfl_xor(top, 1, 32));
+    top = fmaxf(top, __shfl_xor(top, 2, 32));
+    scale = BlockStep(top);
+  }
   std::uint32_t words[2] = {0, 0};
   int sum = 0;
 #pragma unroll
   for (std::uint32_t i = 0; i < 8; ++i) {
-    const int code = static_cast<int>(
-        fminf(fmaxf(rintf(values[i] / scale), -127.0F), 127.0F));
+    const int code = ActivationCode(values[i], scale);
     words[i % 2] |= (static_cast<std::uint32_t>(code) & 0xFFU) << (8 * (i / 2));
     sum += code;
   }
   codes[(g * kLanes + lane) * 2] = words[0];
   codes[(g * kLanes + lane) * 2 + 1] = words[1];
+  if (blocks != nullptr) {
+    sum += __shfl_xor(sum, 1, 32);
+    sum += __shfl_xor(sum, 2, 32);
+    const bool first = lane % 4 == 0;
+    if (first)
+      blocks[g * 8 + lane / 4] = scale;
+    const float total = WaveSum(first ? scale * static_cast<float>(sum) : 0.0F);
+    if (lane == 0)
+      sums[g] = total;
+    return;
+  }
 #pragma unroll
   for (int step = 16; step > 0; step /= 2)
     sum += __shfl_xor(sum, step, 32);
