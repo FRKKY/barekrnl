@@ -11,7 +11,7 @@ use barekrnl_hip::{
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
 
-use crate::device_weights::{Arena, Gdp, Mixer, Moe, Mqa, Relu2, mqa_rows};
+use crate::device_weights::{Arena, Gdp, Layers, Mixer, Moe, Mqa, Q8Slot, Relu2, mqa_rows};
 use crate::error::{Result, fail, invalid, launched};
 use crate::state_layout::{BlockState, KeyRows};
 
@@ -29,6 +29,12 @@ use super::{Engine, Session};
 
 /// Position from which a session's rows select keys without scoring them all.
 const FILTER_FROM: usize = 65_536;
+
+/// Most rows of a pass that prefetches: wider passes have no idle DRAM.
+const PREFETCH_ROWS: usize = 4;
+/// Bytes of the head of an input projection, and of what follows a GDP mixer.
+const PREFETCH_INPUT: usize = 4 << 20;
+const PREFETCH_TAIL: usize = 8 << 20;
 
 /// How the rows of a session's verification follow one another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,6 +79,7 @@ struct Side {
     start: Event,
     done: Event,
     latent: Event,
+    prefetch: Event,
 }
 
 /// A verification not accepted yet.
@@ -122,6 +129,7 @@ impl Steps {
                     start: Event::new()?,
                     done: Event::new()?,
                     latent: Event::new()?,
+                    prefetch: Event::new()?,
                 },
             },
             logits: stream.alloc_persistent(MAX_BATCH_ROWS * VOCAB)?,
@@ -246,6 +254,7 @@ impl Engine {
         let mut layers = StepLayers {
             lanes,
             rows,
+            il: 0,
             tree: tree.mode(),
             log: verify.is_some().then_some(&mut steps.log),
             sync: &mut steps.sync,
@@ -435,6 +444,14 @@ impl Engine {
     }
 }
 
+/// The matrix a block's mixer reads first.
+fn input_weights(mixer: &Mixer) -> Q8Slot {
+    match mixer {
+        Mixer::Gdp(gdp) => gdp.proj,
+        Mixer::Mqa(mqa) => mqa.proj,
+    }
+}
+
 /// The largest logit's token of each of `rows` rows (`Argmax`).
 pub(crate) fn argmax(
     m: &Model,
@@ -496,6 +513,8 @@ fn settle(
 struct StepLayers<'a, 's> {
     lanes: Vec<Lane<'s>>,
     rows: usize,
+    /// The block whose layers run.
+    il: usize,
     tree: u32,
     /// Of a verification: [`Steps::log`].
     log: Option<&'a mut DeviceBuffer<f32>>,
@@ -507,6 +526,7 @@ impl PassLayers for StepLayers<'_, '_> {
     const KIND: Kind = Kind::Step;
 
     fn mixer(&mut self, m: &Model, work: &mut Work, il: usize, mixer: &Mixer) -> Result<()> {
+        self.il = il;
         let mqa = match mixer {
             Mixer::Gdp(gdp) => return self.recurrence(m, work, il, gdp),
             Mixer::Mqa(mqa) => mqa,
@@ -523,20 +543,72 @@ impl PassLayers for StepLayers<'_, '_> {
     }
 
     fn relu2(&mut self, m: &Model, work: &mut Work, ffn: &Relu2) -> Result<()> {
-        relu2(m, &m.trunk.arena, work, self.work, ffn, self.rows)
+        relu2(m, &m.trunk.arena, work, self.work, ffn, self.rows)?;
+        self.prefetch_input(m)
     }
 
     fn moe(&mut self, m: &Model, work: &mut Work, moe: &Moe) -> Result<()> {
-        experts(m, &m.trunk.arena, work, self.work, moe, self.rows)
+        experts(m, &m.trunk.arena, work, self.work, moe, self.rows)?;
+        self.prefetch_input(m)
     }
 }
 
 impl StepLayers<'_, '_> {
+    /// The head of the next block's input projection, read while the main
+    /// stream makes that block's reads (`PrefetchInput`).
+    fn prefetch_input(&self, m: &Model) -> Result<()> {
+        match m.trunk.blocks.get(self.il + 1) {
+            Some(next) => self.prefetch(m, (input_weights(&next.mixer), PREFETCH_INPUT), None),
+            None => Ok(()),
+        }
+    }
+
+    /// Without routed experts, what follows a GDP mixer, read on the side
+    /// stream beside the recurrence (`PrefetchAfterGdp`).
+    fn prefetch_after_gdp(&self, m: &Model, gdp: &Gdp) -> Result<()> {
+        match m.trunk.blocks[self.il].ffn.as_ref().map(|ffn| &ffn.layers) {
+            Some(Layers::Moe { .. }) => Ok(()),
+            Some(Layers::Dense(ffn)) => self.prefetch(m, (ffn.up, PREFETCH_TAIL), None),
+            None => {
+                let next = m.trunk.blocks.get(self.il + 1);
+                let next = next.map(|next| (input_weights(&next.mixer), PREFETCH_INPUT));
+                self.prefetch(m, (gdp.out, PREFETCH_TAIL), next)
+            }
+        }
+    }
+
+    /// Queues the first bytes of the matrices on the side stream, to start
+    /// after the main stream's work so far. Nothing waits for it.
+    fn prefetch(
+        &self,
+        m: &Model,
+        (first, most): (Q8Slot, usize),
+        second: Option<(Q8Slot, usize)>,
+    ) -> Result<()> {
+        if self.rows > PREFETCH_ROWS {
+            return Ok(());
+        }
+        let head = |slot, most: usize| -> Result<DeviceSlice<'_, u8>> {
+            let qs = m.trunk.arena.q8(slot)?.qs;
+            Ok(qs.range(0..qs.len().min(most)))
+        };
+        let a = head(first, most)?;
+        let b = second.map(|(slot, most)| head(slot, most)).transpose()?;
+        let side = &self.work.side;
+        m.stream.record(&side.prefetch)?;
+        side.stream.wait_event(&side.prefetch)?;
+        let b_len = b.map_or(0, |b| b.len());
+        launched(k::prefetch(&side.stream, a, a.len(), b, b_len))
+    }
+
     /// A Gated DeltaProduct block. A verification leaves the sessions'
     /// states as they are and logs its rows.
     fn recurrence(&mut self, m: &Model, work: &mut Work, il: usize, gdp: &Gdp) -> Result<()> {
         let several = self.tree == 0 && self.lanes.len() > 1;
-        if !(several && self.recur_batch(m, work, il, gdp)?) {
+        if several && self.recur_batch(m, work, il, gdp)? {
+            // The projection is inside that launch: prefetch after it.
+            self.prefetch_after_gdp(m, gdp)?;
+        } else {
             self.recur_lanes(m, work, il, gdp)?;
         }
         let o = (work.phase.slice(work.mixer.o.all()), LD_GDP);
@@ -627,6 +699,7 @@ impl StepLayers<'_, '_> {
             None => work.phase.slice_mut(spans.proj.all()),
         };
         arena.q8(gdp.proj)?.mm(stream, Kind::Step, xa, (proj, ROW), n, STORE)?;
+        self.prefetch_after_gdp(m, gdp)?;
         for lane in &mut self.lanes {
             let BlockState::Gdp(state) = &mut lane.s.blocks[il] else {
                 return fail("session state of another model");
@@ -833,7 +906,7 @@ pub(crate) fn experts(
 ) -> Result<()> {
     const EXPERTS: u32 = sizes::EXPERTS as u32;
     let (stream, spans, n) = (&m.stream, work.ffn, rows as u32);
-    let Side { stream: side, start, done, latent: latent_done } = &step.side;
+    let Side { stream: side, start, done, latent: latent_done, .. } = &step.side;
     let fork = stream.fork(side, start, done)?;
     fork.lend(work.xs.allocation())?;
     fork.lend(work.xf.allocation())?;

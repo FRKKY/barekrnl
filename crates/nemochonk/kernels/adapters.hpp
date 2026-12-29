@@ -367,4 +367,10 @@ bool VisionMerge(const void* x, std::uint32_t cols, std::uint32_t rows,
 bool VisionGeluTanh(void* x, std::size_t n, hipStream_t stream);
 bool VisionWiden(const void* x, float* out, std::size_t n, hipStream_t stream);
 
+// --- adapters_heads.hip: hip/nemochonk_prefetch.hpp ----------------------------
+
+/// Reads `a`, then `b` (none if null), so the next launch finds them cached.
+bool Prefetch(const void* a, std::size_t a_bytes, const void* b,
+              std::size_t b_bytes, hipStream_t stream);
+
 }  // namespace gufo::models::nemochonk::flat

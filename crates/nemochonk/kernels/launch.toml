@@ -50,6 +50,9 @@ flags = ["-O3", "-Wno-unused-command-line-argument"]
 path = "crates/nemochonk/hip/nemochonk_mega_misc.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
+path = "crates/nemochonk/hip/nemochonk_prefetch.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
 path = "crates/nemochonk/hip/nemochonk_sparse_gemv.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
@@ -328,6 +331,20 @@ probes = [
   { n = 512, k = 3072, ldx = 3136, ldy = 512, rows = 45 },
   { n = 70, k = 64, ldx = 64, ldy = 70, rows = 1 },
 ]
+
+[[launcher]]
+name = "prefetch"
+cpp = "flat::Prefetch"
+returns = "supported"
+doc = "Loads `a`, then `b`, into the last-level cache. No value depends on it."
+params = [
+  { name = "a", kind = "in", elem = "bytes", len = "a_bytes" },
+  { name = "a_bytes", kind = "scalar", type = "usize" },
+  { name = "b", kind = "in", elem = "bytes", optional = true, len = "b_bytes" },
+  { name = "b_bytes", kind = "scalar", type = "usize" },
+]
+requires = ["a_bytes >= 1"]
+probes = [{ a_bytes = 4096, b_bytes = 0 }, { a_bytes = 65536, b_bytes = 4096, with = ["b"] }]
 
 [[launcher]]
 name = "col_gemv_q8"
