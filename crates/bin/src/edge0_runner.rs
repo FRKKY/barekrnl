@@ -190,6 +190,60 @@ fn upload_f16_bytes(rt: &HipRuntime, file: &File, info: &GgufTensorInfo, delta_s
     Ok(dev)
 }
 
+/// The loader multiplies these together; the limits keep every product inside 64 bits.
+fn check_sizes(c: &Edge0Cfg) -> Result<(), String> {
+    let small = [
+        c.hidden_size, c.hc_count, c.hc_lowrank, c.num_attention_heads, c.num_key_value_heads, c.head_dim,
+        c.top_k, c.expert_inter, c.shared_inter, c.latent_dim, c.linear_k_heads, c.linear_v_heads,
+        c.linear_dk, c.linear_dv, c.indexer_n_heads, c.indexer_head_dim,
+    ];
+    if small.iter().any(|&v| v == 0 || v > 1 << 16)
+        || c.num_hidden_layers > 1024
+        || c.latent_groups > 4096
+        || c.num_experts.max(c.vocab_size) > 1 << 22
+        || c.indexer_budget.max(c.max_position_embeddings) > 1 << 24
+    {
+        return Err("the model's sizes are zero or implausibly large".into());
+    }
+    // Fixed scratch arrays inside the kernels: `s_logits`, `s_top_id`, `s_vec`, `s_q`, `s_k`.
+    if c.num_experts > 1024
+        || c.top_k > 32.min(c.num_experts)
+        || c.head_dim > 256
+        || c.indexer_n_heads > 4
+        || c.indexer_head_dim > 128
+        || c.rotary_dim > c.head_dim.min(c.indexer_head_dim)
+        || c.linear_dk.max(c.linear_dv) > 128
+        || !c.hidden_size.is_multiple_of(32)
+        || !c.latent_dim.is_multiple_of(32)
+    {
+        return Err("the model is larger than the kernels' scratch memory".into());
+    }
+    Ok(())
+}
+
+/// A weight reads `dims[0]` values and writes `dims[1]`; both must fit their buffers,
+/// and its type must be one the kernel reads at its real size.
+fn check_weight(info: &GgufTensorInfo, max_in: usize, max_out: usize) -> Result<(), String> {
+    use GgmlType::*;
+    if !matches!(info.ggml_type, F32 | F16 | BF16 | Q8_0 | Q8_1 | Q8_K | Q6_K | Q4_K | IQ4_XS | IQ4_NL | MXFP4 | NVFP4) {
+        return Err(format!("tensor {}: type {:?} is not supported", info.name, info.ggml_type));
+    }
+    let (into, out) = (info.dims.first().copied().unwrap_or(0), info.dims.get(1).copied().unwrap_or(1));
+    if into > max_in || out > max_out {
+        return Err(format!("tensor {} is {into}x{out}, larger than its buffers ({max_in}x{max_out})", info.name));
+    }
+    Ok(())
+}
+
+/// An uploaded tensor the kernels read `need` values from.
+fn tensor<'a>(gguf: &'a GgufFile, name: &str, need: usize) -> Result<&'a GgufTensorInfo, String> {
+    let info = gguf.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
+    if info.dims.iter().product::<usize>() < need {
+        return Err(format!("tensor {name} has fewer than {need} values"));
+    }
+    Ok(info)
+}
+
 #[derive(Clone, Copy)]
 pub struct Edge0Cfg {
     pub hidden_size: usize,
@@ -374,13 +428,21 @@ impl Edge0Model {
             eos_token_id: eos,
             full_attn_interval: md_u("qwen4exp.full_attention_interval", 4),
         };
+        check_sizes(&cfg)?;
+        // What each buffer in `Edge0Session::new` holds, in values.
+        let (d, s, low) = (cfg.hidden_size, cfg.hc_count, cfg.hc_lowrank);
+        let (z, q_out) = (cfg.linear_v_heads * cfg.linear_dv, cfg.num_attention_heads * cfg.head_dim);
+        let qkv = 2 * cfg.linear_k_heads * cfg.linear_dk + z;
+        let kv = cfg.num_key_value_heads * cfg.head_dim;
+        let idx = cfg.indexer_head_dim;
+        let idx_qk = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * idx;
 
         let skeleton_slab = rt.alloc_registered_host_slab(payload_len)?;
         read_exact_at_chunked(&sk_file, skeleton_slab.host_ptr(), data_start as u64, payload_len)?;
         let token_embd_raw = read_tensor_bytes(&sk_file, embd_info)?;
         let sk_dev_base = skeleton_slab.dev_ptr();
 
-        let weight_ref = |name: &str| -> Result<GgufWeightRef, String> {
+        let weight_ref = |name: &str, max_in: usize, max_out: usize| -> Result<GgufWeightRef, String> {
             let info = gguf.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
             let rel = (info.data_offset as usize).checked_sub(data_start)
                 .ok_or_else(|| format!("tensor {name} before data_start"))?;
@@ -389,6 +451,7 @@ impl Edge0Model {
             }
             let in_dim = *info.dims.first().ok_or("dim0 missing")?;
             let out_dim = info.dims.get(1).copied().unwrap_or(1);
+            check_weight(info, max_in, max_out)?;
             Ok(GgufWeightRef {
                 ptr: sk_dev_base + rel as u64,
                 fmt: info.ggml_type.to_quant_format(),
@@ -398,24 +461,14 @@ impl Edge0Model {
         };
 
         let load_hc = |prefix: &str, has_inject: bool| -> Result<Edge0Hc, String> {
-            let norm_info = gguf.tensors.get(&format!("{prefix}_norm.weight")).ok_or("missing hc norm")?;
-            let norm_f32 = upload_f32_bytes(&rt, &sk_file, norm_info, false)?;
-            let down = weight_ref(&format!("{prefix}_down.weight"))?;
-            let up = weight_ref(&format!("{prefix}_up.weight"))?;
+            let norm_f32 = upload_f32_bytes(&rt, &sk_file, tensor(&gguf, &format!("{prefix}_norm.weight"), s * d)?, false)?;
+            let down = weight_ref(&format!("{prefix}_down.weight"), s * d, low)?;
+            let up = weight_ref(&format!("{prefix}_up.weight"), low, s * d)?;
             let inject = if has_inject {
-                weight_ref(&format!("{prefix}_inject.weight"))?
+                weight_ref(&format!("{prefix}_inject.weight"), s * d, s)?
             } else {
                 down
             };
-            // Each product writes `out_dim` floats into a buffer sized from the metadata.
-            let most = [
-                (&down, cfg.hc_lowrank),
-                (&inject, if has_inject { cfg.hc_count } else { cfg.hc_lowrank }),
-                (&up, cfg.hc_count.saturating_mul(cfg.hidden_size)),
-            ];
-            if most.iter().any(|(w, most)| w.out_dim > *most) {
-                return Err(format!("{prefix}: a weight has more rows than its buffer holds"));
-            }
             Ok(Edge0Hc {
                 norm_f32,
                 down,
@@ -425,7 +478,7 @@ impl Edge0Model {
         };
 
         let final_hc = load_hc("output_hc", false)?;
-        let lm_head = weight_ref("output.weight")?;
+        let lm_head = weight_ref("output.weight", d, cfg.vocab_size)?;
 
         let ple = if let Some(ref ple_path) = pack.ple_gguf_path {
             let tbl = PleFp8GgufTable::open(ple_path, &gguf)?;
@@ -438,17 +491,17 @@ impl Edge0Model {
                 })
                 .unwrap_or(1);
             let pfx = format!("blk.{target_layer}.ple");
-            let conv_i = gguf.tensors.get(&format!("{pfx}_conv1d.weight")).ok_or("missing ple_conv1d")?;
-            let nc_i = gguf.tensors.get(&format!("{pfx}_norm_conv.weight")).ok_or("missing ple_norm_conv")?;
-            let nk_i = gguf.tensors.get(&format!("{pfx}_norm_key.weight")).ok_or("missing ple_norm_key")?;
-            let nq_i = gguf.tensors.get(&format!("{pfx}_norm_query.weight")).ok_or("missing ple_norm_query")?;
+            let conv_i = tensor(&gguf, &format!("{pfx}_conv1d.weight"), 4 * s * d)?;
+            let nc_i = tensor(&gguf, &format!("{pfx}_norm_conv.weight"), s * d)?;
+            let nk_i = tensor(&gguf, &format!("{pfx}_norm_key.weight"), s * d)?;
+            let nq_i = tensor(&gguf, &format!("{pfx}_norm_query.weight"), s * d)?;
             let ple_eos = md_u("qwen4exp.ple.eos_token_id", 248044) as u32;
             Some(Edge0Ple {
                 target_layer,
                 eos_token_id: ple_eos,
                 table: tbl,
-                key_proj: weight_ref(&format!("{pfx}_key.weight"))?,
-                value_proj: weight_ref(&format!("{pfx}_value.weight"))?,
+                key_proj: weight_ref(&format!("{pfx}_key.weight"), d, s * d)?,
+                value_proj: weight_ref(&format!("{pfx}_value.weight"), d, d)?,
                 conv1d_f16: upload_f16_bytes(&rt, &sk_file, conv_i, false)?,
                 norm_conv_f16: upload_f16_bytes(&rt, &sk_file, nc_i, true)?,
                 norm_key_f16: upload_f16_bytes(&rt, &sk_file, nk_i, true)?,
@@ -485,28 +538,29 @@ impl Edge0Model {
             let is_qsa = cfg.full_attn_interval > 0 && (l % cfg.full_attn_interval) == (cfg.full_attn_interval - 1);
             let attn = if is_qsa {
                 Edge0Attn::Qsa {
-                    q_proj: weight_ref(&format!("{pfx}.attn_q.weight"))?,
-                    k_proj: weight_ref(&format!("{pfx}.attn_k.weight"))?,
-                    v_proj: weight_ref(&format!("{pfx}.attn_v.weight"))?,
-                    o_proj: weight_ref(&format!("{pfx}.attn_output.weight"))?,
-                    idx_q_proj: weight_ref(&format!("{pfx}.indexer.q_proj.weight"))?,
-                    idx_k_proj: weight_ref(&format!("{pfx}.indexer.k_proj.weight"))?,
-                    q_norm_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.attn_q_norm.weight")).ok_or("missing q_norm")?, true)?,
-                    k_norm_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.attn_k_norm.weight")).ok_or("missing k_norm")?, true)?,
-                    idx_q_norm_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.indexer.q_norm.weight")).ok_or("missing idx q_norm")?, true)?,
-                    idx_k_norm_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.indexer.k_norm.weight")).ok_or("missing idx k_norm")?, true)?,
+                    q_proj: weight_ref(&format!("{pfx}.attn_q.weight"), d, 2 * q_out)?,
+                    k_proj: weight_ref(&format!("{pfx}.attn_k.weight"), d, kv)?,
+                    v_proj: weight_ref(&format!("{pfx}.attn_v.weight"), d, kv)?,
+                    o_proj: weight_ref(&format!("{pfx}.attn_output.weight"), z.max(q_out), d)?,
+                    idx_q_proj: weight_ref(&format!("{pfx}.indexer.q_proj.weight"), d, idx_qk)?,
+                    idx_k_proj: weight_ref(&format!("{pfx}.indexer.k_proj.weight"), d, idx_qk - cfg.indexer_n_heads * idx)?,
+                    q_norm_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.attn_q_norm.weight"), cfg.head_dim)?, true)?,
+                    k_norm_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.attn_k_norm.weight"), cfg.head_dim)?, true)?,
+                    idx_q_norm_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.indexer.q_norm.weight"), idx)?, true)?,
+                    idx_k_norm_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.indexer.k_norm.weight"), idx)?, true)?,
                 }
             } else {
+                let qkv_proj = weight_ref(&format!("{pfx}.attn_qkv.weight"), d, qkv)?;
                 Edge0Attn::Gdn {
-                    qkv_proj: weight_ref(&format!("{pfx}.attn_qkv.weight"))?,
-                    z_proj: weight_ref(&format!("{pfx}.attn_gate.weight"))?,
-                    out_proj: weight_ref(&format!("{pfx}.ssm_out.weight"))?,
-                    alpha_proj: weight_ref(&format!("{pfx}.ssm_alpha.weight"))?,
-                    beta_proj: weight_ref(&format!("{pfx}.ssm_beta.weight"))?,
-                    conv1d_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.ssm_conv1d.weight")).ok_or("missing ssm_conv1d")?, false)?,
-                    a_log_bf16: upload_ssm_a_as_alog_bf16(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.ssm_a")).ok_or("missing ssm_a")?)?,
-                    dt_bias_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.ssm_dt.bias")).ok_or("missing ssm_dt")?, false)?,
-                    norm_bf16: upload_bf16_bytes(&rt, &sk_file, gguf.tensors.get(&format!("{pfx}.ssm_norm.weight")).ok_or("missing ssm_norm")?, false)?,
+                    qkv_proj,
+                    z_proj: weight_ref(&format!("{pfx}.attn_gate.weight"), d, z)?,
+                    out_proj: weight_ref(&format!("{pfx}.ssm_out.weight"), z.max(q_out), d)?,
+                    alpha_proj: weight_ref(&format!("{pfx}.ssm_alpha.weight"), d, cfg.linear_v_heads)?,
+                    beta_proj: weight_ref(&format!("{pfx}.ssm_beta.weight"), d, cfg.linear_v_heads)?,
+                    conv1d_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.ssm_conv1d.weight"), 4 * qkv_proj.out_dim)?, false)?,
+                    a_log_bf16: upload_ssm_a_as_alog_bf16(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.ssm_a"), cfg.linear_v_heads)?)?,
+                    dt_bias_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.ssm_dt.bias"), cfg.linear_v_heads)?, false)?,
+                    norm_bf16: upload_bf16_bytes(&rt, &sk_file, tensor(&gguf, &format!("{pfx}.ssm_norm.weight"), cfg.linear_dv)?, false)?,
                 }
             };
 
@@ -530,7 +584,13 @@ impl Edge0Model {
             read_exact_at_chunked(&exp_file, expert_slab.host_ptr(), expert_meta.offset, layer_exp_bytes)?;
 
             let lbl_start = l * cfg.num_experts;
-            let lbl_slice = &pack.labels[lbl_start..lbl_start + cfg.num_experts];
+            let lbl_slice: Vec<i32> = pack
+                .labels
+                .get(lbl_start..lbl_start + cfg.num_experts)
+                .ok_or("labels.bin is too short")?
+                .iter()
+                .map(|&g| g.max(0))
+                .collect();
             let labels_dev = HipDevBuf::alloc(rt.api.clone(), lbl_slice.len() * 4)?;
             let lbl_bytes = unsafe { std::slice::from_raw_parts(lbl_slice.as_ptr() as *const u8, lbl_slice.len() * 4) };
             labels_dev.upload(lbl_bytes)?;
@@ -541,11 +601,11 @@ impl Edge0Model {
                 attn_hc,
                 ffn_hc,
                 attn,
-                router_w: weight_ref(&format!("{pfx}.ffn_gate_inp.weight"))?,
-                shared_gate_inp: weight_ref(&format!("{pfx}.ffn_gate_inp_shexp.weight"))?,
-                shared_gate: weight_ref(&format!("{pfx}.ffn_gate_shexp.weight"))?,
-                shared_up: weight_ref(&format!("{pfx}.ffn_up_shexp.weight"))?,
-                shared_down: weight_ref(&format!("{pfx}.ffn_down_shexp.weight"))?,
+                router_w: weight_ref(&format!("{pfx}.ffn_gate_inp.weight"), d, cfg.num_experts)?,
+                shared_gate_inp: weight_ref(&format!("{pfx}.ffn_gate_inp_shexp.weight"), d, 1)?,
+                shared_gate: weight_ref(&format!("{pfx}.ffn_gate_shexp.weight"), d, cfg.shared_inter)?,
+                shared_up: weight_ref(&format!("{pfx}.ffn_up_shexp.weight"), d, cfg.shared_inter)?,
+                shared_down: weight_ref(&format!("{pfx}.ffn_down_shexp.weight"), cfg.shared_inter, d)?,
                 expert_slab,
                 expert_meta,
                 d_q8_ptr,
@@ -1296,5 +1356,44 @@ impl Edge0Session {
         };
         self.logits_buf.download(bytes)?;
         Ok(logits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_must_fit_the_kernels() {
+        let real = Edge0Cfg {
+            hidden_size: 2560, hc_count: 4, hc_lowrank: 320, num_hidden_layers: 48, num_attention_heads: 24,
+            num_key_value_heads: 2, head_dim: 256, rotary_dim: 64, rope_theta: 1e7, rms_norm_eps: 1e-6,
+            num_experts: 512, top_k: 10, expert_inter: 640, shared_inter: 640, latent_dim: 1792, latent_groups: 64,
+            linear_k_heads: 16, linear_v_heads: 48, linear_dk: 128, linear_dv: 128, indexer_n_heads: 4,
+            indexer_kv_heads: 1, indexer_head_dim: 128, indexer_budget: 2048, indexer_compress_ratio: 4,
+            vocab_size: 248320, max_position_embeddings: 262144, eos_token_id: 0, full_attn_interval: 4,
+        };
+        assert!(check_sizes(&real).is_ok());
+        assert!(check_sizes(&Edge0Cfg { num_experts: 2048, ..real }).is_err());
+        assert!(check_sizes(&Edge0Cfg { top_k: 33, ..real }).is_err());
+        assert!(check_sizes(&Edge0Cfg { linear_dk: 129, ..real }).is_err());
+        assert!(check_sizes(&Edge0Cfg { indexer_n_heads: 5, ..real }).is_err());
+        assert!(check_sizes(&Edge0Cfg { hidden_size: 1 << 17, ..real }).is_err());
+    }
+
+    #[test]
+    fn a_weight_must_fit_its_buffers() {
+        let mut info = GgufTensorInfo {
+            name: "w".into(),
+            dims: vec![64, 8],
+            ggml_type: GgmlType::Q8_0,
+            data_offset: 0,
+            byte_len: 0,
+        };
+        assert!(check_weight(&info, 64, 8).is_ok());
+        assert!(check_weight(&info, 63, 8).is_err());
+        assert!(check_weight(&info, 64, 7).is_err());
+        info.ggml_type = GgmlType::Q2_K;
+        assert!(check_weight(&info, 64, 8).is_err());
     }
 }
