@@ -407,6 +407,15 @@ impl Edge0Model {
             } else {
                 down
             };
+            // Each product writes `out_dim` floats into a buffer sized from the metadata.
+            let most = [
+                (&down, cfg.hc_lowrank),
+                (&inject, if has_inject { cfg.hc_count } else { cfg.hc_lowrank }),
+                (&up, cfg.hc_count.saturating_mul(cfg.hidden_size)),
+            ];
+            if most.iter().any(|(w, most)| w.out_dim > *most) {
+                return Err(format!("{prefix}: a weight has more rows than its buffer holds"));
+            }
             Ok(Edge0Hc {
                 norm_f32,
                 down,
