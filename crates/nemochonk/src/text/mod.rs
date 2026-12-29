@@ -7,6 +7,7 @@ pub mod chat_template;
 pub mod gguf_meta;
 pub mod json;
 pub mod pretokenizer;
+pub mod reply;
 pub mod tokenizer;
 pub mod unicode;
 mod unicode_tables;

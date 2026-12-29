@@ -1,4 +1,9 @@
 rusty-gufo
+
+[barekrnl: copied as published. THIRD_PARTY_NOTICES.md and
+licenses/strix-halo-llamacpp.txt, named below, are in rusty-gufo
+(https://github.com/mduka/rusty-gufo at ab5af3f) and were not copied here.]
+
 Copyright (c) 2026 gufo contributors
 Copyright (c) 2026 rusty-gufo contributors
 

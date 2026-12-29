@@ -5,9 +5,11 @@
 //! to eight.
 
 mod block;
+mod lookup;
 mod mtp;
 mod ops;
 mod parts;
+mod planner;
 mod prefill;
 mod scratch;
 mod step;
@@ -32,10 +34,9 @@ use mtp::{Drafts, MtpHead};
 use prefill::{PausedPass, Prompt};
 use step::Steps;
 
-pub(crate) use parts::Part;
-
 pub use block::InputRows;
 pub use mtp::{DRAFT_DEPTH, DRAFT_GATE, DraftPick, LOOKUP_DEPTH, MAX_DRAFT_TOP, SHORTLIST};
+pub use parts::Saved;
 pub use prefill::{Checkpoints, MAX_PASS_CHECKPOINTS, PassCall, Prefill, Progress};
 pub use scratch::{MAX_BATCH, MAX_BATCH_ROWS, MAX_VERIFY_ROWS, NARROW_PASS_ROWS, PASS_ROWS};
 pub use step::Tree;

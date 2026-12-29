@@ -83,10 +83,36 @@ bool LayerNorm(const float* x, std::uint32_t ldx, const float* w,
 bool Add(const float* a, const float* b, float* out, std::size_t n,
          hipStream_t stream);
 
-/// GdpConv of the 16896 channels; `tree_mode` 1 and 2 take 4 rows and `snap`.
+/// GdpDecodeFused: conv, prep, recurrence and gated norm of one session's
+/// rows. With `delta` (a verification) hist and state stay as they are and
+/// proj, conv, g and delta are the rows' log for GdpSettle. `sync` is 26
+/// zeroed words, which the launch leaves zeroed.
+bool GdpDecodeFused(const float* proj, std::uint32_t ld_proj, float* hist,
+                    const float* w, float* conv, std::uint32_t rows,
+                    std::uint32_t tree_mode, const float* a,
+                    const float* dt_bias, float* beta, float* g, float* state,
+                    float* out, std::uint32_t ldo, const float* norm, float eps,
+                    std::uint32_t* sync, float* delta, hipStream_t stream);
+/// GdpBatchMega: the projection of all rows and GdpDecodeFused of every
+/// session in one launch. Session l has the next lane_rows[l] rows. Chains
+/// only; false for shapes the kernel leaves to separate launches. `sync` is
+/// 59 zeroed words, which the launch leaves zeroed.
+bool GdpBatchMega(const void* qs, const void* d, std::uint32_t k,
+                  std::uint32_t ldq, const float* x, std::uint32_t ldx,
+                  float* proj, float* const* hist, float* const* state,
+                  const std::uint32_t* lane_rows, std::uint32_t lanes,
+                  std::uint32_t rows, const float* w, float* conv,
+                  const float* a, const float* dt_bias, float* beta, float* g,
+                  float* out, std::uint32_t ldo, const float* norm, float eps,
+                  std::uint32_t* sync, float* delta, hipStream_t stream);
+/// Applies n logged rows, row0 + nibble i of `path`, to every block's state
+/// and history. A block's log is 16 rows of proj, of conv, of delta, of g.
+bool GdpSettle(float* const* state, float* const* hist, std::uint32_t count,
+               const float* log, std::uint32_t row0, std::uint32_t n,
+               std::uint32_t path, hipStream_t stream);
+/// GdpConv of the 16896 channels.
 bool GdpConv(const float* x, std::uint32_t ldx, float* hist, const float* w,
-             float* out, std::uint32_t rows, float* snap,
-             std::uint32_t tree_mode, hipStream_t stream);
+             float* out, std::uint32_t rows, hipStream_t stream);
 /// GdpConvCapture after the ascending rows capture_rows[0 .. captures).
 bool GdpConvCapture(const float* x, std::uint32_t ldx, const float* hist,
                     const std::uint32_t* capture_rows, float* const* dst,
@@ -96,8 +122,12 @@ bool GdpPrep(const float* proj, std::uint32_t ld_proj, std::uint32_t alpha_off,
              std::uint32_t beta_off, const float* a, const float* dt_bias,
              float* beta, float* g, std::uint32_t rows, hipStream_t stream);
 bool GdpRecur(float* state, const float* conv_out, const float* beta,
-              const float* g, float* out, std::uint32_t rows, float* snap,
-              std::uint32_t ldo, std::uint32_t tree_mode, hipStream_t stream);
+              const float* g, float* out, std::uint32_t rows,
+              std::uint32_t ldo, hipStream_t stream);
+/// The same values for prompt passes (GdpRecurPrefill).
+bool GdpRecurPrefill(float* state, const float* conv_out, const float* beta,
+                     const float* g, float* out, std::uint32_t rows,
+                     std::uint32_t ldo, hipStream_t stream);
 bool GdpRecurCaptured(float* state, const float* conv_out, const float* beta,
                       const float* g, float* out, std::uint32_t rows,
                       std::uint32_t ldo, const std::uint32_t* capture_rows,
@@ -251,12 +281,18 @@ bool AttentionPrefillSparse(const float* q, std::uint32_t ldq,
 // --- adapters_heads.hip: hip/nemochonk_{draft_head,head_screen,sparse_gemv}
 // ---
 
+bool ColumnEnergy(const void* qs, const void* d, std::uint32_t n,
+                  std::uint32_t k, std::uint32_t ldq, float* energy,
+                  hipStream_t stream);
+/// The signs of the kSignDims columns `dims`.
 bool BuildSignMatrix(const void* qs, const void* d, std::uint32_t n,
-                     std::uint32_t k, std::uint32_t ldq, std::uint32_t* bits,
+                     std::uint32_t k, std::uint32_t ldq,
+                     const std::int32_t* dims, std::uint32_t* bits,
                      float* scale, hipStream_t stream);
 /// SignScoresChunkTop over the 3072-wide sign matrix.
 bool SignScoresChunkTop(const std::uint32_t* bits, const float* scale,
-                        std::uint32_t n, const float* x,
+                        const std::int32_t* dims, std::uint32_t n,
+                        const float* x,
                         std::uint32_t per_chunk, std::int32_t* ids,
                         hipStream_t stream);
 bool GatherGemvQ8(const void* qs, const void* d, std::uint32_t k,
@@ -265,20 +301,33 @@ bool GatherGemvQ8(const void* qs, const void* d, std::uint32_t k,
 bool ShortlistPick(const float* logits, const std::int32_t* ids,
                    std::uint32_t m, std::int32_t* token, float* prob,
                    hipStream_t stream);
+/// SignScoresChunkTop and GatherGemvQ8 for `lanes` rows, x + l ldx of row l;
+/// its ids and logits follow those of the row before.
+bool SignScoresChunkTopLanes(const std::uint32_t* bits, const float* scale,
+                             const std::int32_t* dims, std::uint32_t n,
+                             const float* x, std::uint32_t ldx,
+                             std::uint32_t lanes, std::uint32_t per_chunk,
+                             std::int32_t* ids, hipStream_t stream);
+bool GatherGemvQ8Lanes(const void* qs, const void* d, std::uint32_t k,
+                       std::uint32_t ldq, const std::int32_t* rows,
+                       std::uint32_t m, const float* x, std::uint32_t ldx,
+                       std::uint32_t lanes, float* y, hipStream_t stream);
 /// MapIds; an index outside [0, m) (TopRow's 0x7FFFFFFF for a row with fewer
 /// than k non-NaN values) maps as 0.
 bool MapIds(const std::int32_t* table, std::uint32_t m, std::int32_t* idx,
             std::uint32_t k, hipStream_t stream);
 
+/// BuildScreen into `sketch`, and its four slacks to the device's `slack`;
+/// waits. False when the head has no usable sketch.
 bool BuildScreen(const void* qs8, const void* d8, std::uint32_t n,
-                 std::uint32_t k, std::uint32_t ldq, void* qs, void* d,
-                 float* c, hipStream_t stream);
+                 std::uint32_t k, std::uint32_t ldq, std::uint32_t* sketch,
+                 float* slack, hipStream_t stream);
 bool ScreenHead(const void* qs8, const void* d8, std::uint32_t n,
-                std::uint32_t k, std::uint32_t ldq, const void* qs,
-                const void* d, const float* c, const float* x,
-                std::uint32_t ldx, float* logits, std::uint32_t ldy,
-                std::uint32_t rows, void* scratch, float margin,
-                hipStream_t stream);
+                std::uint32_t k, std::uint32_t ldq, const std::uint32_t* sketch,
+                float slack0, float slack1, float slack2, float slack3,
+                const float* x, std::uint32_t ldx, float* logits,
+                std::uint32_t ldy, std::uint32_t rows, void* scratch,
+                float margin, hipStream_t stream);
 
 bool BuildColQ8(const void* qs8, const void* d8, std::uint32_t n,
                 std::uint32_t k, std::uint32_t ldq, void* qs, void* d,

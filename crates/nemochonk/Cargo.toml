@@ -13,6 +13,7 @@ barekrnl-hip.workspace = true
 barekrnl-json.workspace = true
 barekrnl-mem.workspace = true
 barekrnl-nemochonk-kernels.workspace = true
+barekrnl-score.workspace = true
 clap.workspace = true
 
 [build-dependencies]

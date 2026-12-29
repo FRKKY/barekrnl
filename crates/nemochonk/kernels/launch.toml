@@ -38,6 +38,18 @@ flags = ["-O3", "-Wno-unused-command-line-argument"]
 path = "crates/nemochonk/kernels/adapters_prefill.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
+path = "crates/nemochonk/hip/nemochonk_gdp_prefill.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/nemochonk/hip/nemochonk_gdp_settle.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/nemochonk/hip/nemochonk_mega_batch.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
+path = "crates/nemochonk/hip/nemochonk_mega_misc.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+[[source]]
 path = "crates/nemochonk/hip/nemochonk_sparse_gemv.hip"
 flags = ["-O3", "-Wno-unused-command-line-argument"]
 [[source]]
@@ -173,39 +185,55 @@ requires = ["n >= 4", "n % 4 == 0", "k >= 512", "k % 512 == 0", "ldq >= k"]
 probes = [{ n = 3072, k = 512, ldq = 512 }, { n = 12, k = 1024, ldq = 1280 }]
 
 [[launcher]]
-name = "build_sign_matrix"
-cpp = "flat::BuildSignMatrix"
+name = "column_energy"
+cpp = "flat::ColumnEnergy"
 returns = "supported"
-doc = "The signs of a Q8 matrix, word-major `bits[k / 32][n]` (bit i of word w: weight 32 w + i is >= 0), and each row's mean absolute weight."
+doc = "The energy of each of a Q8 matrix's k columns, over every 16th row."
 params = [
   { name = "qs", kind = "in", elem = "bytes", len = "(n - 1) * ldq + k" },
   { name = "d", kind = "in", elem = "f16", len = "n * (k / 32)" },
   { name = "n", kind = "scalar", type = "u32" },
   { name = "k", kind = "scalar", type = "u32" },
   { name = "ldq", kind = "scalar", type = "u32" },
-  { name = "bits", kind = "out", elem = "u32", len = "n * (k / 32)" },
-  { name = "scale", kind = "out", elem = "f32", len = "n" },
+  { name = "energy", kind = "out", elem = "f32", len = "k" },
 ]
 requires = ["n >= 1", "k >= 32", "k % 32 == 0", "ldq >= k"]
 probes = [{ n = 2050, k = 3072, ldq = 3328 }]
 
 [[launcher]]
+name = "build_sign_matrix"
+cpp = "flat::BuildSignMatrix"
+returns = "supported"
+doc = "The signs of the 1536 columns `dims` of a Q8 matrix, word-major `bits[48][n]` (bit i of word w: weight dims[32 w + i] is >= 0), and each row's mean absolute kept weight."
+params = [
+  { name = "qs", kind = "in", elem = "bytes", len = "(n - 1) * ldq + k" },
+  { name = "d", kind = "in", elem = "f16", len = "n * (k / 32)" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ldq", kind = "scalar", type = "u32" },
+  { name = "dims", kind = "indices", signed = true, len = "1536", below = "k" },
+  { name = "bits", kind = "out", elem = "u32", len = "n * 48" },
+  { name = "scale", kind = "out", elem = "f32", len = "n" },
+]
+requires = ["n >= 1", "k >= 1536", "k % 32 == 0", "ldq >= k"]
+probes = [{ n = 2050, k = 3072, ldq = 3328, dims = 8 }]
+
+[[launcher]]
 name = "build_screen"
 cpp = "flat::BuildScreen"
 returns = "supported"
-doc = "The Q4 screen of a Q8 matrix for screen_head: nibble rows `qs[n][k / 2]`, scales `d[n][k / 32]` and each row's bound coefficient `c[n]`."
+doc = "The two-bit sketch of a Q8 matrix for screen_head: sign planes `[2][n][96]` and two scales a row, and the four slacks of its bounds. Waits."
 params = [
   { name = "qs8", kind = "in", elem = "bytes", len = "(n - 1) * ldq + k" },
   { name = "d8", kind = "in", elem = "f16", len = "n * (k / 32)" },
   { name = "n", kind = "scalar", type = "u32" },
   { name = "k", kind = "scalar", type = "u32" },
   { name = "ldq", kind = "scalar", type = "u32" },
-  { name = "qs", kind = "out", elem = "bytes", len = "n * (k / 2)" },
-  { name = "d", kind = "out", elem = "f16", len = "n * (k / 32)" },
-  { name = "c", kind = "out", elem = "f32", len = "n" },
+  { name = "sketch", kind = "out", elem = "u32", len = "n * 194" },
+  { name = "slack", kind = "out", elem = "f32", len = "4" },
 ]
-requires = ["n >= 1", "k >= 1024", "k % 1024 == 0", "k <= 4096", "ldq >= k"]
-probes = [{ n = 70, k = 3072, ldq = 3328 }]
+requires = ["n >= 256", "n % 256 == 0", "k == 3072", "ldq >= k"]
+probes = [{ n = 512, k = 3072, ldq = 3328 }]
 
 
 # --- Decode projections ---------------------------------------------------------
@@ -565,10 +593,95 @@ probes = [{ count = 3, floats = [4, 196608, 50688] }]
 # --- Gated delta-product mixer --------------------------------------------------
 
 [[launcher]]
+name = "gdp_decode_fused"
+cpp = "flat::GdpDecodeFused"
+returns = "supported"
+doc = "gdp_conv, gdp_prep, gdp_recur and gdp_gate_norm of one session's step rows in one launch. With `delta` (a verification) `hist` and `state` stay as they are before the rows, and proj, conv, g and delta are the rows' log for gdp_settle. `sync` must be zeroed; the launch leaves it zeroed."
+params = [
+  { name = "proj", kind = "in", elem = "f32", len = "(rows - 1) * ld_proj + 18528" },
+  { name = "ld_proj", kind = "scalar", type = "u32" },
+  { name = "hist", kind = "inout", elem = "f32", len = "50688" },
+  { name = "w", kind = "in", elem = "f32", len = "67584" },
+  { name = "conv", kind = "out", elem = "f32", len = "rows * 16896" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "tree_mode", kind = "scalar", type = "u32" },
+  { name = "a", kind = "in", elem = "f32", len = "24" },
+  { name = "dt_bias", kind = "in", elem = "f32", len = "24" },
+  { name = "beta", kind = "out", elem = "f32", len = "rows * 72" },
+  { name = "g", kind = "out", elem = "f32", len = "rows * 24" },
+  { name = "state", kind = "inout", elem = "f32", len = "196608" },
+  { name = "out", kind = "out", elem = "f32", len = "(rows - 1) * ldo + 1536" },
+  { name = "ldo", kind = "scalar", type = "u32" },
+  { name = "norm", kind = "in", elem = "f32", len = "1536" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "sync", kind = "inout", elem = "u32", len = "26" },
+  { name = "delta", kind = "out", elem = "f32", optional = true, len = "rows * 4608" },
+]
+requires = ["rows >= 1", "rows <= 16", "ld_proj >= 18528", "ldo >= 1536", "tree_mode <= 2"]
+probes = [
+  { ld_proj = 18528, rows = 1, tree_mode = 0, ldo = 1600, eps = 1e-6, sync = 0 },
+  { ld_proj = 18528, rows = 4, tree_mode = 2, ldo = 1600, eps = 1e-6, sync = 0, with = ["delta"] },
+]
+
+[[launcher]]
+name = "gdp_batch"
+cpp = "flat::GdpBatchMega"
+returns = "supported"
+doc = "The GDP projection of all rows and gdp_decode_fused of every session in one launch. Session l has the next lane_rows[l] rows, a chain. `delta` and `sync` as for gdp_decode_fused."
+params = [
+  { name = "qs", kind = "in", elem = "bytes", len = "18527 * ldq + k" },
+  { name = "d", kind = "in", elem = "f16", len = "18528 * (k / 32)" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ldq", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(rows - 1) * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "proj", kind = "out", elem = "f32", len = "rows * 18528" },
+  { name = "hist", kind = "inout", elem = "f32", list = "lanes", len = "50688" },
+  { name = "state", kind = "inout", elem = "f32", list = "lanes", len = "196608" },
+  { name = "lane_rows", kind = "scalar", type = "u32", list = "lanes" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "67584" },
+  { name = "conv", kind = "out", elem = "f32", len = "rows * 16896" },
+  { name = "a", kind = "in", elem = "f32", len = "24" },
+  { name = "dt_bias", kind = "in", elem = "f32", len = "24" },
+  { name = "beta", kind = "out", elem = "f32", len = "rows * 72" },
+  { name = "g", kind = "out", elem = "f32", len = "rows * 24" },
+  { name = "out", kind = "out", elem = "f32", len = "(rows - 1) * ldo + 1536" },
+  { name = "ldo", kind = "scalar", type = "u32" },
+  { name = "norm", kind = "in", elem = "f32", len = "1536" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "sync", kind = "inout", elem = "u32", len = "59" },
+  { name = "delta", kind = "out", elem = "f32", optional = true, len = "rows * 4608" },
+]
+requires = ["rows >= 1", "rows <= 16", "lanes >= 1", "lanes <= 16", "k >= 512", "k % 512 == 0", "ldq >= k", "ldx >= k", "ldo >= 1536"]
+probes = [
+  { k = 3072, ldq = 3328, ldx = 3136, lanes = 2, rows = 2, lane_rows = [1, 1], ldo = 1600, eps = 1e-6, sync = 0 },
+  { k = 3072, ldq = 3328, ldx = 3136, lanes = 2, rows = 5, lane_rows = [3, 2], ldo = 1600, eps = 1e-6, sync = 0, with = ["delta"] },
+]
+
+[[launcher]]
+name = "gdp_settle"
+cpp = "flat::GdpSettle"
+returns = "supported"
+doc = "Moves every block's state and history past `n` rows of a verification's log: rows row0 + nibble i of `path`, in that order."
+params = [
+  { name = "state", kind = "inout", elem = "f32", list = "count", len = "196608" },
+  { name = "hist", kind = "inout", elem = "f32", list = "count", len = "50688" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "log", kind = "in", elem = "f32", len = "count * 640896" },
+  { name = "row0", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "path", kind = "scalar", type = "u32" },
+]
+requires = ["count >= 1", "count <= 64", "n >= 1", "n <= 8", "row0 <= 15"]
+probes = [{ count = 2, row0 = 1, n = 2, path = 16 }]
+
+[[launcher]]
 name = "gdp_conv"
 cpp = "flat::GdpConv"
 returns = "supported"
-doc = "Causal depthwise conv (width 4) of the 16896 channels with the history `hist` (oldest first, moved on), SiLU, and the L2 norm of the q and k rows. `snap` receives the history after every row but the last; `tree_mode` needs it (row 3 continues from its parent's)."
+doc = "Causal depthwise conv (width 4) of the 16896 channels with the history `hist` (oldest first, moved on), SiLU, and the L2 norm of the q and k rows."
 params = [
   { name = "x", kind = "in", elem = "f32", len = "(rows - 1) * ldx + 16896" },
   { name = "ldx", kind = "scalar", type = "u32" },
@@ -576,14 +689,11 @@ params = [
   { name = "w", kind = "in", elem = "f32", len = "67584" },
   { name = "out", kind = "out", elem = "f32", len = "rows * 16896" },
   { name = "rows", kind = "scalar", type = "u32" },
-  { name = "snap", kind = "out", elem = "f32", optional = true, len = "(rows - 1) * 50688" },
-  { name = "tree_mode", kind = "scalar", type = "u32" },
 ]
-requires = ["rows >= 1", "ldx >= 16896", "tree_mode <= 2"]
+requires = ["rows >= 1", "ldx >= 16896"]
 probes = [
-  { ldx = 18528, rows = 1, tree_mode = 0 },
-  { ldx = 18528, rows = 4, tree_mode = 2, with = ["snap"] },
-  { ldx = 16896, rows = 70, tree_mode = 0 },
+  { ldx = 18528, rows = 1 },
+  { ldx = 16896, rows = 70 },
 ]
 
 [[launcher]]
@@ -626,7 +736,7 @@ probes = [{ ld_proj = 18528, alpha_off = 18432, beta_off = 18456, rows = 3 }]
 name = "gdp_recur"
 cpp = "flat::GdpRecur"
 returns = "supported"
-doc = "The delta-product recurrence over `rows` tokens on `state`: out rows of 1536. `snap` receives the state after every row but the last; `tree_mode` needs it."
+doc = "The delta-product recurrence over `rows` tokens on `state`: out rows of 1536."
 params = [
   { name = "state", kind = "inout", elem = "f32", len = "196608" },
   { name = "conv_out", kind = "in", elem = "f32", len = "rows * 16896" },
@@ -634,15 +744,32 @@ params = [
   { name = "g", kind = "in", elem = "f32", len = "rows * 24" },
   { name = "out", kind = "out", elem = "f32", len = "(rows - 1) * ldo + 1536" },
   { name = "rows", kind = "scalar", type = "u32" },
-  { name = "snap", kind = "out", elem = "f32", optional = true, len = "(rows - 1) * 196608" },
   { name = "ldo", kind = "scalar", type = "u32" },
-  { name = "tree_mode", kind = "scalar", type = "u32" },
 ]
-requires = ["rows >= 1", "ldo >= 1536", "tree_mode <= 2"]
+requires = ["rows >= 1", "ldo >= 1536"]
 probes = [
-  { rows = 1, ldo = 1600, tree_mode = 0 },
-  { rows = 4, ldo = 1600, tree_mode = 1, with = ["snap"] },
-  { rows = 13, ldo = 1536, tree_mode = 0 },
+  { rows = 1, ldo = 1600 },
+  { rows = 13, ldo = 1536 },
+]
+
+[[launcher]]
+name = "gdp_recur_prefill"
+cpp = "flat::GdpRecurPrefill"
+returns = "supported"
+doc = "gdp_recur for prompt passes: the same values."
+params = [
+  { name = "state", kind = "inout", elem = "f32", len = "196608" },
+  { name = "conv_out", kind = "in", elem = "f32", len = "rows * 16896" },
+  { name = "beta", kind = "in", elem = "f32", len = "rows * 72" },
+  { name = "g", kind = "in", elem = "f32", len = "rows * 24" },
+  { name = "out", kind = "out", elem = "f32", len = "(rows - 1) * ldo + 1536" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "ldo", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "ldo >= 1536"]
+probes = [
+  { rows = 1, ldo = 1600 },
+  { rows = 13, ldo = 1536 },
 ]
 
 [[launcher]]
@@ -1189,22 +1316,24 @@ params = [
   { name = "n", kind = "scalar", type = "u32" },
   { name = "k", kind = "scalar", type = "u32" },
   { name = "ldq", kind = "scalar", type = "u32" },
-  { name = "qs", kind = "in", elem = "bytes", len = "n * (k / 2)" },
-  { name = "d", kind = "in", elem = "f16", len = "n * (k / 32)" },
-  { name = "c", kind = "in", elem = "f32", len = "n" },
+  { name = "sketch", kind = "in", elem = "u32", len = "n * 194" },
+  { name = "slack0", kind = "scalar", type = "f32" },
+  { name = "slack1", kind = "scalar", type = "f32" },
+  { name = "slack2", kind = "scalar", type = "f32" },
+  { name = "slack3", kind = "scalar", type = "f32" },
   { name = "x", kind = "in", elem = "f32", len = "(rows - 1) * ldx + k" },
   { name = "ldx", kind = "scalar", type = "u32" },
   { name = "logits", kind = "out", elem = "f32", len = "(rows - 1) * ldy + n" },
   { name = "ldy", kind = "scalar", type = "u32" },
   { name = "rows", kind = "scalar", type = "u32" },
-  { name = "scratch", kind = "out", elem = "bytes", len = "8320 + n * 32 + (n + 31) / 32 * rows * 8" },
+  { name = "scratch", kind = "out", elem = "bytes", len = "15584 + n * 32 + n / 256 * rows * 8" },
   { name = "margin", kind = "scalar", type = "f32" },
 ]
-requires = ["n >= 1", "k >= 1024", "k % 1024 == 0", "k <= 4096", "ldq >= k", "ldx >= k", "ldy >= n", "rows >= 1", "rows <= 8"]
+requires = ["n >= 256", "n % 256 == 0", "k == 3072", "ldq >= k", "ldx >= k", "ldy >= n", "rows >= 1", "rows <= 8"]
 probes = [
-  { n = 5000, k = 3072, ldq = 3328, ldx = 3072, ldy = 5000, rows = 1, margin = 0.0 },
-  { n = 5001, k = 3072, ldq = 3328, ldx = 3136, ldy = 5010, rows = 3, margin = 0.0 },
-  { n = 2100, k = 1024, ldq = 1280, ldx = 1024, ldy = 2100, rows = 8, margin = -1.0 },
+  { n = 5120, k = 3072, ldq = 3328, slack0 = 0.1, slack1 = 0.1, slack2 = 0.1, slack3 = 0.1, ldx = 3072, ldy = 5120, rows = 1, margin = 0.0 },
+  { n = 5120, k = 3072, ldq = 3328, slack0 = 0.1, slack1 = 0.1, slack2 = 0.1, slack3 = 0.1, ldx = 3136, ldy = 5130, rows = 3, margin = 0.0 },
+  { n = 2048, k = 3072, ldq = 3328, slack0 = 0.1, slack1 = 0.1, slack2 = 0.1, slack3 = 0.1, ldx = 3072, ldy = 2048, rows = 8, margin = -1.0 },
 ]
 
 [[launcher]]
@@ -1213,15 +1342,16 @@ cpp = "flat::SignScoresChunkTop"
 returns = "supported"
 doc = "Ranks the n rows of a 3072-wide head by build_sign_matrix's copy and writes the `per_chunk` best of every 2048 rows, best first: a draft's shortlist."
 params = [
-  { name = "bits", kind = "in", elem = "u32", len = "n * 96" },
+  { name = "bits", kind = "in", elem = "u32", len = "n * 48" },
   { name = "scale", kind = "in", elem = "f32", len = "n" },
+  { name = "dims", kind = "indices", signed = true, len = "1536", below = "3072" },
   { name = "n", kind = "scalar", type = "u32" },
   { name = "x", kind = "in", elem = "f32", len = "3072" },
   { name = "per_chunk", kind = "scalar", type = "u32" },
   { name = "ids", kind = "indices_out", signed = true, len = "(n + 2047) / 2048 * per_chunk", below = "n" },
 ]
 requires = ["n >= 1", "per_chunk >= 1", "per_chunk <= 2048"]
-probes = [{ n = 262144, per_chunk = 12 }, { n = 5000, per_chunk = 3 }]
+probes = [{ n = 262144, per_chunk = 16, dims = 8 }, { n = 5000, per_chunk = 3, dims = 8 }]
 
 [[launcher]]
 name = "gather_gemv_q8"
@@ -1257,6 +1387,46 @@ params = [
 ]
 requires = ["m >= 1", "n >= 1"]
 probes = [{ ids = 5, m = 1536, n = 9 }]
+
+[[launcher]]
+name = "sign_scores_chunk_top_lanes"
+cpp = "flat::SignScoresChunkTopLanes"
+returns = "supported"
+doc = "sign_scores_chunk_top of each of `lanes` rows of x, reading the signs once for all of them."
+params = [
+  { name = "bits", kind = "in", elem = "u32", len = "n * 48" },
+  { name = "scale", kind = "in", elem = "f32", len = "n" },
+  { name = "dims", kind = "indices", signed = true, len = "1536", below = "3072" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(lanes - 1) * ldx + 3072" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "per_chunk", kind = "scalar", type = "u32" },
+  { name = "ids", kind = "indices_out", signed = true, len = "lanes * ((n + 2047) / 2048 * per_chunk)", below = "n" },
+]
+requires = ["n >= 2", "n % 2 == 0", "ldx >= 3072", "lanes >= 1", "lanes <= 8", "per_chunk >= 1", "per_chunk <= 2048"]
+probes = [{ n = 262144, ldx = 3072, lanes = 3, per_chunk = 16, dims = 8 }]
+
+[[launcher]]
+name = "gather_gemv_q8_lanes"
+cpp = "flat::GatherGemvQ8Lanes"
+returns = "supported"
+doc = "gather_gemv_q8 of each of `lanes` rows of x with its own m rows of the matrix."
+params = [
+  { name = "qs", kind = "in", elem = "bytes", len = "(n - 1) * ldq + k" },
+  { name = "d", kind = "in", elem = "f16", len = "n * (k / 32)" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "ldq", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "indices", signed = true, len = "lanes * m", below = "n" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "x", kind = "in", elem = "f32", len = "(lanes - 1) * ldx + k" },
+  { name = "ldx", kind = "scalar", type = "u32" },
+  { name = "lanes", kind = "scalar", type = "u32" },
+  { name = "y", kind = "out", elem = "f32", len = "lanes * m" },
+  { name = "n", kind = "scalar", type = "usize", contract_only = true },
+]
+requires = ["n >= 1", "k >= 32", "k % 32 == 0", "ldq >= k", "ldx >= k", "m >= 1", "lanes >= 1", "lanes <= 16"]
+probes = [{ k = 3072, ldq = 3328, rows = 8, m = 2048, ldx = 3072, lanes = 3, n = 9 }]
 
 [[launcher]]
 name = "argmax_rows"

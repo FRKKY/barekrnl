@@ -7,12 +7,16 @@ members = [
   "crates/bin",
   "crates/formats",
   "crates/gguf",
+  "crates/glimmer",
+  "crates/glimmer/kernels",
   "crates/hip",
   "crates/json",
   "crates/kernel-build",
   "crates/mem",
   "crates/nemochonk",
   "crates/nemochonk/kernels",
+  "crates/score",
+  "crates/serve",
 ]
 
 [workspace.package]
@@ -28,12 +32,14 @@ barekrnl-amd = { path = "crates/amd" }
 barekrnl-decode = { path = "crates/decode" }
 barekrnl-formats = { path = "crates/formats" }
 barekrnl-gguf = { path = "crates/gguf" }
+barekrnl-glimmer-kernels = { path = "crates/glimmer/kernels" }
 barekrnl-hip = { path = "crates/hip" }
 barekrnl-json = { path = "crates/json" }
 barekrnl-kernel-build = { path = "crates/kernel-build" }
 barekrnl-mem = { path = "crates/mem" }
 barekrnl-nemochonk = { path = "crates/nemochonk" }
 barekrnl-nemochonk-kernels = { path = "crates/nemochonk/kernels" }
+barekrnl-score = { path = "crates/score" }
 
 # Direct permissive workspace dependencies (capped <= 25 total)
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

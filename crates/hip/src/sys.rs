@@ -75,7 +75,12 @@ pub struct HipMemAllocFlags {
     pub compression_type: u8,
     pub gpu_direct_rdma_capable: u8,
     pub usage: u16,
+    /// Must be zero on CUDA; padding in HIP's struct.
+    pub reserved: [u8; 4],
 }
+
+// What the driver reads ends on CUDA's reserved bytes, with no padding left.
+const _: () = assert!(size_of::<HipMemAllocationProp>() == 32);
 
 /// `hipMemAllocationProp` (the union of `requestedHandleType` and
 /// `requestedHandleTypes` is one `int`).
