@@ -21,12 +21,18 @@ struct Args {
     /// `bf16-v2/top200.jsonl`, unpacked.
     #[arg(long)]
     reference: PathBuf,
+    /// Round activations with one INT8 scale per 32 values, not per token.
+    #[arg(long)]
+    fine_rounding: bool,
 }
 
 fn main() -> Result<(), String> {
     let args = Args::parse();
     let windows = windows(&args.windows, &args.reference)?;
     let mut engine = Engine::load(&args.model, None, CONTEXT)?;
+    if args.fine_rounding {
+        engine.use_fine_rounding()?;
+    }
     let mut row = Vec::new();
     score(&windows, |window, give| {
         let mut session = engine.new_session()?;

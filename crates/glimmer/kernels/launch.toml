@@ -51,11 +51,12 @@ params = [
   { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
   { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
   { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "blocks", kind = "out", elem = "f32", optional = true, len = "rows * (cols / 32)" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "cols", kind = "scalar", type = "u32" },
 ]
 requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
-probes = [{ rows = 3, cols = 512 }]
+probes = [{ rows = 3, cols = 512 }, { rows = 3, cols = 512, with = ["blocks"] }]
 
 [[launcher]]
 name = "project"
@@ -72,6 +73,7 @@ params = [
   { name = "act_codes", kind = "in", elem = "u32", len = "rows * (cols / 4)" },
   { name = "act_sums", kind = "in", elem = "f32", len = "rows * (cols / 256)" },
   { name = "act_scale", kind = "in", elem = "f32", len = "rows" },
+  { name = "act_blocks", kind = "in", elem = "f32", optional = true, len = "rows * (cols / 32)" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "cols", kind = "scalar", type = "u32" },
 ]
@@ -79,6 +81,8 @@ requires = ["count >= 1", "count <= 4", "m >= 1", "rows >= 1", "cols >= 256", "c
 probes = [
   { m = [130, 64], count = 2, rows = 3, cols = 512 },
   { m = [130, 64], count = 2, rows = 131, cols = 512 },
+  { m = [130, 64], count = 2, rows = 3, cols = 512, with = ["act_blocks"] },
+  { m = [130, 64], count = 2, rows = 131, cols = 512, with = ["act_blocks"] },
 ]
 
 [[launcher]]
@@ -116,6 +120,7 @@ params = [
   { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
   { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
   { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "blocks", kind = "out", elem = "f32", optional = true, len = "rows * (cols / 32)" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "cols", kind = "scalar", type = "u32" },
 ]
@@ -123,6 +128,7 @@ requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0", "cols <= 8192"]
 probes = [
   { add_eps = 1e-8, eps = 1e-5, rows = 3, cols = 512 },
   { add_eps = 1e-8, eps = 1e-5, rows = 3, cols = 512, with = ["add", "add_gain"] },
+  { add_eps = 1e-8, eps = 1e-5, rows = 3, cols = 512, with = ["blocks"] },
 ]
 
 [[launcher]]
@@ -136,11 +142,12 @@ params = [
   { name = "codes", kind = "out", elem = "u32", len = "rows * (cols / 4)" },
   { name = "sums", kind = "out", elem = "f32", len = "rows * (cols / 256)" },
   { name = "scale", kind = "out", elem = "f32", len = "rows" },
+  { name = "blocks", kind = "out", elem = "f32", optional = true, len = "rows * (cols / 32)" },
   { name = "rows", kind = "scalar", type = "u32" },
   { name = "cols", kind = "scalar", type = "u32" },
 ]
 requires = ["rows >= 1", "cols >= 256", "cols % 256 == 0"]
-probes = [{ rows = 3, cols = 512 }]
+probes = [{ rows = 3, cols = 512 }, { rows = 3, cols = 512, with = ["blocks"] }]
 
 [[launcher]]
 name = "cap_logits"

@@ -20,7 +20,7 @@ __global__ void QuantizeKernel(const float* x, DeviceActivations out,
     top = fmaxf(top, fabsf(x[i]));
   const float scale = ActivationScale(BlockMax(top, scratch));
   if (threadIdx.x == 0)
-    out.scale[row] = scale;
+    out.scale[row] = out.blocks != nullptr ? 1.0F : scale;
   for (std::uint32_t g = threadIdx.x / kLanes; g < cols / kGroup; g += kWaves) {
     float values[8];
 #pragma unroll
@@ -28,7 +28,10 @@ __global__ void QuantizeKernel(const float* x, DeviceActivations out,
       values[i] = x[g * kGroup + lane * 8 + i];
     StoreActivationGroup(values, scale, g,
                          out.codes + std::size_t{row} * (cols / 4),
-                         out.sums + std::size_t{row} * (cols / kGroup));
+                         out.sums + std::size_t{row} * (cols / kGroup),
+                         out.blocks != nullptr
+                             ? out.blocks + std::size_t{row} * (cols / 32)
+                             : nullptr);
   }
 }
 
@@ -38,16 +41,19 @@ using v8i = int __attribute__((ext_vector_type(8)));
 /// One block per group of weight rows, a wave per 16 of them, for one tile of
 /// 16 activation rows. Lanes l and l + 16 hold weight row l and activation row
 /// l of their tiles; element i of a product is weight row 2 i + l / 16.
+template<bool kFine>
 __global__ void __launch_bounds__(kThreads)
     GemvKernel(Parts parts, const uint4* __restrict__ x,
                const float* __restrict__ x_sums,
-               const float* __restrict__ x_scales, int cols, int rows) {
+               const float* __restrict__ x_scales,
+               const float* __restrict__ x_blocks, int cols, int rows) {
   constexpr int kTile = 16;
   constexpr int kChunks = 8;  // of 32 columns in a group of 256
   // Two stages of 256 columns: one in use while the next is written.
   __shared__ uint4 s_x[2][kTile][2 * kChunks];
   __shared__ float2 s_scale[2][kRowGroup];  // scale, scale * offset
   __shared__ float s_sum[2][kTile];
+  __shared__ float s_block[2][kFine ? kTile : 1][kChunks];
   const PartRows w = FindRows(parts, static_cast<int>(blockIdx.x), cols);
   const int groups = cols / static_cast<int>(kGroup);
   const int tid = static_cast<int>(threadIdx.x);
@@ -68,6 +74,7 @@ __global__ void __launch_bounds__(kThreads)
   std::uint16_t scale_bits = 0;
   std::uint16_t offset_bits = 0;
   float sum_next = 0.0F;
+  float block_next = 0.0F;
   const auto fetch = [&](int g) {
     x_next =
         x_row < rows
@@ -79,6 +86,12 @@ __global__ void __launch_bounds__(kThreads)
     }
     if (tid < rows)
       sum_next = x_sums[std::size_t(tid) * groups + g];
+    if constexpr (kFine) {
+      if (tid / kChunks < rows)
+        block_next = x_blocks[(std::size_t(tid / kChunks) * groups + g) *
+                                  kChunks +
+                              tid % kChunks];
+    }
   };
   const auto commit = [&](int g) {
     s_x[g % 2][x_row][bank(x_row, x_chunk)] = x_next;
@@ -87,6 +100,10 @@ __global__ void __launch_bounds__(kThreads)
       s_scale[g % 2][tid] = make_float2(scale, scale * Half(offset_bits));
     if (tid < kTile)
       s_sum[g % 2][tid] = sum_next;
+    if constexpr (kFine) {
+      if (tid < kTile * kChunks)
+        s_block[g % 2][tid / kChunks][tid % kChunks] = block_next;
+    }
   };
   uint4 next[kChunks];
   const auto fetch_codes = [&](int g) {
@@ -117,6 +134,7 @@ __global__ void __launch_bounds__(kThreads)
     __builtin_amdgcn_sched_barrier(0);
     // At most 256 * 15 * 127, far inside 32 bits.
     v8i sum{0, 0, 0, 0, 0, 0, 0, 0};
+    float fine[8] = {};  // kFine: the chunks' sums, each on its own scale
 #pragma unroll
     for (int c = 0; c < kChunks; ++c) {
       // The even and odd nibbles of four words, in the byte order of the
@@ -134,13 +152,22 @@ __global__ void __launch_bounds__(kThreads)
             false, a[h], true, v4i{int(q.x), int(q.y), int(q.z), int(q.w)}, sum,
             false);
       }
+      if constexpr (kFine) {
+        const float step = s_block[g % 2][sub][c];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          fine[i] = fmaf(static_cast<float>(sum[i]), step, fine[i]);
+          sum[i] = 0;
+        }
+      }
     }
     const float x_sum = s_sum[g % 2][sub];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const float2 s = s_scale[g % 2][tile + 2 * i + half];
       total[i] =
-          fmaf(static_cast<float>(sum[i]), s.x, fmaf(x_sum, s.y, total[i]));
+          fmaf(kFine ? fine[i] : static_cast<float>(sum[i]), s.x,
+               fmaf(x_sum, s.y, total[i]));
     }
   }
   if (sub >= rows)
@@ -183,9 +210,16 @@ bool LaunchPackedGemv(std::span<const Projection> projections,
   if (rows == 0 || rows > kMaxGemvRows ||
       !Collect(projections, &parts, &groups))
     return false;
-  GemvKernel<<<groups, kThreads, 0, stream>>>(
-      parts, reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale,
-      static_cast<int>(projections[0].w.cols), static_cast<int>(rows));
+  const auto launch = [&]<bool kFine>() {
+    GemvKernel<kFine><<<groups, kThreads, 0, stream>>>(
+        parts, reinterpret_cast<const uint4*>(x.codes), x.sums, x.scale,
+        x.blocks, static_cast<int>(projections[0].w.cols),
+        static_cast<int>(rows));
+  };
+  if (x.blocks != nullptr)
+    launch.template operator()<true>();
+  else
+    launch.template operator()<false>();
   CheckLaunch("PackedGemv");
   return true;
 }

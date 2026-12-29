@@ -32,19 +32,20 @@ T* Mutable(const void* p) {
 
 }  // namespace
 
-bool Quantize(const float* x, std::uint32_t* codes, float* sums, float* scale,
+bool Quantize(const float* x, std::uint32_t* codes, float* sums, float* scale, float* blocks,
               std::uint32_t rows, std::uint32_t cols, hipStream_t stream) {
   if (!Grouped(rows, cols))
     return false;
   rocm::QuantizeActivationRows(
-      x, {.codes = codes, .sums = sums, .scale = scale}, rows, cols, stream);
+      x, {.codes = codes, .sums = sums, .scale = scale, .blocks = blocks}, rows,
+      cols, stream);
   return true;
 }
 
 bool Project(const std::uint32_t* const* codes, const void* const* scale,
              const void* const* offset, const std::uint32_t* m,
              float* const* y, std::uint32_t count, const std::uint32_t* x_codes,
-             const float* x_sums, const float* x_scale, std::uint32_t rows,
+             const float* x_sums, const float* x_scale, const float* x_blocks, std::uint32_t rows,
              std::uint32_t cols, hipStream_t stream) {
   if (count == 0 || count > rocm::kMaxProjections || !Grouped(rows, cols))
     return false;
@@ -62,7 +63,8 @@ bool Project(const std::uint32_t* const* codes, const void* const* scale,
   // The kernels only read the activations.
   const rocm::DeviceActivations x{.codes = const_cast<std::uint32_t*>(x_codes),
                                   .sums = const_cast<float*>(x_sums),
-                                  .scale = const_cast<float*>(x_scale)};
+                                  .scale = const_cast<float*>(x_scale),
+                                  .blocks = const_cast<float*>(x_blocks)};
   return rows <= rocm::kMaxGemvRows
              ? rocm::LaunchPackedGemv(all, x, rows, stream)
              : rocm::LaunchPackedGemm(all, x, rows, stream);
@@ -85,7 +87,7 @@ bool Embed(const std::uint32_t* codes, const void* scale, const void* offset,
 
 bool AddNorm(float* x, const float* add, const float* add_gain, float add_eps,
              const float* gain, float eps, std::uint32_t* codes, float* sums,
-             float* scale, std::uint32_t rows, std::uint32_t cols,
+             float* scale, float* blocks, std::uint32_t rows, std::uint32_t cols,
              hipStream_t stream) {
   if (!Normed(rows, cols) || (add == nullptr) != (add_gain == nullptr))
     return false;
@@ -95,7 +97,10 @@ bool AddNorm(float* x, const float* add, const float* add_gain, float add_eps,
                          .add_eps = add_eps,
                          .gain = gain,
                          .eps = eps,
-                         .out = {.codes = codes, .sums = sums, .scale = scale},
+                         .out = {.codes = codes,
+                                 .sums = sums,
+                                 .scale = scale,
+                                 .blocks = blocks},
                          .rows = rows,
                          .cols = cols},
                         stream);
@@ -103,13 +108,16 @@ bool AddNorm(float* x, const float* add, const float* add_gain, float add_eps,
 }
 
 bool SwiGlu(const float* gate, const float* up, std::uint32_t* codes,
-            float* sums, float* scale, std::uint32_t rows, std::uint32_t cols,
+            float* sums, float* scale, float* blocks, std::uint32_t rows, std::uint32_t cols,
             hipStream_t stream) {
   if (!Grouped(rows, cols))
     return false;
   rocm::SwiGluQuantize(gate, up,
-                       {.codes = codes, .sums = sums, .scale = scale}, rows,
-                       cols, stream);
+                       {.codes = codes,
+                        .sums = sums,
+                        .scale = scale,
+                        .blocks = blocks},
+                       rows, cols, stream);
   return true;
 }
 

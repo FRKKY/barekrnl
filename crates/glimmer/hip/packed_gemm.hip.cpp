@@ -25,11 +25,12 @@ static_assert(kRows <= kBlock && kTokens * kActChunks == kBlock);
 /// [token0, +128). Each wave holds 32 rows by 64 tokens. `kPartial` leaves out
 /// the 16-token tiles past the batch, and deals the others to the two waves of
 /// the same rows in turn.
-template<bool kPartial>
+template<bool kPartial, bool kFine>
 __launch_bounds__(kBlock) __global__
     void GemmKernel(Parts parts, const uint4* __restrict__ x,
                     const float* __restrict__ x_sums,
-                    const float* __restrict__ x_scales, int cols, int batch,
+                    const float* __restrict__ x_scales,
+                    const float* __restrict__ x_blocks, int cols, int batch,
                     int row_blocks, int tok_blocks, int sweep) {
   // Two stages: one in use while the next is written. The scales and sums of a
   // group take turns the same way. Padded to 3 uint4s (12 LDS banks) per token
@@ -42,6 +43,7 @@ __launch_bounds__(kBlock) __global__
       uint4 acts[2][kTokens][kActStride];
       float2 scale[2][kRows];  // scale, scale * offset
       float sum[2][kTokens];
+      float4 block[2][kFine ? kTokens : 1][2];  // kStages scales a token
     } stage;
     float out[4][16][kPad];
   } smem;
@@ -49,6 +51,7 @@ __launch_bounds__(kBlock) __global__
   auto& s_acts = smem.stage.acts;
   auto& s_scale = smem.stage.scale;
   auto& s_sum = smem.stage.sum;
+  auto& s_block = smem.stage.block;
 
   const int index = static_cast<int>(blockIdx.x);
   const int strip = index / (row_blocks * sweep);
@@ -83,6 +86,7 @@ __launch_bounds__(kBlock) __global__
   std::uint16_t scale_bits = 0;
   std::uint16_t offset_bits = 0;
   float sum;
+  float4 block;
   const auto fetch_stage = [&](int g, int s) {
     code = w.codes[(std::size_t(g) * w.tall + code_row) * kStages + s];
     act = act_base[(g * kStages + s) * kActChunks];
@@ -91,6 +95,14 @@ __launch_bounds__(kBlock) __global__
     scale_bits = w.scale[g * w.tall + code_row];
     offset_bits = w.offset[g * w.tall + code_row];
     sum = x_sums[std::size_t(sum_row) * groups + g];
+    if constexpr (kFine) {
+      static_assert(kTokens * 2 == kBlock && kStages == 8);
+      block = reinterpret_cast<const float4*>(
+          x_blocks)[(std::size_t(min(token0 + tid / 2, batch - 1)) * groups +
+                     g) *
+                        2 +
+                    tid % 2];
+    }
   };
   const auto commit_stage = [&](int s) {
     if (tid < kRows)
@@ -103,19 +115,24 @@ __launch_bounds__(kBlock) __global__
       s_scale[g & 1][tid] = make_float2(scale, scale * Half(offset_bits));
     if (tid < kTokens)
       s_sum[g & 1][tid] = sum;
+    if constexpr (kFine)
+      s_block[g & 1][tid / 2][tid % 2] = block;
   };
 
   // A group's products: at most 256 * 15 * 127, far inside 32 bits.
   v8i acc[kRowTiles][kTokTiles];
   float total[kRowTiles][kTokTiles][8];
+  float fine[kRowTiles][kTokTiles][8];  // kFine: a group's scaled sums
 #pragma unroll
   for (int i = 0; i < kRowTiles; ++i) {
 #pragma unroll
     for (int j = 0; j < kTokTiles; ++j) {
       acc[i][j] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-      for (int l = 0; l < 8; ++l)
+      for (int l = 0; l < 8; ++l) {
         total[i][j][l] = 0.0F;
+        fine[i][j][l] = 0.0F;
+      }
     }
   }
 
@@ -169,6 +186,22 @@ __launch_bounds__(kBlock) __global__
             acc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
                 false, a[i][h], true, b, acc[i][j], false);
         }
+        if constexpr (kFine) {
+          const float4 four = s_block[g & 1][token][s / 4];
+          const float step = s % 4 == 0   ? four.x
+                             : s % 4 == 1 ? four.y
+                             : s % 4 == 2 ? four.z
+                                          : four.w;
+#pragma unroll
+          for (int i = 0; i < kRowTiles; ++i) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+              fine[i][j][l] = fmaf(static_cast<float>(acc[i][j][l]), step,
+                                   fine[i][j][l]);
+              acc[i][j][l] = 0;
+            }
+          }
+        }
       }
     }
     // Element l of a lane is row 2 l + half, token `sub` of the tile.
@@ -183,9 +216,11 @@ __launch_bounds__(kBlock) __global__
         const float2 sc = s_scale[g & 1][wave_row + i * 16 + 2 * l + half];
 #pragma unroll
         for (int j = 0; j < kTokTiles; ++j) {
-          total[i][j][l] = fmaf(static_cast<float>(acc[i][j][l]), sc.x,
-                                fmaf(token_sum[j], sc.y, total[i][j][l]));
+          total[i][j][l] = fmaf(
+              kFine ? fine[i][j][l] : static_cast<float>(acc[i][j][l]), sc.x,
+              fmaf(token_sum[j], sc.y, total[i][j][l]));
           acc[i][j][l] = 0;
+          fine[i][j][l] = 0.0F;
         }
       }
     }
@@ -233,25 +268,32 @@ bool LaunchPackedGemm(std::span<const Projection> projections,
   std::uint32_t row_blocks = 0;
   if (rows == 0 || sweep == 0 || !Collect(projections, &parts, &row_blocks))
     return false;
-  const auto launch = [&]<bool kPartial>(std::uint32_t first,
+  const auto launch = [&]<bool kPartial, bool kFine>(std::uint32_t first,
                                          std::uint32_t count) {
     Parts some = parts;
     for (auto& part : some.at)
       part.y += std::size_t{first} * part.rows;
     const std::size_t cols = projections[0].w.cols;
     const std::uint32_t tok_blocks = (count + kTokens - 1) / kTokens;
-    GemmKernel<kPartial><<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
+    GemmKernel<kPartial, kFine><<<row_blocks * tok_blocks, kThreads, 0, stream>>>(
         some, reinterpret_cast<const uint4*>(x.codes) + first * (cols / 16),
         x.sums + first * (cols / kGroup), x.scale + first,
+        kFine ? x.blocks + first * (cols / 32) : nullptr,
         static_cast<int>(cols), static_cast<int>(count),
         static_cast<int>(row_blocks), static_cast<int>(tok_blocks),
         static_cast<int>(std::min(sweep, tok_blocks)));
   };
   const std::uint32_t whole = rows / kTokens * kTokens;
-  if (whole != 0)
-    launch.template operator()<false>(0, whole);
-  if (whole != rows)
-    launch.template operator()<true>(whole, rows - whole);
+  const auto run = [&]<bool kFine>() {
+    if (whole != 0)
+      launch.template operator()<false, kFine>(0, whole);
+    if (whole != rows)
+      launch.template operator()<true, kFine>(whole, rows - whole);
+  };
+  if (x.blocks != nullptr)
+    run.template operator()<true>();
+  else
+    run.template operator()<false>();
   CheckLaunch("PackedGemm");
   return true;
 }

@@ -28,6 +28,9 @@ struct Args {
     /// Prompts to use, from the first.
     #[arg(long, default_value_t = 4)]
     prompts: usize,
+    /// Round activations with one INT8 scale per 32 values, not per token.
+    #[arg(long)]
+    fine_rounding: bool,
     /// JSON lines with a list of token `ids` each.
     windows: PathBuf,
 }
@@ -95,6 +98,9 @@ fn main() -> Result<()> {
         return Err("no prompts".into());
     }
     let mut engine = Engine::load(&args.model, Some(&args.draft), args.context)?;
+    if args.fine_rounding {
+        engine.use_fine_rounding()?;
+    }
     // The first launches also load the kernels.
     generate(&mut engine, &prompts[0], 16, true)?;
     let mut same = true;
