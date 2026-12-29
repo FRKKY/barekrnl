@@ -51,7 +51,7 @@ pub trait Model {
     ) -> Result<u32>;
     /// Runs each lane's `next` and returns from 1 to `most` tokens after it.
     /// All of them but the last have run too.
-    fn write(&mut self, lanes: &mut [Lane<'_, Self::Session>]) -> Result<Vec<Vec<u32>>>;
+    fn write(&mut self, lanes: &mut [Lane<'_, Self::Session>]) -> Result<Vec<Result<Vec<u32>>>>;
 }
 
 pub struct Lane<'a, S> {
@@ -319,6 +319,13 @@ impl<M: Model> Scheduler<M> {
         match self.model.write(&mut lanes) {
             Ok(written) => {
                 for (at, tokens) in at.into_iter().zip(written) {
+                    let tokens = match tokens {
+                        Ok(tokens) => tokens,
+                        Err(why) => {
+                            self.fail(at, &why);
+                            continue;
+                        }
+                    };
                     let slot = &mut self.slots[at];
                     slot.tokens.extend(slot.job.as_ref().and_then(|job| job.next));
                     slot.tokens.extend(tokens.split_last().map_or(&[][..], |(_, ran)| ran));
@@ -365,6 +372,8 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     const STOP: u32 = 0;
+    /// A token whose own reply fails when written from.
+    const BAD: u32 = 66;
 
     /// Writes the last token plus one, two tokens a step, and checks that
     /// it is driven as the engine demands.
@@ -434,7 +443,7 @@ mod tests {
         ) -> Result<u32> {
             Ok(s.ran[s.ran.len() - 1] + 1)
         }
-        fn write(&mut self, lanes: &mut [Lane<'_, Tape>]) -> Result<Vec<Vec<u32>>> {
+        fn write(&mut self, lanes: &mut [Lane<'_, Tape>]) -> Result<Vec<Result<Vec<u32>>>> {
             self.log.push("write");
             if self.broken {
                 return Err("lost the device".into());
@@ -442,11 +451,15 @@ mod tests {
             let mut out = Vec::new();
             for lane in lanes {
                 assert!(lane.most > 0);
+                if lane.next == BAD {
+                    out.push(Err("bad grammar".into()));
+                    continue;
+                }
                 let up = |by| if lane.next + by == 100 { STOP } else { lane.next + by };
                 let new: Vec<u32> = (1..=2).take(lane.most).map(up).collect();
                 lane.session.ran.push(lane.next);
                 lane.session.ran.extend(&new[..new.len() - 1]);
-                out.push(new);
+                out.push(Ok(new));
             }
             Ok(out)
         }
@@ -533,6 +546,16 @@ mod tests {
         assert_eq!(cached(&mut s, &[5]), Event::Started { cached: 600 });
         // The first one's next prompt, its reply rewritten by the client.
         assert_eq!(cached(&mut s, &[1, 2, 40, 41]), Event::Started { cached: 602 });
+    }
+
+    #[test]
+    fn one_failed_lane_leaves_the_others_writing() {
+        let mut s = scheduler(2);
+        let bad = ask(&mut s, vec![BAD - 1], 9);
+        let good = ask(&mut s, vec![5], 3);
+        finish(&mut s);
+        assert_eq!(all(bad).last(), Some(&Event::Failed("bad grammar".into())));
+        assert_eq!(all(good).last(), Some(&Event::Done(Finish::Length)));
     }
 
     #[test]

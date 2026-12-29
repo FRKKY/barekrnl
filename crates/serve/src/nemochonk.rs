@@ -69,7 +69,7 @@ impl NemoChonk {
         Ok(Self { engine, tokenizer, row: Vec::new() })
     }
 
-    fn step(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Vec<u32>>> {
+    fn step(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Result<Vec<u32>>>> {
         let next = ids(&lanes.iter().map(|lane| lane.next).collect::<Vec<_>>())?;
         let most: Vec<usize> = lanes.iter().map(|lane| lane.most - 1).collect();
         // Only greedy picks among all tokens can do without the other logits.
@@ -85,9 +85,15 @@ impl NemoChonk {
         let slices: Vec<&[i32]> = rows.iter().map(Vec::as_slice).collect();
         let screen = greedy.then_some(0.0);
         self.engine.verify(&mut sessions, &slices, screen, Tree::Chain).map_err(text)?;
-        let written = if greedy { self.maxima(&rows)? } else { self.draws(&rows, &mut draws)? };
+        let written = if greedy {
+            self.maxima(&rows)?.into_iter().map(Ok).collect()
+        } else {
+            self.draws(&rows, &mut draws)?
+        };
         for (session, written) in sessions.into_iter().zip(&written) {
-            self.engine.accept(session, written.len()).map_err(text)?;
+            // A failed lane keeps one row to close its verification; its session is reset.
+            let keep = written.as_ref().map_or(1, Vec::len);
+            self.engine.accept(session, keep).map_err(text)?;
         }
         Ok(written)
     }
@@ -108,23 +114,31 @@ impl NemoChonk {
     }
 
     /// [`Self::maxima`] with the sessions' own sampling and grammars.
-    fn draws(&mut self, rows: &[Vec<i32>], draws: &mut [Draw<'_>]) -> Result<Vec<Vec<u32>>> {
+    fn draws(
+        &mut self,
+        rows: &[Vec<i32>],
+        draws: &mut [Draw<'_>],
+    ) -> Result<Vec<Result<Vec<u32>>>> {
         let places =
             rows.iter().enumerate().flat_map(|(l, row)| (0..row.len()).map(move |j| (l, j)));
         let places: Vec<(usize, usize)> = places.collect();
         let (vocab, stop) = (self.tokenizer.vocab_size().min(ROW), self.tokenizer.eos_id());
-        let mut written: Vec<Vec<u32>> = vec![Vec::new(); rows.len()];
+        let mut written: Vec<Result<Vec<u32>>> = vec![Ok(Vec::new()); rows.len()];
         for (part, places) in places.chunks(MAX_VERIFY_ROWS).enumerate() {
             self.engine.download_rows(part * MAX_VERIFY_ROWS, places.len()).map_err(text)?;
             let host = self.engine.host_rows().map_err(text)?;
             for (logits, &(l, j)) in host.chunks(ROW).zip(places) {
                 // A row counts only if every draft before it was picked.
-                if kept(&rows[l][..=j], &written[l]) < j {
+                let Ok(picks) = &mut written[l] else { continue };
+                if kept(&rows[l][..=j], picks) < j {
                     continue;
                 }
                 let (wrote, sampling, grammar) = &mut draws[l];
                 let grammar = grammar.as_deref_mut();
-                written[l].push(draw(&logits[..vocab], sampling, *wrote + j, grammar, stop)?);
+                match draw(&logits[..vocab], sampling, *wrote + j, grammar, stop) {
+                    Ok(token) => picks.push(token),
+                    Err(why) => written[l] = Err(why),
+                }
             }
         }
         Ok(written)
@@ -188,7 +202,7 @@ impl Model for NemoChonk {
         draw(row, sampling, 0, grammar, self.tokenizer.eos_id())
     }
 
-    fn write(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Vec<u32>>> {
+    fn write(&mut self, lanes: &mut [Lane<'_, Session>]) -> Result<Vec<Result<Vec<u32>>>> {
         let written = self.step(lanes);
         if written.is_err() {
             // The scheduler resets the sessions.
