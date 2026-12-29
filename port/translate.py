@@ -11,7 +11,7 @@ import sys
 STATEMENTS = [
     ("prefill", 'asm volatile("s_waitcnt lgkmcnt(0)', ";", "__syncthreads();"),
     ("gdp_prefill", 'asm volatile("s_waitcnt lgkmcnt(0)', ";", "__syncthreads();"),
-    ("prefill", 'asm("v_wmma_f32_16x16x16_f16', ";", "d = bk_wmma(a, b, v8f{});"),
+    ("prefill", 'asm("v_wmma_f32_16x16x16_f16', ";", "d = bk_wmma<BkF16>(a, b, v8f{});"),
     ("prefill", 'asm("v_add_f32_dpp', ";", "sum = bk_xor(send, kXor) + keep;"),
     ("prefill", 'asm("s_delay_alu instid0(VALU_DEP_1)\\n\\t"\n      "v_max_f32_dpp', ";", "y = fmaxf(bk_xor(x, N), x);"),
     ("prefill", 'asm("s_delay_alu instid0(VALU_DEP_1)\\n\\t"\n      "v_add_f32_dpp', ";", "y = bk_xor(x, N) + x;"),

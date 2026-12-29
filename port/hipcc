@@ -19,6 +19,6 @@ while i < len(given):
         continue
     out.append(given[i])
     i += 1
-os.execvp("clang++-20", ["clang++-20", "-x", "cuda", f"--cuda-path={prefix}/cuda", "--offload-arch=sm_80",
+os.execvp("clang++-20", ["clang++-20", "-x", "cuda", f"--cuda-path={prefix}/cuda", "--offload-arch=sm_80", "--cuda-include-ptx=sm_80",
     "-Wno-unknown-cuda-version", "-D__HIP_PLATFORM_NVIDIA__=1", f"-I{prefix}/port", "-idirafter", f"{prefix}/port/stub",
     f"-I{deps}/hipother/hipnv/include", f"-I{deps}/HIP/include", "-include", "hip/hip_runtime.h", "-include", "bk_shim.hpp", *out])

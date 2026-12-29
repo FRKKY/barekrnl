@@ -1,8 +1,8 @@
 #!/bin/bash
-# build.sh OUT: the NVIDIA test build, on GitHub or Colab, from this checkout.
+# build.sh OUT [MODELS]: the NVIDIA test build, on GitHub or Colab, from this checkout.
 # It replaces the kernels in the checkout with their translation.
 set -euo pipefail
-OUT=$1
+OUT=$1 MODELS=${2:-nemochonk glimmer}
 cd "$(dirname "$0")/.."
 SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
 CUDA=~/cuda DEPS=~/deps ROCM=~/rocm
@@ -37,10 +37,25 @@ port/prefix.sh "$ROCM" "$CUDA" "$DEPS"
 "$ROCM/bin/hipcc" -std=c++20 -O2 port/shim-test.cu -o "$OUT/shim-test" -L"$ROCM/lib" -lcudart -Wl,-rpath,'$ORIGIN/lib'
 rm -rf nvidia && python3 port/translate.py nvidia && cp -r nvidia/crates . && rm -r nvidia
 export ROCM_PATH=$ROCM
-cargo +stable build --locked --release -p barekrnl-nemochonk -p barekrnl-serve -p barekrnl-score
-cargo +stable test --locked --release -p barekrnl-nemochonk-kernels --features gpu --no-run 2>&1 | tee probes.log
-cp target/release/{nemochonk,accuracy,barekrnl-serve,barekrnl-score,barekrnl-replay} "$OUT/"
-cp "$(grep -oE 'target/[^)]*extents-[0-9a-f]+' probes.log | tail -1)" "$OUT/kernel-probes"
+# One cargo call: a second one with other features compiles the kernels again.
+args=(-p barekrnl-score)
+for m in $MODELS; do
+  args+=(-p "barekrnl-$m" -p "barekrnl-$m-kernels" --features "barekrnl-$m-kernels/gpu")
+  [ "$m" != nemochonk ] || args+=(-p barekrnl-serve)
+done
+cargo +stable build --locked --release --bins --test extents "${args[@]}" --message-format=json-render-diagnostics > artifacts.json
+python3 - "$OUT" <<'E'
+import json, pathlib, shutil, sys
+for line in open("artifacts.json"):
+    a = json.loads(line)
+    if a["reason"] != "compiler-artifact" or not a["executable"]:
+        continue
+    name = a["target"]["name"]
+    if a["target"]["kind"] == ["test"]:
+        name = "glimmer-kernel-probes" if "glimmer" in a["manifest_path"] else "kernel-probes"
+    shutil.copy(a["executable"], pathlib.Path(sys.argv[1], name))
+    print("built", name)
+E
 cp "$ROCM"/lib/*.so* "$OUT/lib/"
 # Only the linker reads these two; the first is a script, not a library.
 rm -f "$OUT/lib/libamdhip64.so" "$OUT/lib/libcudart.so"

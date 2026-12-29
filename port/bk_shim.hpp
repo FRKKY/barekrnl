@@ -48,31 +48,55 @@ BK int bk_permlane16(int v, unsigned lo, unsigned hi, int flip) {
 // i, lanes 16-31 the odd ones, each half from its own copies of A and B: A's
 // row i is lane i's of the half, B's column j is lane j's, and element (i, j)
 // is component i / 2 of the half's lane j.
-template <class V8, class V16>
+// Two components travel in one exchange, and a lane asks only for its own rows.
+struct BkRow { unsigned pair[8]; };
+struct BkF16 { BK float operator()(unsigned v) const { return static_cast<float>(__builtin_bit_cast(_Float16, static_cast<unsigned short>(v))); } };
+struct BkBf16 { BK float operator()(unsigned v) const { return __builtin_bit_cast(float, v << 16); } };
+template <class Float, class V16, class V8>
 BK V8 bk_wmma(V16 a, V16 b, V8 c) {
-  const int l = bk_lane(), half = l & 16, hi = l >> 4;
-  float col[16];
-  for (int k = 0; k < 16; ++k) col[k] = static_cast<float>(b[k]);
-  for (int i = 0; i < 16; ++i) {
+  const Float to_float;
+  const int l = bk_lane(), row = (l & 16) | (l >> 4);
+  const BkRow x = __builtin_bit_cast(BkRow, a), y = __builtin_bit_cast(BkRow, b);
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
     float s = 0.0f;
-    for (int k = 0; k < 16; ++k)
-      s = fmaf(__shfl_sync(0xFFFFFFFFu, static_cast<float>(a[k]), half | i), col[k], s);
-    if ((i & 1) == hi) c[i / 2] += s;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      const unsigned v = __shfl_sync(0xFFFFFFFFu, x.pair[k], row + 2 * e);
+      s = fmaf(to_float(v & 0xFFFFu), to_float(y.pair[k] & 0xFFFFu), s);
+      s = fmaf(to_float(v >> 16), to_float(y.pair[k] >> 16), s);
+    }
+    c[e] += s;
   }
   return c;
 }
-#define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c) bk_wmma(a, b, c)
-template <class V16S, class V8>
-BK V8 bk_wmma_bf16(V16S a, V16S b, V8 c) {
-  using F = float __attribute__((ext_vector_type(16)));
-  F x, y;
-  for (int k = 0; k < 16; ++k) {
-    x[k] = __builtin_bit_cast(float, static_cast<unsigned>(static_cast<unsigned short>(a[k])) << 16);
-    y[k] = __builtin_bit_cast(float, static_cast<unsigned>(static_cast<unsigned short>(b[k])) << 16);
+#define __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c) bk_wmma<BkF16>(a, b, c)
+#define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c) bk_wmma<BkBf16>(a, b, c)
+// The same product of bytes, A unsigned and B signed, the one form the kernels
+// use. Four components travel in one exchange.
+struct BkBytes { unsigned word[4]; };
+// A function, not a macro with arguments: callers pass braced lists.
+template <class V4, class V8>
+BK V8 bk_wmma_iu8(bool signed_a, V4 a, bool signed_b, V4 b, V8 c, bool clamp) {
+  if (signed_a || !signed_b || clamp) __trap();
+  const int l = bk_lane(), row = (l & 16) | (l >> 4);
+  const BkBytes x = __builtin_bit_cast(BkBytes, a), y = __builtin_bit_cast(BkBytes, b);
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    int s = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const unsigned v = __shfl_sync(0xFFFFFFFFu, x.word[k], row + 2 * e);
+#pragma unroll
+      for (int i = 0; i < 32; i += 8)
+        s += static_cast<int>((v >> i) & 0xFFu) * static_cast<signed char>((y.word[k] >> i) & 0xFFu);
+    }
+    c[e] += s;
   }
-  return bk_wmma(x, y, c);
+  return c;
 }
-#define __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c) bk_wmma_bf16(a, b, c)
+#define __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32 bk_wmma_iu8
+#define __builtin_amdgcn_wave_barrier() __syncwarp()
 /// x of lane l ^ n.
 BK float bk_xor(float x, int n) { return __shfl_xor_sync(0xFFFFFFFFu, x, n); }
 #define __HIP_MEMORY_SCOPE_AGENT 3

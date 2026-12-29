@@ -1,6 +1,7 @@
 // The stand-ins of bk_shim.hpp against what the AMD instructions do.
 #include <cstdio>
 using v16h = _Float16 __attribute__((ext_vector_type(16)));
+using v16s = short __attribute__((ext_vector_type(16)));
 using v8f = float __attribute__((ext_vector_type(8)));
 __global__ void Test(int* bad) {
   const int l = threadIdx.x & 31;
@@ -11,6 +12,29 @@ __global__ void Test(int* bad) {
     const int half = l & 16, i = 2 * e + (l >> 4) + half, j = l; float s = 0;
     for (int k = 0; k < 16; ++k) s += float((i + k) * (3 * j - 2 * k));
     if (c[e] != s) atomicAdd(bad, 1);
+  }
+  // The same numbers as BF16, which holds them exactly.
+  v16s p, r; v8f d = {};
+  for (int k = 0; k < 16; ++k) {
+    p[k] = static_cast<short>(__builtin_bit_cast(unsigned, float(l + k)) >> 16);
+    r[k] = static_cast<short>(__builtin_bit_cast(unsigned, float(3 * l - 2 * k)) >> 16);
+  }
+  d = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(p, r, d);
+  for (int e = 0; e < 8; ++e)
+    if (d[e] != c[e]) atomicAdd(bad, 1);
+  // Bytes: A to 255 unsigned, B negative too.
+  using v4i = int __attribute__((ext_vector_type(4)));
+  using v8i = int __attribute__((ext_vector_type(8)));
+  v4i u = {}, w = {}; v8i t = {5, 5, 5, 5, 5, 5, 5, 5};
+  for (int k = 0; k < 16; ++k) {
+    u[k / 4] |= static_cast<int>(static_cast<unsigned>(255 - 5 * l - k) << (8 * (k % 4)));
+    w[k / 4] |= static_cast<int>(static_cast<unsigned>((3 * l - 7 * k) & 0xFF) << (8 * (k % 4)));
+  }
+  t = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(false, u, true, w, t, false);
+  for (int e = 0; e < 8; ++e) {
+    const int i = 2 * e + (l >> 4) + (l & 16); int s = 5;
+    for (int k = 0; k < 16; ++k) s += (255 - 5 * i - k) * (3 * l - 7 * k);
+    if (t[e] != s) atomicAdd(bad, 1);
   }
   if (__builtin_amdgcn_perm(0x77665544u, 0x33221100u, 0x0C070401u) != 0x00774411u) atomicAdd(bad + 1, 1);
   if (__builtin_amdgcn_permlanex16(0, l, 0x76543210, 0xfedcba98, false, false) != (l ^ 16)) atomicAdd(bad + 2, 1);
