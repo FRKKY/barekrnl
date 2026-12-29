@@ -240,6 +240,10 @@ fn read_val(r: &mut impl Read, ty: u32) -> Result<GgufValue, String> {
         9 => {
             let elem_ty = read_u32(r)?;
             let count = read_u64(r)? as usize;
+            // Real files hold flat arrays; nesting would recurse without a limit.
+            if elem_ty == 9 {
+                return Err("gguf nested array".into());
+            }
             let mut arr = Vec::with_capacity(count.min(4096));
             for _ in 0..count {
                 arr.push(read_val(r, elem_ty)?);
@@ -268,7 +272,8 @@ impl GgufFile {
         let n_tensors = read_u64(&mut r)? as usize;
         let n_kv = read_u64(&mut r)? as usize;
 
-        let mut metadata = HashMap::with_capacity(n_kv);
+        // The counts are from the file: cap what is reserved up front.
+        let mut metadata = HashMap::with_capacity(n_kv.min(4096));
         for _ in 0..n_kv {
             let key = read_str(&mut r)?;
             let ty = read_u32(&mut r)?;
@@ -282,10 +287,13 @@ impl GgufFile {
             .unwrap_or(32)
             .max(1);
 
-        let mut tensors = HashMap::with_capacity(n_tensors);
+        let mut tensors = HashMap::with_capacity(n_tensors.min(4096));
         for _ in 0..n_tensors {
             let name = read_str(&mut r)?;
             let n_dims = read_u32(&mut r)? as usize;
+            if n_dims > 8 {
+                return Err(format!("gguf tensor {name}: {n_dims} dimensions"));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             let mut n_elems = 1usize;
             for _ in 0..n_dims {
@@ -298,7 +306,9 @@ impl GgufFile {
             let bs = ggml_type.block_size();
             let ts = ggml_type.type_size_bytes();
             let n_blocks = n_elems.div_ceil(bs);
-            let byte_len = n_blocks * ts;
+            let byte_len = n_blocks
+                .checked_mul(ts)
+                .ok_or_else(|| format!("gguf tensor {name}: size overflows"))?;
             tensors.insert(
                 name.clone(),
                 GgufTensorInfo {
@@ -314,8 +324,12 @@ impl GgufFile {
         let pos = r.stream_position().map_err(|e| format!("gguf seek pos: {e}"))?;
         let align_u64 = alignment as u64;
         let data_start = pos.div_ceil(align_u64) * align_u64;
+        // A skeleton may end early, so offsets past the file are the loaders' to refuse.
         for info in tensors.values_mut() {
-            info.data_offset += data_start;
+            info.data_offset = info
+                .data_offset
+                .checked_add(data_start)
+                .ok_or_else(|| format!("gguf tensor {}: offset overflows", info.name))?;
         }
 
         Ok(Self {
@@ -676,4 +690,40 @@ pub fn write_gguf_v3(
         }
     }
     f.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(name: &str, body: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("barekrnl-gguf-{}-{name}", std::process::id()));
+        let mut file = GGUF_MAGIC.to_le_bytes().to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend(body);
+        std::fs::write(&path, file).unwrap();
+        let why = GgufFile::open(&path).err().unwrap_or_default();
+        std::fs::remove_file(&path).unwrap();
+        why
+    }
+
+    fn u64s(values: &[u64]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn counts_from_a_damaged_header_end_in_an_error() {
+        assert!(!refused("kv", &u64s(&[0, u64::MAX])).is_empty());
+        assert!(!refused("tensors", &u64s(&[u64::MAX, 0])).is_empty());
+        let mut dims = u64s(&[1, 0, 1]);
+        dims.push(b'a');
+        dims.extend(u32::MAX.to_le_bytes());
+        assert!(refused("dims", &dims).contains("dimensions"));
+        let mut nested = u64s(&[0, 1, 1]);
+        nested.push(b'k');
+        nested.extend(9u32.to_le_bytes());
+        nested.extend(9u32.to_le_bytes());
+        nested.extend(u64s(&[1]));
+        assert!(refused("nested", &nested).contains("nested"));
+    }
 }
