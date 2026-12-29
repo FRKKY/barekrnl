@@ -111,8 +111,9 @@ impl Builder {
     fn put(&mut self, value: Value) {
         match self.open.last_mut() {
             Some((_, Value::Array(items))) => items.push(value),
-            Some((_, object @ Value::Object(_))) => {
-                object.set(self.key.take().unwrap_or_default(), value);
+            // The parser rejects duplicate keys; set() would make a large object quadratic.
+            Some((_, Value::Object(members))) => {
+                members.push((self.key.take().unwrap_or_default(), value));
             }
             _ => self.root = Some(value),
         }

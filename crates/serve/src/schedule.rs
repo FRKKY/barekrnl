@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use barekrnl_decode::SamplingParams;
+use barekrnl_decode::{GrammarSession, SamplingParams};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cache::Cache;
@@ -43,10 +43,15 @@ pub trait Model {
     /// Goes on after a pause. Only one session is paused at a time.
     fn resume(&mut self, s: &mut Self::Session) -> Result<bool>;
     /// The token after a prompt that was read to its end.
-    fn first(&mut self, s: &mut Self::Session, sampling: &SamplingParams) -> Result<u32>;
+    fn first(
+        &mut self,
+        s: &mut Self::Session,
+        sampling: &SamplingParams,
+        grammar: Option<&mut GrammarSession>,
+    ) -> Result<u32>;
     /// Runs each lane's `next` and returns from 1 to `most` tokens after it.
     /// All of them but the last have run too.
-    fn write(&mut self, lanes: &mut [Lane<'_, Self::Session>]) -> Result<Vec<Vec<u32>>>;
+    fn write(&mut self, lanes: &mut [Lane<'_, Self::Session>]) -> Result<Vec<Result<Vec<u32>>>>;
 }
 
 pub struct Lane<'a, S> {
@@ -56,6 +61,9 @@ pub struct Lane<'a, S> {
     /// Tokens written so far: the draw's number.
     pub wrote: usize,
     pub sampling: &'a SamplingParams,
+    /// Allows only some tokens. It has taken every token written so far, and
+    /// takes those of this step.
+    pub grammar: Option<&'a mut GrammarSession>,
 }
 
 pub struct Request {
@@ -64,6 +72,7 @@ pub struct Request {
     pub shared: usize,
     pub max_tokens: usize,
     pub sampling: SamplingParams,
+    pub grammar: Option<GrammarSession>,
     /// Closing the other end cancels the request.
     pub events: UnboundedSender<Event>,
 }
@@ -284,7 +293,8 @@ impl<M: Model> Scheduler<M> {
             }
         }
         if done && tokens.len() == prompt.len() {
-            let first = self.model.first(session, &job.request.sampling)?;
+            let grammar = job.request.grammar.as_mut();
+            let first = self.model.first(session, &job.request.sampling, grammar)?;
             self.publish(at, &[first]);
         }
         Ok(())
@@ -294,12 +304,13 @@ impl<M: Model> Scheduler<M> {
         let context = self.model.context();
         let (mut lanes, mut at) = (Vec::new(), Vec::new());
         for (i, slot) in self.slots.iter_mut().enumerate() {
-            let Some(job) = &slot.job else { continue };
+            let Some(job) = &mut slot.job else { continue };
             let Some(next) = job.next else { continue };
             // `next` and every token but the last need a place.
             let most = (job.request.max_tokens - job.wrote).min(context - slot.tokens.len());
             let (wrote, sampling) = (job.wrote, &job.request.sampling);
-            lanes.push(Lane { session: &mut slot.session, next, most, wrote, sampling });
+            let grammar = job.request.grammar.as_mut();
+            lanes.push(Lane { session: &mut slot.session, next, most, wrote, sampling, grammar });
             at.push(i);
         }
         if lanes.is_empty() {
@@ -308,6 +319,13 @@ impl<M: Model> Scheduler<M> {
         match self.model.write(&mut lanes) {
             Ok(written) => {
                 for (at, tokens) in at.into_iter().zip(written) {
+                    let tokens = match tokens {
+                        Ok(tokens) => tokens,
+                        Err(why) => {
+                            self.fail(at, &why);
+                            continue;
+                        }
+                    };
                     let slot = &mut self.slots[at];
                     slot.tokens.extend(slot.job.as_ref().and_then(|job| job.next));
                     slot.tokens.extend(tokens.split_last().map_or(&[][..], |(_, ran)| ran));
@@ -354,6 +372,8 @@ mod tests {
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     const STOP: u32 = 0;
+    /// A token whose own reply fails when written from.
+    const BAD: u32 = 66;
 
     /// Writes the last token plus one, two tokens a step, and checks that
     /// it is driven as the engine demands.
@@ -415,10 +435,15 @@ mod tests {
             self.paused = (s.slices > 0).then_some(s.id);
             Ok(s.slices == 0)
         }
-        fn first(&mut self, s: &mut Tape, _: &SamplingParams) -> Result<u32> {
+        fn first(
+            &mut self,
+            s: &mut Tape,
+            _: &SamplingParams,
+            _: Option<&mut GrammarSession>,
+        ) -> Result<u32> {
             Ok(s.ran[s.ran.len() - 1] + 1)
         }
-        fn write(&mut self, lanes: &mut [Lane<'_, Tape>]) -> Result<Vec<Vec<u32>>> {
+        fn write(&mut self, lanes: &mut [Lane<'_, Tape>]) -> Result<Vec<Result<Vec<u32>>>> {
             self.log.push("write");
             if self.broken {
                 return Err("lost the device".into());
@@ -426,11 +451,15 @@ mod tests {
             let mut out = Vec::new();
             for lane in lanes {
                 assert!(lane.most > 0);
+                if lane.next == BAD {
+                    out.push(Err("bad grammar".into()));
+                    continue;
+                }
                 let up = |by| if lane.next + by == 100 { STOP } else { lane.next + by };
                 let new: Vec<u32> = (1..=2).take(lane.most).map(up).collect();
                 lane.session.ran.push(lane.next);
                 lane.session.ran.extend(&new[..new.len() - 1]);
-                out.push(new);
+                out.push(Ok(new));
             }
             Ok(out)
         }
@@ -443,7 +472,9 @@ mod tests {
     fn ask(s: &mut Scheduler<Counter>, prompt: Vec<u32>, max: usize) -> UnboundedReceiver<Event> {
         let (events, reply) = unbounded_channel();
         let sampling = SamplingParams::default();
-        s.queue.push_back(Request { prompt, shared: 600, max_tokens: max, sampling, events });
+        let grammar = None;
+        let (shared, max_tokens) = (600, max);
+        s.queue.push_back(Request { prompt, shared, max_tokens, sampling, grammar, events });
         reply
     }
 
@@ -515,6 +546,16 @@ mod tests {
         assert_eq!(cached(&mut s, &[5]), Event::Started { cached: 600 });
         // The first one's next prompt, its reply rewritten by the client.
         assert_eq!(cached(&mut s, &[1, 2, 40, 41]), Event::Started { cached: 602 });
+    }
+
+    #[test]
+    fn one_failed_lane_leaves_the_others_writing() {
+        let mut s = scheduler(2);
+        let bad = ask(&mut s, vec![BAD - 1], 9);
+        let good = ask(&mut s, vec![5], 3);
+        finish(&mut s);
+        assert_eq!(all(bad).last(), Some(&Event::Failed("bad grammar".into())));
+        assert_eq!(all(good).last(), Some(&Event::Done(Finish::Length)));
     }
 
     #[test]

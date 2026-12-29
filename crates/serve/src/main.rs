@@ -7,6 +7,7 @@ use std::sync::mpsc::channel;
 use barekrnl_nemochonk::engine::{Engine, MAX_BATCH};
 use barekrnl_nemochonk::gguf_files::GgufFiles;
 use barekrnl_nemochonk::text::tokenizer::Tokenizer;
+use barekrnl_serve::constraint::Constraints;
 use barekrnl_serve::http::{App, router};
 use barekrnl_serve::nemochonk::NemoChonk;
 use barekrnl_serve::schedule::Scheduler;
@@ -49,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Taken first: a used port fails before the model loads.
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     let tokenizer = Arc::new(Tokenizer::from_gguf_path(&args.model)?);
+    let constraints = Constraints::new(&tokenizer)?;
     let (trunk, mtp) = (GgufFiles::open(&args.model)?, GgufFiles::open(&args.mtp)?);
     let engine = Engine::load(&trunk, Some(&mtp), Some(args.context))?;
     let context = engine.max_context();
@@ -56,7 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut scheduler = Scheduler::new(model, args.sessions, args.cache_mib << 20)?;
     let (requests, queue) = channel();
     let worker = std::thread::spawn(move || scheduler.run(&queue));
-    let app = router(App { name: args.name, context, tokenizer, requests });
+    let app = router(App { name: args.name, context, tokenizer, constraints, requests });
     let mut term = signal(SignalKind::terminate())?;
     eprintln!("listening on http://{}", args.listen);
     axum::serve(listener, app)

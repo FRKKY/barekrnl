@@ -6,8 +6,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use barekrnl_decode::SamplingParams;
+use barekrnl_decode::{GrammarSession, SamplingParams};
 use barekrnl_nemochonk::text::tokenizer::Tokenizer;
+use barekrnl_serve::constraint::Constraints;
 use barekrnl_serve::http::{App, router};
 use barekrnl_serve::schedule::{Lane, Model, Result, Scheduler};
 use serde_json::{Value, json};
@@ -48,12 +49,17 @@ impl Model for Reciter {
     fn resume(&mut self, (): &mut ()) -> Result<bool> {
         Ok(true)
     }
-    fn first(&mut self, (): &mut (), _: &SamplingParams) -> Result<u32> {
+    fn first(
+        &mut self,
+        (): &mut (),
+        _: &SamplingParams,
+        _: Option<&mut GrammarSession>,
+    ) -> Result<u32> {
         Ok(self.reply[0])
     }
-    fn write(&mut self, lanes: &mut [Lane<'_, ()>]) -> Result<Vec<Vec<u32>>> {
+    fn write(&mut self, lanes: &mut [Lane<'_, ()>]) -> Result<Vec<Result<Vec<u32>>>> {
         let rest = |lane: &Lane<'_, ()>| {
-            self.reply[lane.wrote..].iter().copied().take(lane.most.min(2)).collect()
+            Ok(self.reply[lane.wrote..].iter().copied().take(lane.most.min(2)).collect())
         };
         Ok(lanes.iter().map(rest).collect())
     }
@@ -84,7 +90,8 @@ async fn chat_over_http() {
     std::thread::spawn(move || scheduler.run(&queue));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = App { name: "m".into(), context: 4096, tokenizer, requests };
+    let constraints = Constraints::new(&tokenizer).unwrap();
+    let app = App { name: "m".into(), context: 4096, tokenizer, constraints, requests };
     tokio::spawn(async move { axum::serve(listener, router(app)).await });
 
     let ask = json!({ "messages": [{ "role": "user", "content": "hi" }], "temperature": 0 });
@@ -125,9 +132,22 @@ async fn chat_over_http() {
     assert_eq!(v["choices"][0]["finish_reason"], "length");
     assert_eq!(v["usage"]["completion_tokens"], 1);
 
+    // A stop string ends the answer before it, and with it the reply.
+    let (_, body) = post(&base, &with(json!({ "stop": "하세" })));
+    let v: Value = serde_json::from_str(&body).unwrap();
+    let choice = &v["choices"][0];
+    assert_eq!(
+        (&choice["message"]["content"], &choice["finish_reason"]),
+        (&json!("안녕"), &json!("stop"))
+    );
+    assert!(choice["message"]["tool_calls"].is_null());
+    let (_, body) = post(&base, &with(json!({ "stop": ["하세"], "stream": true })));
+    assert!(body.trim_end().ends_with("data: [DONE]") && !body.contains("tool_calls"), "{body}");
+
     for refused in [
-        json!({ "stop": ["x"] }),
-        json!({ "response_format": { "type": "json_object" } }),
+        json!({ "stop": [""] }),
+        json!({ "logprobs": true }),
+        json!({ "response_format": { "type": "xml" } }),
         json!({ "tool_choice": "required" }),
         json!({ "temperature": 9 }),
         json!({ "max_tokens": 0 }),
