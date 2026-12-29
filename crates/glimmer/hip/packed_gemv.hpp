@@ -45,6 +45,9 @@ struct DeviceActivations {
   std::uint32_t* codes{nullptr};  ///< [rows][cols / 4]
   float* sums{nullptr};           ///< [rows][cols / 256], sum of each group
   float* scale{nullptr};          ///< [rows]
+  /// Fine rounding, when non-null: [rows][cols / 32], one scale per 32
+  /// columns. `sums` are then of code times that scale, and `scale` is 1.
+  float* blocks{nullptr};
 };
 
 /// Most activation rows LaunchPackedGemv takes.
