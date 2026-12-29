@@ -1,5 +1,5 @@
-// Flat launchers for hip/nemochonk_draft_head.hip, nemochonk_head_screen.hip
-// and nemochonk_sparse_gemv.hip (adapters.hpp).
+// Flat launchers for hip/nemochonk_draft_head.hip, nemochonk_head_screen.hip,
+// nemochonk_prefetch.hip and nemochonk_sparse_gemv.hip (adapters.hpp).
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -11,6 +11,7 @@
 #include "crates/nemochonk/hip/nemochonk_draft_head.hpp"
 #include "crates/nemochonk/hip/nemochonk_head_screen.hpp"
 #include "crates/nemochonk/hip/nemochonk_mega_batch.hpp"
+#include "crates/nemochonk/hip/nemochonk_prefetch.hpp"
 #include "crates/nemochonk/hip/nemochonk_sparse_gemv.hpp"
 #include "crates/nemochonk/kernels/adapters.hpp"
 
@@ -199,6 +200,16 @@ bool ColGemvQ8(const void* qs, const void* d, std::uint32_t n, std::uint32_t k,
                             .n = I(n),
                             .k = I(k)};
   hipk::ColGemvQ8(stream, w, x, I(ldx), y, I(ldy), I(rows), scratch);
+  return true;
+}
+
+bool Prefetch(const void* a, std::size_t a_bytes, const void* b,
+              std::size_t b_bytes, hipStream_t stream) {
+  if (a == nullptr)
+    return false;
+  hipk::PrefetchRanges ranges{.data = {a, b}, .bytes = {a_bytes, b_bytes}};
+  ranges.n = b != nullptr ? 2 : 1;
+  hipk::Prefetch(stream, ranges);
   return true;
 }
 
