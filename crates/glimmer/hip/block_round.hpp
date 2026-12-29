@@ -5,7 +5,7 @@
 // in FP32. Also compiled for the host by the test in src/engine.rs.
 #include <math.h>
 
-#ifdef __HIP__
+#if defined(__HIP__) || defined(__CUDACC__)  // the NVIDIA test build is CUDA
 #define GUFO_HOST_DEVICE __host__ __device__ __forceinline__
 #else
 #define GUFO_HOST_DEVICE inline
