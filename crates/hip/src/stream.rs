@@ -1792,6 +1792,24 @@ impl<'f> Fork<'f> {
         Ok(())
     }
 
+    /// Ends the fork's claim on one buffer while the fork goes on: the parent
+    /// runs after the side's work queued so far (`at`), then `memory` is the
+    /// parent's again and the side's later launches cannot take it. Refused
+    /// while the parent records a graph.
+    pub fn take_back(&self, memory: &Arc<Allocation>, at: &Event) -> Result<(), HipError> {
+        if self.ended.get() || self.recording.is_some() {
+            return Err(HipError::refused("take-back from an ended or recorded fork"));
+        }
+        let mut lent = self.lent.borrow_mut();
+        let Some(index) = lent.iter().position(|held| Arc::ptr_eq(held, memory)) else {
+            return Err(HipError::refused("take-back of a buffer the fork does not hold"));
+        };
+        self.side.record(at)?;
+        self.parent.wait_event(at)?;
+        lent.swap_remove(index).give_back();
+        Ok(())
+    }
+
     /// Orders the work queued on the side from now on after the parent's
     /// work so far as well, as a fork made here would, while the fork goes
     /// on: the side's earlier work still runs beside the parent, and the
