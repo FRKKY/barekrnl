@@ -57,9 +57,9 @@ impl Model for Reciter {
     ) -> Result<u32> {
         Ok(self.reply[0])
     }
-    fn write(&mut self, lanes: &mut [Lane<'_, ()>]) -> Result<Vec<Vec<u32>>> {
+    fn write(&mut self, lanes: &mut [Lane<'_, ()>]) -> Result<Vec<Result<Vec<u32>>>> {
         let rest = |lane: &Lane<'_, ()>| {
-            self.reply[lane.wrote..].iter().copied().take(lane.most.min(2)).collect()
+            Ok(self.reply[lane.wrote..].iter().copied().take(lane.most.min(2)).collect())
         };
         Ok(lanes.iter().map(rest).collect())
     }
