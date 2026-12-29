@@ -3,10 +3,8 @@
 //! once for all rows, and a session's rows have the bytes of a pass of their
 //! own.
 
-use std::ops::Range;
-
 use barekrnl_hip::{
-    DeviceBuffer, DeviceSlice, DeviceSliceMut, Event, Launch, PinnedBuffer, Stream,
+    DeviceBuffer, DeviceSlice, DeviceSliceMut, Event, Fork, Launch, PinnedBuffer, Stream,
 };
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
@@ -65,21 +63,28 @@ pub(crate) struct StepWork {
     pub score: DeviceBuffer<f32>,
     /// Partial sums of the column GEMV.
     pub columns: DeviceBuffer<f32>,
-    /// The experts' latent `[rows][768]` and the shared expert's hidden
-    /// values: apart from `Work::phase`, which the routed experts write on the
-    /// main stream while the side stream writes these.
-    latent: DeviceBuffer<f32>,
-    shared_hid: DeviceBuffer<f32>,
-    side: Side,
+    /// The routed experts' buffers, laid out as [`Work::ffn`] lays them in
+    /// `Work::phase`, which the mixer writes while they run.
+    routed: DeviceBuffer<f32>,
 }
 
-/// The second stream of a step's experts and its events.
-struct Side {
+/// The second stream of a step and its events.
+pub(crate) struct Side {
     stream: Stream,
     start: Event,
     done: Event,
-    latent: Event,
     prefetch: Event,
+}
+
+impl Side {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            stream: Stream::new()?,
+            start: Event::new()?,
+            done: Event::new()?,
+            prefetch: Event::new()?,
+        })
+    }
 }
 
 /// A verification not accepted yet.
@@ -117,20 +122,14 @@ impl Steps {
         let words = sizes::GDP_SYNC_WORDS.max(sizes::GDP_BATCH_SYNC_WORDS);
         let mut sync = stream.alloc_persistent(words)?;
         stream.fill_bytes(sync.as_mut_slice(), 0)?;
+        let rows = Rows::resident(stream, Kind::Step, MAX_BATCH_ROWS, m.max_context)?;
+        let routed = stream.alloc_persistent(rows.work.phase.len())?;
         Ok(Self {
-            rows: Rows::resident(stream, Kind::Step, MAX_BATCH_ROWS, m.max_context)?,
+            rows,
             work: StepWork {
                 score: score_buffer(stream, m.max_context)?,
                 columns: stream.alloc_persistent(columns)?,
-                latent: stream.alloc_persistent(MAX_BATCH_ROWS * sizes::LATENT)?,
-                shared_hid: stream.alloc_persistent(MAX_BATCH_ROWS * LD_HID)?,
-                side: Side {
-                    stream: Stream::new()?,
-                    start: Event::new()?,
-                    done: Event::new()?,
-                    latent: Event::new()?,
-                    prefetch: Event::new()?,
-                },
+                routed,
             },
             logits: stream.alloc_persistent(MAX_BATCH_ROWS * VOCAB)?,
             log: stream.alloc_persistent(m.trunk.gdp_blocks * sizes::GDP_LOG_FLOATS)?,
@@ -547,8 +546,22 @@ impl PassLayers for StepLayers<'_, '_> {
         self.prefetch_input(m)
     }
 
-    fn moe(&mut self, m: &Model, work: &mut Work, moe: &Moe) -> Result<()> {
-        experts(m, &m.trunk.arena, work, self.work, moe, self.rows)?;
+    fn route<'m>(&mut self, m: &'m Model, work: &mut Work, moe: &Moe) -> Result<Option<Fork<'m>>> {
+        route(m, &m.trunk.arena, work, self.work, moe, self.rows).map(Some)
+    }
+
+    fn moe(
+        &mut self,
+        m: &Model,
+        work: &mut Work,
+        moe: &Moe,
+        routed: Option<Fork<'_>>,
+    ) -> Result<()> {
+        let (arena, rows) = (&m.trunk.arena, self.rows);
+        match routed {
+            Some(routed) => finish(m, arena, work, self.work, moe, rows, routed)?,
+            None => experts(m, arena, work, self.work, moe, rows)?,
+        }
         self.prefetch_input(m)
     }
 }
@@ -594,7 +607,7 @@ impl StepLayers<'_, '_> {
         };
         let a = head(first, most)?;
         let b = second.map(|(slot, most)| head(slot, most)).transpose()?;
-        let side = &self.work.side;
+        let side = &m.side;
         m.stream.record(&side.prefetch)?;
         side.stream.wait_event(&side.prefetch)?;
         let b_len = b.map_or(0, |b| b.len());
@@ -852,7 +865,8 @@ fn filter_keys(
         || filter_held(m, score)?)
 }
 
-/// A squared-ReLU FFN: `work.xf` to `work.fed`.
+/// A squared-ReLU FFN: `work.xf` to `work.fed`. The down projection of few
+/// rows reads the columns of nonzero inputs only (`Down`).
 fn relu2(
     m: &Model,
     arena: &Arena,
@@ -861,41 +875,22 @@ fn relu2(
     ffn: &Relu2,
     rows: usize,
 ) -> Result<()> {
-    let (hid, span) = (&mut work.phase, work.ffn.hid.all());
-    let (xf, to) = (work.xf.as_slice(), work.fed.as_mut_slice());
-    let columns = step.columns.as_mut_slice();
-    relu2_on(&m.stream, arena, ffn, xf, (hid, span), to, columns, rows)
-}
-
-/// [`relu2`] on `stream` with its own buffers. The down projection of few
-/// rows reads the columns of nonzero inputs only (`Down`).
-#[allow(clippy::too_many_arguments)]
-fn relu2_on(
-    stream: &Stream,
-    arena: &Arena,
-    ffn: &Relu2,
-    xf: DeviceSlice<'_, f32>,
-    (hid, span): (&mut DeviceBuffer<f32>, Range<usize>),
-    fed: DeviceSliceMut<'_, f32>,
-    columns_scratch: DeviceSliceMut<'_, f32>,
-    rows: usize,
-) -> Result<()> {
-    let to = (hid.slice_mut(span.clone()), LD_HID);
-    arena.q8(ffn.up)?.mm(stream, Kind::Step, (xf, LD), to, rows, RELU2)?;
-    let from = (hid.slice(span), LD_HID);
-    let to = (fed, LD);
+    let (stream, hid) = (&m.stream, work.ffn.hid.all());
+    let xf = (work.xf.as_slice(), LD);
+    let to = (work.phase.slice_mut(hid.clone()), LD_HID);
+    arena.q8(ffn.up)?.mm(stream, Kind::Step, xf, to, rows, RELU2)?;
+    let from = (work.phase.slice(hid), LD_HID);
+    let to = (work.fed.as_mut_slice(), LD);
     match &ffn.down_columns {
         Some(columns) if rows <= sizes::COL_GEMV_ROWS => {
-            columns.mm(stream, from, to, rows, columns_scratch)
+            columns.mm(stream, from, to, rows, step.columns.as_mut_slice())
         }
         _ => arena.q8(ffn.down)?.mm(stream, Kind::Step, from, to, rows, STORE),
     }
 }
 
 /// The routed experts of `work.xs` and the shared one of `work.xf`, to
-/// `work.fed` (`MoeFfn` of a step). `latent_down` and the shared expert run
-/// on the side stream: the router and the selection leave most of the device
-/// idle. Every value is the one the serial order computes.
+/// `work.fed` (`MoeFfn` of a step).
 pub(crate) fn experts(
     m: &Model,
     arena: &Arena,
@@ -904,26 +899,37 @@ pub(crate) fn experts(
     moe: &Moe,
     rows: usize,
 ) -> Result<()> {
+    let routed = route(m, arena, work, step, moe, rows)?;
+    finish(m, arena, work, step, moe, rows, routed)
+}
+
+/// Queues the routed experts of `work.xs` up to their normed latent on the
+/// side stream (`QueueExperts`). They read nothing the mixer writes, so the
+/// mixer and the shared expert run beside them until [`finish`].
+fn route<'m>(
+    m: &'m Model,
+    arena: &Arena,
+    work: &mut Work,
+    step: &mut StepWork,
+    moe: &Moe,
+    rows: usize,
+) -> Result<Fork<'m>> {
     const EXPERTS: u32 = sizes::EXPERTS as u32;
-    let (stream, spans, n) = (&m.stream, work.ffn, rows as u32);
-    let Side { stream: side, start, done, latent: latent_done, .. } = &step.side;
-    let fork = stream.fork(side, start, done)?;
+    let (side, spans, n) = (&m.side.stream, work.ffn, rows as u32);
+    let fork = m.stream.fork(side, &m.side.start, &m.side.done)?;
     fork.lend(work.xs.allocation())?;
-    fork.lend(work.xf.allocation())?;
-    let latent = step.latent.allocation().clone();
-    fork.hand_over(&latent)?;
-    fork.hand_over(step.shared_hid.allocation())?;
-    fork.hand_over(step.columns.allocation())?;
-    fork.hand_over(work.fed.allocation())?;
+    fork.hand_over(step.routed.allocation())?;
+    fork.hand_over(work.ids.allocation())?;
+    let buffer = &mut step.routed;
     let xs = (work.xs.as_slice(), LD);
-    let to = (step.latent.as_mut_slice(), sizes::LATENT);
-    arena.q8(moe.latent_down)?.mm(side, Kind::Step, xs, to, rows, STORE)?;
-    let router = work.phase.slice_mut(spans.router.all());
-    arena.dense(moe.router)?.mm(stream, false, xs, router, rows)?;
+    let latent = (buffer.slice_mut(spans.latent.all()), sizes::LATENT);
+    arena.q8(moe.latent_down)?.mm(side, Kind::Step, xs, latent, rows, STORE)?;
+    let router = buffer.slice_mut(spans.router.all());
+    arena.dense(moe.router)?.mm(side, false, xs, router, rows)?;
     let routed = 0..rows * sizes::SLOTS;
-    let ([router], [weights]) = work.phase.views([spans.router.all()], [spans.weights.all()]);
+    let ([router], [weights]) = buffer.views([spans.router.all()], [spans.weights.all()]);
     launched(k::router_select(
-        stream,
+        side,
         router,
         arena.floats(moe.router_bias)?,
         m.config.expert_weights_scale,
@@ -931,30 +937,14 @@ pub(crate) fn experts(
         weights,
         n,
     ))?;
-    // The main stream waits for latent_down alone, not for the shared expert
-    // queued after it.
-    fork.take_back(&latent, latent_done)?;
-    let hid = 0..rows * LD_HID;
-    relu2_on(
-        side,
-        arena,
-        &moe.shared,
-        work.xf.as_slice(),
-        (&mut step.shared_hid, hid),
-        work.fed.as_mut_slice(),
-        step.columns.as_mut_slice(),
-        rows,
-    )?;
     let ids = work.ids.slice(routed);
     let (up, down) = (arena.experts(moe.up_exps)?, arena.experts(moe.down_exps)?);
-    let h = work.phase.slice_mut(spans.h.all());
-    let latent = step.latent.as_slice();
-    launched(k::moe_up(stream, up.qs, up.e, up.packed, latent, ids, h, n, EXPERTS))?;
-    let ([h, weights], [slots, normed]) = work
-        .phase
-        .views([spans.h.all(), spans.weights.all()], [spans.slots.all(), spans.normed.all()]);
+    let ([latent], [h]) = buffer.views([spans.latent.all()], [spans.h.all()]);
+    launched(k::moe_up(side, up.qs, up.e, up.packed, latent, ids, h, n, EXPERTS))?;
+    let ([h, weights], [slots, normed]) =
+        buffer.views([spans.h.all(), spans.weights.all()], [spans.slots.all(), spans.normed.all()]);
     launched(k::moe_down(
-        stream,
+        side,
         down.qs,
         down.e,
         h,
@@ -968,8 +958,23 @@ pub(crate) fn experts(
         n,
         EXPERTS,
     ))?;
-    fork.join()?;
-    let normed = (work.phase.slice(spans.normed.all()), LD_LAT);
+    Ok(fork)
+}
+
+/// The shared expert on the main stream, then, once [`route`]'s experts are
+/// done, their `latent_up` added to it.
+fn finish(
+    m: &Model,
+    arena: &Arena,
+    work: &mut Work,
+    step: &mut StepWork,
+    moe: &Moe,
+    rows: usize,
+    routed: Fork<'_>,
+) -> Result<()> {
+    relu2(m, arena, work, step, &moe.shared, rows)?;
+    routed.join()?;
+    let normed = (step.routed.slice(work.ffn.normed.all()), LD_LAT);
     let to = (work.fed.as_mut_slice(), LD);
-    arena.q8(moe.latent_up)?.mm(stream, Kind::Step, normed, to, rows, ADD)
+    arena.q8(moe.latent_up)?.mm(&m.stream, Kind::Step, normed, to, rows, ADD)
 }

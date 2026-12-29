@@ -3,7 +3,7 @@
 //! steps have in common. Each kind of pass brings its layers
 //! ([`PassLayers`]).
 
-use barekrnl_hip::{DeviceSlice, DeviceSliceMut, Launch, Stream};
+use barekrnl_hip::{DeviceSlice, DeviceSliceMut, Fork, Launch, Stream};
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
 
@@ -17,10 +17,13 @@ use crate::state_layout::KeyRows;
 use super::mtp::MtpHead;
 use super::ops::{Kind, STORE, output};
 use super::scratch::{EMBD, LD, Rows, VOCAB, Work};
+use super::step::Side;
 
 /// What every pass reads.
 pub(crate) struct Model {
     pub stream: Stream,
+    /// Beside `stream` in decode and verification.
+    pub side: Side,
     pub config: Config,
     pub max_context: usize,
     pub trunk: Trunk,
@@ -49,9 +52,26 @@ pub(crate) trait PassLayers {
     /// A squared-ReLU FFN: `work.xf` (F16 in prompt passes) to `work.fed`.
     fn relu2(&mut self, m: &Model, work: &mut Work, ffn: &Relu2) -> Result<()>;
 
+    /// Starts a block's routed experts beside its mixer, if this pass does:
+    /// `work.xs` is made and stays as it is until [`Self::moe`].
+    fn route<'m>(
+        &mut self,
+        _m: &'m Model,
+        _work: &mut Work,
+        _moe: &Moe,
+    ) -> Result<Option<Fork<'m>>> {
+        Ok(None)
+    }
+
     /// The experts: `work.xs` and, for the shared one, `work.xf` to
-    /// `work.fed`.
-    fn moe(&mut self, m: &Model, work: &mut Work, moe: &Moe) -> Result<()>;
+    /// `work.fed`. `routed` is what [`Self::route`] started.
+    fn moe(
+        &mut self,
+        m: &Model,
+        work: &mut Work,
+        moe: &Moe,
+        routed: Option<Fork<'_>>,
+    ) -> Result<()>;
 }
 
 /// Whether a block's mixer input is stored as F16: a prompt pass's
@@ -178,6 +198,10 @@ impl Model {
         let next_half = next.is_some_and(|next| half_mixer_input(P::KIND, next));
         let (stream, eps, n, ld) = (&self.stream, self.config.rms_eps, rows as u32, LD as u32);
 
+        let routed = match block.ffn.as_ref().map(|ffn| &ffn.layers) {
+            Some(Layers::Moe { moe, .. }) => layers.route(self, &mut r.work, moe)?,
+            _ => None,
+        };
         layers.mixer(self, &mut r.work, il, &block.mixer)?;
         let mix = arena.floats(block.hc.mix)?;
         let write = arena.floats(block.hc.write)?;
@@ -233,7 +257,7 @@ impl Model {
         }
         match &ffn.layers {
             Layers::Dense(ffn) => layers.relu2(self, &mut r.work, ffn)?,
-            Layers::Moe { moe, .. } => layers.moe(self, &mut r.work, moe)?,
+            Layers::Moe { moe, .. } => layers.moe(self, &mut r.work, moe, routed)?,
         }
         let (ffn_mix, ffn_write) = (arena.floats(ffn.hc.mix)?, arena.floats(ffn.hc.write)?);
         let Work { xa, xs, mixed, fed, .. } = &mut r.work;

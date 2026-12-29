@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use barekrnl_hip::scratch_arena::TransientHold;
-use barekrnl_hip::{DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, Event, Stream};
+use barekrnl_hip::{DeviceBuffer, DeviceIndices, DeviceSlice, DeviceSliceMut, Event, Fork, Stream};
 use barekrnl_nemochonk_kernels as k;
 use barekrnl_nemochonk_kernels::sizes;
 
@@ -572,7 +572,13 @@ impl PassLayers for PromptLayers<'_> {
         relu2(m, work, ffn, self.rows)
     }
 
-    fn moe(&mut self, m: &Model, work: &mut Work, moe: &Moe) -> Result<()> {
+    fn moe(
+        &mut self,
+        m: &Model,
+        work: &mut Work,
+        moe: &Moe,
+        _routed: Option<Fork<'_>>,
+    ) -> Result<()> {
         experts(m, work, self.work, moe, self.rows)
     }
 }

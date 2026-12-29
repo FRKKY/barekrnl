@@ -6,7 +6,8 @@ The crate ports Gufo v0.44.0's `src/models/nemochonk_nano` (`6162ae2b`). Gufo ad
 
 The kernels in `hip/` have since moved to Gufo v0.45.0 (include paths changed,
 nothing else), and `src/engine/step.rs` keeps a verification's rows in a log as
-that version does. The rest of the host code still follows v0.44.0. The serving
+that version does, runs a step's routed experts on a second stream beside the
+mixer, and prefetches weights in passes of up to 4 rows. The rest of the host code still follows v0.44.0. The serving
 runner, prompt cache, image host code and tool calls are not imported, so rows
 below that name them describe rusty-gufo, not this repository.
 

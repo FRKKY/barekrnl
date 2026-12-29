@@ -170,7 +170,8 @@ impl Engine {
             .transpose()?;
         let drafts = mtp.is_some().then(|| Drafts::new(&stream)).transpose()?;
         let layout = StateLayout::new(&weights.config, max_context, mtp.is_some())?;
-        let model = Model { stream, config: weights.config, max_context, trunk: device, mtp };
+        let side = step::Side::new()?;
+        let model = Model { stream, side, config: weights.config, max_context, trunk: device, mtp };
         let (prompt, steps) = (Prompt::new(&model)?, Steps::new(&model)?);
         model.stream.synchronize()?;
         code_objects.wait().map_err(|e| bound(format!("kernel code objects: {e}")))?;

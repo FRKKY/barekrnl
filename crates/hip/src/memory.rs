@@ -1231,6 +1231,11 @@ pub struct DeviceIndices {
 }
 
 impl DeviceIndices {
+    /// For [`Fork::hand_over`](crate::Fork::hand_over).
+    pub fn allocation(&self) -> &Arc<Allocation> {
+        self.buffer.allocation()
+    }
+
     pub(crate) fn new(buffer: DeviceBuffer<u32>, spec: IndexSpec) -> Self {
         Self { buffer, spec, generation: 0, derived: None }
     }
