@@ -18,7 +18,7 @@ pub fn stream_file_region_into_uma(
     slab: &UmaSlab,
     slab_offset: usize,
 ) -> Result<(), String> {
-    if slab_offset + byte_len > slab.len() {
+    if slab_offset.checked_add(byte_len).is_none_or(|end| end > slab.len()) {
         return Err("UMA slab overflow during streaming weight load".into());
     }
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -215,5 +215,17 @@ impl QuantMatrix for UmaWeightMatrix {
         out: &mut [f32],
     ) -> Result<(), String> {
         self.gemv_m1(ctx, x, out)
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn a_length_that_wraps_is_refused_before_any_write() {
+        let slab = UmaSlab::alloc_anon(4096).unwrap();
+        let why = stream_file_region_into_uma(Path::new("/dev/zero"), 0, usize::MAX - 100, &slab, 256);
+        assert!(why.unwrap_err().contains("overflow"));
     }
 }

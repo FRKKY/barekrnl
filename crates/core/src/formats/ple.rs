@@ -45,12 +45,21 @@ impl PleNgramTable {
             return Err("ngram_embedding.safetensors too short".into());
         }
         let hdr_len = u64::from_le_bytes(mmap[0..8].try_into().unwrap()) as usize;
-        let data_base = 8 + hdr_len;
+        let data_base = hdr_len.saturating_add(8);
         if mmap.len() < data_base {
             return Err("ngram_embedding.safetensors header truncated".into());
         }
         let entries: HashMap<String, serde_json::Value> = serde_json::from_slice(&mmap[8..data_base])
             .map_err(|e| format!("parse ngram_embedding header: {e}"))?;
+        // Every tensor is sliced out of the mapping below.
+        for (key, v) in &entries {
+            let Some(at) = v.get("data_offsets").and_then(|a| a.as_array()) else { continue };
+            let at: Vec<u64> = at.iter().filter_map(serde_json::Value::as_u64).collect();
+            let data_len = (mmap.len() - data_base) as u64;
+            if !matches!(at[..], [start, end] if start <= end && end <= data_len) {
+                return Err(format!("{key}: data_offsets outside the file"));
+            }
+        }
 
         let find_entry = |suffix: &str| -> Result<(String, SafeTensorMeta), String> {
             for (k, v) in &entries {
@@ -237,6 +246,9 @@ impl PleNgramTable {
         }
         for (h, slot) in head_rows[..self.num_heads].iter_mut().enumerate() {
             let vocab = self.head_vocab_sizes[h];
+            if vocab == 0 {
+                return Err("PLE head vocab size is zero".into());
+            }
             let offset = self.head_offsets[h];
             let hash = if h < self.num_heads / 2 { hash2 } else { hash3 };
             let row = ((hash % vocab) + offset) as usize;
@@ -543,6 +555,9 @@ impl PleFp8GgufTable {
         let hash3 = hash2 ^ (u2 as u64).wrapping_mul(m[2]);
         for h in 0..self.num_heads {
             let vocab = self.head_vocab_sizes[h];
+            if vocab == 0 {
+                return Err("PLE head vocab size is zero".into());
+            }
             let offset = self.head_offsets[h];
             let hash = if h < self.num_heads / 2 { hash2 } else { hash3 };
             let row = ((hash % vocab) + offset) as usize;

@@ -384,6 +384,9 @@ impl Edge0Model {
             let info = gguf.tensors.get(name).ok_or_else(|| format!("missing tensor {name}"))?;
             let rel = (info.data_offset as usize).checked_sub(data_start)
                 .ok_or_else(|| format!("tensor {name} before data_start"))?;
+            if rel.checked_add(info.byte_len).is_none_or(|end| end > payload_len) {
+                return Err(format!("tensor {name} ends past the file"));
+            }
             let in_dim = *info.dims.first().ok_or("dim0 missing")?;
             let out_dim = info.dims.get(1).copied().unwrap_or(1);
             Ok(GgufWeightRef {
@@ -502,7 +505,18 @@ impl Edge0Model {
                 .expert_layers
                 .get(l)
                 .ok_or_else(|| format!("missing native_experts layer {l}"))?;
-            let layer_exp_bytes = cfg.num_experts * expert_meta.blob_bytes;
+            // The kernel reads three matrices and three f32 scales from each blob.
+            let needed = cfg
+                .expert_inter
+                .checked_mul(cfg.latent_dim)
+                .and_then(|n| (n / 64 * 36).checked_mul(3)?.checked_add(12));
+            if needed.is_none_or(|n| expert_meta.blob_bytes < n) {
+                return Err(format!("layer {l}: expert blobs of {} bytes are too short", expert_meta.blob_bytes));
+            }
+            let layer_exp_bytes = cfg
+                .num_experts
+                .checked_mul(expert_meta.blob_bytes)
+                .ok_or("expert table size overflows")?;
             let expert_slab = rt.alloc_registered_host_slab(layer_exp_bytes)?;
             read_exact_at_chunked(&exp_file, expert_slab.host_ptr(), expert_meta.offset, layer_exp_bytes)?;
 

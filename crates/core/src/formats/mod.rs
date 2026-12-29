@@ -54,7 +54,10 @@ pub fn load_model(path: &Path, book: &RecipeBook, fp8_uz: bool) -> Result<Loaded
         let mut entries: Vec<_> = gguf.tensors.values().cloned().collect();
         entries.sort_by_key(|a| a.data_offset);
         for t in &entries {
-            total_bytes = total_bytes.div_ceil(256) * 256 + t.byte_len;
+            total_bytes = total_bytes
+                .checked_next_multiple_of(256)
+                .and_then(|at| at.checked_add(t.byte_len))
+                .ok_or("model tensor sizes overflow")?;
         }
         let slab = Arc::new(UmaSlab::alloc_anon(total_bytes.max(4096))?);
         let mut matrices = HashMap::with_capacity(entries.len());
@@ -118,7 +121,10 @@ pub fn load_model(path: &Path, book: &RecipeBook, fp8_uz: bool) -> Result<Loaded
     let mut total_bytes = 0usize;
     let mut file_bytes_total = 0u64;
     for t in &ordered {
-        total_bytes = total_bytes.div_ceil(256) * 256 + t.byte_len;
+        total_bytes = total_bytes
+                .checked_next_multiple_of(256)
+                .and_then(|at| at.checked_add(t.byte_len))
+                .ok_or("model tensor sizes overflow")?;
         file_bytes_total += t.byte_len as u64;
     }
 
