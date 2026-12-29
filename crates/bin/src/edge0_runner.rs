@@ -46,6 +46,11 @@ fn read_exact_at_chunked(file: &File, dst: *mut u8, file_off: u64, len: usize) -
 }
 
 fn read_tensor_bytes(file: &File, info: &GgufTensorInfo) -> Result<Vec<u8>, String> {
+    // A damaged header can claim any size; check before allocating it.
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if info.data_offset.checked_add(info.byte_len as u64).is_none_or(|end| end > len) {
+        return Err(format!("tensor {} ends past the file", info.name));
+    }
     let mut buf = vec![0u8; info.byte_len];
     file.read_exact_at(&mut buf, info.data_offset)
         .map_err(|e| format!("read tensor {}: {e}", info.name))?;

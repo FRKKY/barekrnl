@@ -524,7 +524,7 @@ impl PleFp8GgufTable {
         let num_heads = head_offsets.len().min(head_vocab_sizes.len());
         let f = File::open(ple_gguf_path).map_err(|e| format!("open {}: {e}", ple_gguf_path.display()))?;
         let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {}: {e}", ple_gguf_path.display()))?;
-        let needed = (tensor.data_offset as usize) + rows.saturating_mul(head_dim);
+        let needed = (tensor.data_offset as usize).saturating_add(rows.saturating_mul(head_dim));
         if mmap.len() < needed {
             return Err(format!("ple-fp8.gguf truncated: {} < {needed}", mmap.len()));
         }
