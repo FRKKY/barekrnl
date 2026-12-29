@@ -380,6 +380,15 @@ impl Engine {
     /// next, and the probability the drafter gives each; waits. The last
     /// forward's logits are gone afterwards.
     pub fn draft(&mut self, s: &mut Session, next: u32) -> Result<Vec<(u32, f32)>> {
+        // The drafter rounds with one scale per row, into the buffers fine
+        // rounding also uses: its projections must not read the block scales.
+        let fine = self.scratch.act.blocks.take();
+        let drafts = self.draft_rows(s, next);
+        self.scratch.act.blocks = fine;
+        drafts
+    }
+
+    fn draft_rows(&mut self, s: &mut Session, next: u32) -> Result<Vec<(u32, f32)>> {
         let Self { stream, config, scratch: w, drafter, .. } = self;
         let Some(d) = drafter else {
             return Err("glimmer: no drafter is loaded".into());
