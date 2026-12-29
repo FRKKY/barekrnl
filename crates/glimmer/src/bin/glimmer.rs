@@ -104,6 +104,7 @@ fn main() -> Result<()> {
     // The first launches also load the kernels.
     generate(&mut engine, &prompts[0], 16, true)?;
     let mut same = true;
+    let (mut drafted, mut accepted) = (0, 0);
     for (i, prompt) in prompts.iter().enumerate() {
         let mut plain: Option<Vec<u32>> = None;
         for (case, drafts) in [("plain", false), ("repeat", false), ("drafts", true)] {
@@ -111,6 +112,8 @@ fn main() -> Result<()> {
             let want = plain.get_or_insert_with(|| run.tokens.clone());
             let differs = want.iter().zip(&run.tokens).position(|(a, b)| a != b);
             same &= differs.is_none();
+            drafted += run.drafted;
+            accepted += run.accepted;
             // The first token comes from the prompt's own forward.
             let line = serde_json::json!({
                 "prompt": i, "case": case, "prompt_tokens": prompt.len(),
@@ -121,6 +124,10 @@ fn main() -> Result<()> {
             });
             println!("{line}");
         }
+    }
+    // A drafter that reads the wrong scales keeps the tokens right and guesses nothing.
+    if drafted > 0 && accepted == 0 {
+        return Err(format!("none of {drafted} drafts was accepted"));
     }
     if same { Ok(()) } else { Err("outputs differ".into()) }
 }
