@@ -693,11 +693,11 @@ pub(crate) mod tests {
 
     #[test]
     fn open_errors_name_the_step() {
-        let path = std::path::Path::new("/nonexistent/model.gguf");
+        let path = std::path::Path::new("/proc/barekrnl-no-such-file/model.gguf");
         let error = std::fs::File::open(path).unwrap_err();
         assert_eq!(
             open_error(path, &error),
-            "Failed to open or map file: /nonexistent/model.gguf: cannot open: No such file \
+            "Failed to open or map file: /proc/barekrnl-no-such-file/model.gguf: cannot open: No such file \
              or directory"
         );
     }
