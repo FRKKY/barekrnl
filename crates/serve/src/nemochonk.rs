@@ -39,7 +39,7 @@ fn done(progress: std::result::Result<Progress, impl std::fmt::Display>) -> Resu
 /// Draw number `number` of a reply, among the tokens `grammar` allows. It
 /// depends on nothing else, so a drafted token is drawn as it would be
 /// without drafts.
-fn draw(
+pub(crate) fn draw(
     row: &[f32],
     sampling: &SamplingParams,
     number: usize,

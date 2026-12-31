@@ -32,6 +32,7 @@ barekrnl-amd = { path = "crates/amd" }
 barekrnl-decode = { path = "crates/decode" }
 barekrnl-formats = { path = "crates/formats" }
 barekrnl-gguf = { path = "crates/gguf" }
+barekrnl-glimmer = { path = "crates/glimmer" }
 barekrnl-glimmer-kernels = { path = "crates/glimmer/kernels" }
 barekrnl-hip = { path = "crates/hip" }
 barekrnl-json = { path = "crates/json" }
@@ -53,7 +54,7 @@ libc = "0.2"
 libloading = "0.8"
 llguidance = { version = "1.9", default-features = false, features = ["lark", "ahash"] }
 memmap2 = "0.9"
-minijinja = { version = "2.12", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "std_collections", "serde"] }
+minijinja = { version = "2.12", default-features = false, features = ["builtins", "macros", "adjacent_loop_items", "std_collections", "serde", "preserve_order"] }
 rayon = "1.10"
 rustix = { version = "1", features = ["event", "fs", "param", "process", "system"] }
 serde = { version = "1", features = ["derive"] }
@@ -61,6 +62,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 thiserror = "2"
+tokenizers = { version = "1", default-features = false, features = ["bpe", "normalizers", "convert"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "io-util", "sync", "signal", "macros", "time"] }
 tokio-stream = { version = "0.1", default-features = false }
 toml = { version = "0.8", default-features = false, features = ["parse", "display"] }

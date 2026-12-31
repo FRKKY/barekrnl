@@ -14,17 +14,11 @@ use axum::response::sse::{self, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use barekrnl_decode::SamplingParams;
-use barekrnl_nemochonk::text::chat_template::{
-    Content, ContentPart, Message, RenderOptions, ToolCall, render_chat, tokenize,
-};
-use barekrnl_nemochonk::text::json;
-use barekrnl_nemochonk::text::reply::{Part, Reply};
-use barekrnl_nemochonk::text::tokenizer::Tokenizer;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::constraint::Constraints;
+use crate::chat::{Chat, Decode, Part, Prompt};
 use crate::schedule::{Event, Finish, Request, Result};
 use crate::stop::Stops;
 
@@ -33,8 +27,7 @@ const BODY_BYTES: usize = 32 << 20;
 pub struct App {
     pub name: String,
     pub context: usize,
-    pub tokenizer: Arc<Tokenizer>,
-    pub constraints: Constraints,
+    pub chat: Box<dyn Chat>,
     pub requests: Sender<Request>,
 }
 
@@ -59,62 +52,11 @@ fn error(status: StatusCode, why: &str) -> Response {
 /// A chat request, checked.
 #[derive(Debug)]
 struct Ask {
-    messages: Vec<Message>,
-    tools: Vec<json::Value>,
-    options: RenderOptions,
     sampling: SamplingParams,
     max_tokens: Option<usize>,
     stops: Vec<String>,
     stream: bool,
     usage: bool,
-}
-
-/// The template's value of a client's; it keeps the order of its members.
-fn template_value(v: &Value) -> Result<json::Value> {
-    json::parse(v.to_string().as_bytes())
-}
-
-fn string(v: &Value) -> String {
-    v.as_str().unwrap_or_default().to_owned()
-}
-
-fn message(v: &Value) -> Result<Message> {
-    let content = match &v["content"] {
-        Value::Null => Content::None,
-        Value::String(text) => Content::Text(text.clone()),
-        Value::Array(parts) => {
-            let part = |part: &Value| match (part["type"].as_str(), part["text"].as_str()) {
-                (Some("text"), Some(text)) => Ok(ContentPart::Text(text.to_owned())),
-                (kind, _) => Err(format!("content of type {kind:?} is not supported")),
-            };
-            Content::Parts(parts.iter().map(part).collect::<Result<_>>()?)
-        }
-        _ => return Err("message content must be text or a list".into()),
-    };
-    let call = |call: &Value| -> Result<ToolCall> {
-        let function = &call["function"];
-        let arguments = template_value(&function["arguments"])?;
-        Ok(ToolCall { id: string(&call["id"]), name: string(&function["name"]), arguments })
-    };
-    let role = match v["role"].as_str().ok_or("a message has no role")? {
-        "developer" => "system",
-        role => role,
-    };
-    let reasoning =
-        if v["reasoning_content"].is_string() { "reasoning_content" } else { "reasoning" };
-    Ok(Message {
-        role: role.to_owned(),
-        content,
-        reasoning: string(&v[reasoning]),
-        tool_call_id: string(&v["tool_call_id"]),
-        tool_calls: v["tool_calls"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(call)
-            .collect::<Result<_>>()?,
-        prefix: false,
-    })
 }
 
 /// The strings that end an answer: one, a list or none.
@@ -156,17 +98,6 @@ fn ask(v: &Value) -> Result<Ask> {
     if number(v, "n", 1.0, 1.0..=1.0).is_err() {
         return Err("only one choice is supported".into());
     }
-    let kwargs = &v["chat_template_kwargs"];
-    let thinking = v["enable_thinking"].as_bool().or(kwargs["enable_thinking"].as_bool());
-    let effort = v["reasoning_effort"].as_str().or(kwargs["reasoning_effort"].as_str());
-    let effort = match effort {
-        _ if thinking == Some(false) => Some("low"),
-        Some("none" | "minimal" | "low") => Some("low"),
-        Some("medium" | "high") => Some("high"),
-        Some("xhigh" | "max") => Some("max"),
-        Some(other) => return Err(format!("unknown reasoning_effort {other}")),
-        None => None,
-    };
     let limit =
         if v["max_completion_tokens"].is_null() { "max_tokens" } else { "max_completion_tokens" };
     let max_tokens = match &v[limit] {
@@ -189,23 +120,7 @@ fn ask(v: &Value) -> Result<Ask> {
         },
         ..SamplingParams::default()
     };
-    let messages =
-        v["messages"].as_array().filter(|m| !m.is_empty()).ok_or("messages are missing")?;
     Ok(Ask {
-        messages: messages.iter().map(message).collect::<Result<_>>()?,
-        tools: v["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(template_value)
-            .collect::<Result<_>>()?,
-        options: RenderOptions {
-            reasoning_effort: effort.map(str::to_owned),
-            response_format: match &v["response_format"] {
-                Value::Null => None,
-                format => Some(template_value(format)?),
-            },
-        },
         sampling,
         max_tokens,
         stops: stops(&v["stop"])?,
@@ -217,7 +132,7 @@ fn ask(v: &Value) -> Result<Ask> {
 /// A reply on its way out: numbers its calls and counts its tokens.
 struct Answer {
     app: Arc<App>,
-    reply: Reply,
+    reply: Box<dyn Decode>,
     stops: Stops,
     id: String,
     created: u64,
@@ -228,18 +143,17 @@ struct Answer {
 }
 
 impl Answer {
-    fn new(app: Arc<App>, prompt: usize, stops: Vec<String>) -> Self {
+    fn new(app: Arc<App>, reply: Box<dyn Decode>, prompt: usize, stops: Vec<String>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let id = format!("chatcmpl-{created:x}{:06x}", NEXT.fetch_add(1, Ordering::Relaxed));
-        let reply = Reply::new(&app.tokenizer);
         let stops = Stops::new(stops);
         Self { app, reply, stops, id, created, prompt, cached: 0, wrote: 0, calls: 0 }
     }
 
     fn token(&mut self, token: u32) -> Vec<Part> {
         self.wrote += 1;
-        self.stops.filter(self.reply.push(&self.app.tokenizer, token))
+        self.stops.filter(self.reply.push(token))
     }
 
     /// The last parts of a reply that ended by itself.
@@ -392,21 +306,17 @@ impl Answer {
 }
 
 async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response {
-    let prepared = ask(&body).and_then(|ask| {
-        let rendered = render_chat(&ask.messages, &ask.tools, &ask.options)?;
-        Ok((tokenize(&app.tokenizer, &rendered, &[])?, app.constraints.of(&body)?, ask))
-    });
-    let (prompt, grammar, ask) = match prepared {
+    let prepared = ask(&body).and_then(|ask| Ok((app.chat.prompt(&body)?, ask)));
+    let (Prompt { ids: prompt, shared, grammar, reply }, ask) = match prepared {
         Ok(prepared) => prepared,
         Err(why) => return error(StatusCode::BAD_REQUEST, &why),
     };
-    let (prompt, shared) = (prompt.ids, prompt.shared_prefix_tokens);
     if prompt.len() >= app.context {
         let why = format!("the prompt has {} tokens, the context {}", prompt.len(), app.context);
         return error(StatusCode::BAD_REQUEST, &why);
     }
-    let mut answer = Answer::new(Arc::clone(&app), prompt.len(), ask.stops);
-    let (events, mut reply) = unbounded_channel();
+    let mut answer = Answer::new(Arc::clone(&app), reply, prompt.len(), ask.stops);
+    let (events, mut tokens) = unbounded_channel();
     let max_tokens = ask.max_tokens.unwrap_or(app.context);
     if app
         .requests
@@ -416,13 +326,13 @@ async fn chat(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Response 
         return error(StatusCode::SERVICE_UNAVAILABLE, "the model stopped");
     }
     if !ask.stream {
-        return answer.whole(reply).await;
+        return answer.whole(tokens).await;
     }
     let (out, stream) = unbounded_channel();
     tokio::spawn(async move {
-        // Ending drops `reply`, which cancels the request.
+        // Ending drops `tokens`, which cancels the request.
         while let Some(event) = tokio::select! {
-            event = reply.recv() => event,
+            event = tokens.recv() => event,
             () = out.closed() => None,
         } {
             for data in answer.stream(event, ask.usage) {
