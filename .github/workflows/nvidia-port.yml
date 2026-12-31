@@ -1,0 +1,17 @@
+# Builds barekrnl for NVIDIA, so that it can be tested on Colab GPUs.
+# Runs only from this branch.
+name: nvidia port
+on:
+  push:
+    branches: [bench/nvidia-port]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: port/build.sh "$PWD/out"
+      - run: ls -la out out/lib && ! ldd out/nemochonk | grep 'not found' | grep -v libcuda.so
