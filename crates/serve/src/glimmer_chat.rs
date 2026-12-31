@@ -12,7 +12,7 @@ use minijinja::value::{Kwargs, Value as Item, ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, State};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use tokenizers::{DecodeOptions, DecodeStream, EncodeOptions};
+use tokenizers::tokenizer::step_decode_stream;
 
 use crate::chat::{Chat, Decode, Part, Prompt};
 use crate::schedule::Result;
@@ -38,7 +38,7 @@ pub struct Tokens {
 impl Tokens {
     pub fn load(directory: &Path) -> Result<Self> {
         let tokenizer =
-            tokenizers::from_file(directory.join("tokenizer.json")).map_err(text)?;
+            tokenizers::Tokenizer::from_file(directory.join("tokenizer.json")).map_err(text)?;
         let id = |mark| tokenizer.token_to_id(mark).ok_or(format!("the tokenizer has no {mark}"));
         let (eom, eot, start, message) = (id(EOM)?, id(EOT)?, id(START)?, id(MESSAGE)?);
         let end = id("<|end_of_text|>")?;
@@ -52,9 +52,8 @@ impl Tokens {
 
     /// The ids of `text`; marks written in it become their own tokens.
     fn encode(&self, text_: &str) -> Result<Vec<u32>> {
-        let options = EncodeOptions::no_specials();
-        let done = self.tokenizer.encode(text_.to_owned(), &options).wait().map_err(text)?;
-        done.first().map(|e| e.ids().to_vec()).ok_or_else(|| "nothing was encoded".into())
+        let encoding = self.tokenizer.encode(text_, false).map_err(text)?;
+        Ok(encoding.get_ids().to_vec())
     }
 }
 
@@ -190,17 +189,32 @@ impl Chat for GlimmerChat {
         let ids = self.tokens.encode(&self.render(request)?)?;
         // The system turn, which holds the tools, ends at the first end mark.
         let shared = ids.iter().position(|&t| t == self.tokens.eot).map_or(0, |at| at + 1);
-        let options = DecodeOptions::default().with_skip_special_tokens(false);
-        let words = self.tokens.tokenizer.decode_stream(Vec::new(), options);
         let tools = request["tools"].as_array().cloned().unwrap_or_default();
-        let reply = Reply { tokens: Arc::clone(&self.tokens), words, sections: Sections::new(tools) };
+        let tokens = Arc::clone(&self.tokens);
+        let reply = Reply { tokens, words: Words::default(), sections: Sections::new(tools) };
         Ok(Prompt { ids, shared, grammar: None, reply: Box::new(reply) })
+    }
+}
+
+/// The text of tokens as they arrive: what `step_decode_stream` keeps between them.
+#[derive(Default)]
+struct Words {
+    ids: Vec<u32>,
+    prefix: String,
+    read: usize,
+}
+
+impl Words {
+    /// The text `token` completes; a token that ends no character yet gives none.
+    fn step(&mut self, tokenizer: &tokenizers::Tokenizer, token: u32) -> Option<String> {
+        let Self { ids, prefix, read } = self;
+        step_decode_stream(&**tokenizer, vec![token], false, ids, prefix, read).ok().flatten()
     }
 }
 
 struct Reply {
     tokens: Arc<Tokens>,
-    words: DecodeStream,
+    words: Words,
     sections: Sections,
 }
 
@@ -217,10 +231,9 @@ impl Decode for Reply {
             self.sections.header.clear();
             return Vec::new();
         }
-        // A token that ends no character yet gives nothing.
-        match self.words.step(&[token]) {
-            Ok(Some(more)) => self.sections.text(&more).into_iter().collect(),
-            _ => Vec::new(),
+        match self.words.step(&marks.tokenizer, token) {
+            Some(more) => self.sections.text(&more).into_iter().collect(),
+            None => Vec::new(),
         }
     }
 
@@ -377,6 +390,22 @@ mod tests {
                 }
             }
             assert_eq!(chat.render(&request).unwrap(), case["text"].as_str().unwrap());
+        }
+    }
+
+    /// Needs the model's files:
+    /// `BAREKRNL_TEST_GLIMMER=<dir> BAREKRNL_TEST_GLIMMER_TOKENS=<json> cargo test -- --ignored`
+    #[test]
+    #[ignore = "needs the model's files"]
+    fn tokens_match_hugging_face() {
+        let dir = std::env::var("BAREKRNL_TEST_GLIMMER").unwrap();
+        let cases = std::env::var("BAREKRNL_TEST_GLIMMER_TOKENS").unwrap();
+        let cases: Value = serde_json::from_str(&std::fs::read_to_string(cases).unwrap()).unwrap();
+        let tokens = Tokens::load(dir.as_ref()).unwrap();
+        for case in cases.as_array().unwrap() {
+            let written = case["text"].as_str().unwrap();
+            let ids: Vec<u32> = serde_json::from_value(case["ids"].clone()).unwrap();
+            assert_eq!(tokens.encode(written).unwrap(), ids, "{written:?}");
         }
     }
 
