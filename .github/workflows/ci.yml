@@ -9,12 +9,12 @@ jobs:
   cpu:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/checkout@v4.4.0
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/cache@v4.3.0
         id: rocm
         with:
           path: ~/rocm
@@ -32,9 +32,35 @@ jobs:
       # Deny-by-default lints only; style warnings are not gated yet.
       - run: cargo clippy --locked --workspace --all-targets
       - run: python3 scripts/check-licenses.py
+      - name: Public boundary check
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, sys
+          terms = [
+              "kis" + "port", "kisdiv" + "port", "kis_" + "live", "cred" + "store",
+              r"\bkrx\b", "fi" + "rm/", r"100\.98\.", r"100\.87\.", r"129\.203\.",
+              "gh" + "p_", "gh" + "o_", "github_" + "pat_",
+          ]
+          pat = re.compile("(" + "|".join(terms) + ")", re.I)
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for f in files:
+              try:
+                  text = open(f, "r", encoding="utf-8").read()
+              except Exception:
+                  continue
+              for i, line in enumerate(text.splitlines(), 1):
+                  if pat.search(line):
+                      hits.append(f"{f}:{i}: {line[:120]}")
+          if hits:
+              for h in hits:
+                  print(f"PUBLIC BOUNDARY FAIL: {h}", file=sys.stderr)
+              sys.exit(1)
+          print(f"PASS: public boundary clean across {len(files)} tracked files.")
+          PY
       # What the gfx1151 host runs, so that it never compiles.
       - run: cargo build --locked --release -p barekrnl-nemochonk -p barekrnl-glimmer -p barekrnl-serve -p barekrnl-score
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v4.6.2
         with:
           name: barekrnl-linux-x86_64
           path: |
@@ -46,3 +72,41 @@ jobs:
             target/release/barekrnl-score
             target/release/barekrnl-replay
           if-no-files-found: error
+
+  release:
+    needs: cpu
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+      - name: Check version tag
+        id: ver
+        run: |
+          ver="$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml | head -n 1)"
+          test -n "$ver"
+          tag="v$ver"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Download release binaries
+        if: steps.ver.outputs.new == 'true'
+        uses: actions/download-artifact@v4.3.0
+        with:
+          name: barekrnl-linux-x86_64
+          path: dist
+      - name: Package and publish GitHub Release
+        if: steps.ver.outputs.new == 'true'
+        run: |
+          asset="barekrnl-${{ steps.ver.outputs.ver }}-linux-x86_64.tar.gz"
+          tar -C dist -czf "$asset" \
+            nemochonk accuracy glimmer glimmer-accuracy barekrnl-serve barekrnl-score barekrnl-replay
+          sha256sum "$asset" > "$asset.sha256"
+          gh release create "${{ steps.ver.outputs.tag }}" \
+            "$asset" "$asset.sha256" \
+            --target "$GITHUB_SHA" \
+            --title "barekrnl ${{ steps.ver.outputs.tag }}" \
+            --generate-notes
