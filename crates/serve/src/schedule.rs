@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use barekrnl_decode::{GrammarSession, SamplingParams};
 use tokio::sync::mpsc::UnboundedSender;
@@ -101,6 +102,22 @@ struct Job {
     /// The token to run next, once its prompt is read.
     next: Option<u32>,
     wrote: usize,
+    cached: usize,
+    queued: Duration,
+    admitted: Instant,
+    /// When its prompt had been read.
+    first: Option<Instant>,
+}
+
+/// Where the model's time went, over all requests so far.
+#[derive(Default)]
+struct Spent {
+    read: Duration,
+    write: Duration,
+    /// Write steps, and the sessions in them.
+    steps: u64,
+    lanes: u64,
+    written: u64,
 }
 
 struct Slot<S> {
@@ -114,7 +131,8 @@ struct Slot<S> {
 pub struct Scheduler<M: Model> {
     model: M,
     slots: Vec<Slot<M::Session>>,
-    queue: VecDeque<Request>,
+    queue: VecDeque<(Instant, Request)>,
+    spent: Spent,
     cache: Cache<M::Saved>,
     clock: u64,
 }
@@ -131,6 +149,7 @@ impl<M: Model> Scheduler<M> {
             model,
             slots: made,
             queue: VecDeque::new(),
+            spent: Spent::default(),
             cache: Cache::new(cache_bytes),
             clock: 0,
         })
@@ -142,13 +161,13 @@ impl<M: Model> Scheduler<M> {
         while open || self.busy() {
             if !self.busy() {
                 match requests.recv() {
-                    Ok(request) => self.queue.push_back(request),
+                    Ok(request) => self.queue.push_back((Instant::now(), request)),
                     Err(_) => return,
                 }
             }
             loop {
                 match requests.try_recv() {
-                    Ok(request) => self.queue.push_back(request),
+                    Ok(request) => self.queue.push_back((Instant::now(), request)),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         open = false;
@@ -166,7 +185,7 @@ impl<M: Model> Scheduler<M> {
 
     /// One slice of a prompt, then one step of the replies.
     fn turn(&mut self) {
-        self.queue.retain(|request| !request.events.is_closed());
+        self.queue.retain(|(_, request)| !request.events.is_closed());
         for at in 0..self.slots.len() {
             let job = self.slots[at].job.as_ref();
             if job.is_some_and(|job| job.request.events.is_closed()) {
@@ -179,7 +198,7 @@ impl<M: Model> Scheduler<M> {
     }
 
     fn admit(&mut self) {
-        while let Some(request) = self.queue.front() {
+        while let Some((_, request)) = self.queue.front() {
             if request.prompt.is_empty() || request.prompt.len() >= self.model.context() {
                 let why = format!("a prompt of {} tokens does not fit", request.prompt.len());
                 let _ = request.events.send(Event::Failed(why));
@@ -199,7 +218,7 @@ impl<M: Model> Scheduler<M> {
             // A session that does not help is the one unused for longest.
             let oldest = free.min_by_key(|&at| self.slots[at].used).unwrap_or(best);
             let at = if ran > 0 && ran >= kept { best } else { oldest };
-            let Some(request) = self.queue.pop_front() else { return };
+            let Some((arrived, request)) = self.queue.pop_front() else { return };
             self.clock += 1;
             self.slots[at].used = self.clock;
             let ready = match (ran, kept) {
@@ -214,7 +233,9 @@ impl<M: Model> Scheduler<M> {
             }
             let cached = ran.max(kept);
             let _ = request.events.send(Event::Started { cached });
-            self.slots[at].job = Some(Job { request, paused: false, next: None, wrote: 0 });
+            let (admitted, queued) = (Instant::now(), arrived.elapsed());
+            let job = Job { request, paused: false, next: None, wrote: 0, cached, queued, admitted, first: None };
+            self.slots[at].job = Some(job);
         }
     }
 
@@ -256,9 +277,11 @@ impl<M: Model> Scheduler<M> {
         };
         let reading = (0..self.slots.len()).filter_map(|at| Some((rest(&self.slots[at])?, at)));
         let Some((_, at)) = reading.min() else { return };
+        let start = Instant::now();
         if let Err(why) = self.read_at(at, writers) {
             self.fail(at, &why);
         }
+        self.spent.read += start.elapsed();
     }
 
     fn read_at(&mut self, at: usize, writers: bool) -> Result<()> {
@@ -316,7 +339,12 @@ impl<M: Model> Scheduler<M> {
         if lanes.is_empty() {
             return;
         }
-        match self.model.write(&mut lanes) {
+        let (start, count) = (Instant::now(), lanes.len());
+        let result = self.model.write(&mut lanes);
+        self.spent.write += start.elapsed();
+        self.spent.steps += 1;
+        self.spent.lanes += count as u64;
+        match result {
             Ok(written) => {
                 for (at, tokens) in at.into_iter().zip(written) {
                     let tokens = match tokens {
@@ -350,6 +378,8 @@ impl<M: Model> Scheduler<M> {
             }
             let _ = events.send(Event::Token(token));
             open.wrote += 1;
+            open.first.get_or_insert_with(Instant::now);
+            self.spent.written += 1;
             open.next = Some(token);
             if open.wrote >= open.request.max_tokens {
                 finish = Some(Finish::Length);
@@ -361,6 +391,23 @@ impl<M: Model> Scheduler<M> {
         }
         if let Some(finish) = finish {
             let _ = events.send(Event::Done(finish));
+            let spent = &self.spent;
+            let first = open.first.unwrap_or_else(Instant::now);
+            eprintln!(
+                "turn prompt={} cached={} wrote={} queue_s={:.3} read_s={:.3} write_s={:.3} \
+                 total_read_s={:.1} total_write_s={:.1} steps={} lanes={} written={}",
+                open.request.prompt.len(),
+                open.cached,
+                open.wrote,
+                open.queued.as_secs_f64(),
+                (first - open.admitted).as_secs_f64(),
+                first.elapsed().as_secs_f64(),
+                spent.read.as_secs_f64(),
+                spent.write.as_secs_f64(),
+                spent.steps,
+                spent.lanes,
+                spent.written,
+            );
             *job = None;
         }
     }
@@ -474,7 +521,8 @@ mod tests {
         let sampling = SamplingParams::default();
         let grammar = None;
         let (shared, max_tokens) = (600, max);
-        s.queue.push_back(Request { prompt, shared, max_tokens, sampling, grammar, events });
+        let request = Request { prompt, shared, max_tokens, sampling, grammar, events };
+        s.queue.push_back((Instant::now(), request));
         reply
     }
 
