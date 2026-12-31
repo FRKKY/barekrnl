@@ -8,8 +8,8 @@ use std::sync::mpsc::channel;
 
 use barekrnl_decode::{GrammarSession, SamplingParams};
 use barekrnl_nemochonk::text::tokenizer::Tokenizer;
-use barekrnl_serve::constraint::Constraints;
 use barekrnl_serve::http::{App, router};
+use barekrnl_serve::nemochonk_chat::NemoChonkChat;
 use barekrnl_serve::schedule::{Lane, Model, Result, Scheduler};
 use serde_json::{Value, json};
 
@@ -90,8 +90,8 @@ async fn chat_over_http() {
     std::thread::spawn(move || scheduler.run(&queue));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let constraints = Constraints::new(&tokenizer).unwrap();
-    let app = App { name: "m".into(), context: 4096, tokenizer, constraints, requests };
+    let chat = Box::new(NemoChonkChat::new(tokenizer).unwrap());
+    let app = App { name: "m".into(), context: 4096, chat, requests };
     tokio::spawn(async move { axum::serve(listener, router(app)).await });
 
     let ask = json!({ "messages": [{ "role": "user", "content": "hi" }], "temperature": 0 });

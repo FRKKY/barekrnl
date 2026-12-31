@@ -177,6 +177,11 @@ impl Session {
         self.position
     }
 
+    /// Back to the start. Keys past the position are masked, so they can stay.
+    pub fn reset(&mut self) {
+        (self.position, self.last) = (0, 0);
+    }
+
     /// Takes back the last `rows` tokens of a forward of up to
     /// [`LOGIT_ROWS`]: drafts that were not accepted.
     pub fn take_back(&mut self, rows: usize) -> Result<()> {
