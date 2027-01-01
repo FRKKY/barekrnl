@@ -115,6 +115,10 @@ struct Job {
 struct Spent {
     read: Duration,
     write: Duration,
+    /// Putting a slot in shape for a request (also the writers' wait), and
+    /// saving states (part of `read`).
+    load: Duration,
+    save: Duration,
     /// Write steps, and the sessions in them.
     steps: u64,
     lanes: u64,
@@ -222,11 +226,13 @@ impl<M: Model> Scheduler<M> {
             let Some((arrived, request)) = self.queue.pop_front() else { return };
             self.clock += 1;
             self.slots[at].used = self.clock;
+            let start = Instant::now();
             let ready = match (ran, kept) {
                 (0, 0) => self.clear(at),
                 _ if kept > ran => self.load(at, &request.prompt),
                 _ => Ok(()),
             };
+            self.spent.load += start.elapsed();
             if let Err(why) = ready {
                 self.abandon(at);
                 let _ = request.events.send(Event::Failed(why));
@@ -307,6 +313,7 @@ impl<M: Model> Scheduler<M> {
         job.paused = !done;
         let shared = tokens.len() == job.request.shared;
         if done && (shared || tokens.len() == prompt.len()) && self.cache.wants(tokens) {
+            let start = Instant::now();
             match self.model.save(session) {
                 Ok(saved) => {
                     let bytes = M::saved_bytes(&saved);
@@ -315,6 +322,7 @@ impl<M: Model> Scheduler<M> {
                 // The reply does not need it.
                 Err(why) => eprintln!("state not saved: {why}"),
             }
+            self.spent.save += start.elapsed();
         }
         if done && tokens.len() == prompt.len() {
             let grammar = job.request.grammar.as_mut();
@@ -396,7 +404,8 @@ impl<M: Model> Scheduler<M> {
             let first = open.first.unwrap_or_else(Instant::now);
             eprintln!(
                 "turn prompt={} cached={} wrote={} queue_s={:.3} read_s={:.3} write_s={:.3} \
-                 total_read_s={:.1} total_write_s={:.1} steps={} lanes={} written={}",
+                 total_read_s={:.1} total_write_s={:.1} steps={} lanes={} written={} \
+                 total_load_s={:.1} total_save_s={:.1}",
                 open.request.prompt.len(),
                 open.cached,
                 open.wrote,
@@ -408,6 +417,8 @@ impl<M: Model> Scheduler<M> {
                 spent.steps,
                 spent.lanes,
                 spent.written,
+                spent.load.as_secs_f64(),
+                spent.save.as_secs_f64(),
             );
             *job = None;
         }
