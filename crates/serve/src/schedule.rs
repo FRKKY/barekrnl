@@ -11,8 +11,9 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::cache::Cache;
 
-/// Prompt tokens of one pass, and of one slice of it beside writers.
-const PASS: usize = 2048;
+/// Prompt tokens of one pass, and of one slice of it beside writers. A pass
+/// this size uses scratch that is always mapped.
+const PASS: usize = 4096;
 const SLICE: usize = 512;
 
 pub type Result<T> = std::result::Result<T, String>;
