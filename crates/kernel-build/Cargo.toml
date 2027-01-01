@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-kernel-build"
-version = "0.1.0"
+version = "0.1.1"
 description = "Build-script support: hipcc compilation and launch.toml code generation"
 edition.workspace = true
 rust-version.workspace = true

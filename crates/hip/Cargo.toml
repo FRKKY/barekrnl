@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-hip"
-version = "0.1.0"
+version = "0.1.1"
 description = "Safe HIP runtime layer; the only hand-written unsafe host code"
 edition.workspace = true
 rust-version.workspace = true

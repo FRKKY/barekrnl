@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-nemochonk"
-version = "0.1.0"
+version = "0.1.1"
 description = "NemoChonk Nano 95B-A7B on gfx1151"
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-glimmer"
-version = "0.1.0"
+version = "0.1.1"
 description = "Muse Glimmer 1.5 30B INT4 on gfx1151"
 edition.workspace = true
 rust-version.workspace = true
