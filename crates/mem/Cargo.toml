@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-mem"
-version = "0.1.0"
+version = "0.1.1"
 description = "Demand-mapped state memory: the state ledger, host floors, state declarations, session accounts and the remap barrier (Gufo's src/mem)"
 edition.workspace = true
 rust-version.workspace = true

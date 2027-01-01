@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-amd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-core",
  "base64 0.22.1",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-bin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "barekrnl-amd",
@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "libc",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-decode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-core",
  "half",
@@ -174,18 +174,18 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-gguf",
 ]
 
 [[package]]
 name = "barekrnl-gguf"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "barekrnl-glimmer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-glimmer-kernels",
  "barekrnl-hip",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-glimmer-kernels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-hip",
  "barekrnl-kernel-build",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-hip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-formats",
  "barekrnl-kernel-build",
@@ -216,11 +216,11 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-json"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "barekrnl-kernel-build"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-formats",
  "jobserver",
@@ -230,14 +230,14 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-mem"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
 name = "barekrnl-nemochonk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-formats",
  "barekrnl-hip",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-nemochonk-kernels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "barekrnl-hip",
  "barekrnl-kernel-build",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-score"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "serde_json",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "barekrnl-serve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "barekrnl-decode",

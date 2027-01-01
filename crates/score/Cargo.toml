@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-score"
-version = "0.1.0"
+version = "0.1.1"
 description = "Times any OpenAI-compatible server the same way"
 edition.workspace = true
 rust-version.workspace = true

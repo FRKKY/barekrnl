@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-json"
-version = "0.1.0"
+version = "0.1.1"
 description = "JSON text (RFC 8259) to events in document order, as gufo::json::parse reads it, a value tree and the C++ dump spelling (Gufo 0.41.0's src/formats/json: parse.rs, value.rs, write.rs and access.rs verbatim)"
 edition.workspace = true
 rust-version.workspace = true

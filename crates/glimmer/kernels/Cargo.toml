@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-glimmer-kernels"
-version = "0.1.0"
+version = "0.1.1"
 description = "Muse Glimmer 1.5 INT4 and DFlash2 HIP kernels behind generated, checked Rust launchers"
 edition.workspace = true
 rust-version.workspace = true

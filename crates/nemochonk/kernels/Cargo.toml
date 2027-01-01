@@ -1,6 +1,6 @@
 [package]
 name = "barekrnl-nemochonk-kernels"
-version = "0.1.0"
+version = "0.1.1"
 description = "Mistral 5 (NemoChonk Nano 95B-A7B) HIP kernels behind generated, checked Rust launchers"
 edition.workspace = true
 rust-version.workspace = true
