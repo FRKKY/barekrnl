@@ -21,8 +21,10 @@ const PASS_MS: [[f32; MAX_BATCH_ROWS]; MAX_BATCH] = [
 const DRAFT_MS: [f32; MAX_BATCH] = [0.85, 0.95, 1.14, 1.24, 1.44, 1.56, 1.73, 1.81];
 /// Of a further row, about.
 const ROW_MS: f32 = 2.4;
-/// What a token is worth by sessions.
-const TOKEN_MS: [f32; MAX_BATCH] = [8.0, 7.5, 6.5, 6.0, 5.5, 5.5, 5.5, 5.0];
+/// What a token is worth by sessions. Gufo's values, but twice its 8.0 for one
+/// session, which stopped drafting early here (8-11 % faster at Q4 XL; two
+/// sessions gained nothing from doubling, 2027-01-01).
+const TOKEN_MS: [f32; MAX_BATCH] = [16.0, 7.5, 6.5, 6.0, 5.5, 5.5, 5.5, 5.0];
 /// The acceptance expected of a draft not made yet.
 const NEXT_DRAFT: f32 = 0.6;
 /// The acceptance of a draft found in the context.
